@@ -21,7 +21,7 @@ fn tmpdir() -> PathBuf {
 /// 生产路径：settings 只存注册表，存完由调用方用 removed 触发链对齐。
 fn apply_worker_mirrors(list: Vec<crate::settings::WorkerMirror>) -> Result<(), String> {
     let (_, removed, _) = crate::settings::set_worker_mirrors(list)?;
-    sync_custom_mirrors(&removed, true);
+    sync_custom_mirrors(&removed);
     Ok(())
 }
 
@@ -236,25 +236,11 @@ fn encode_routes_roundtrip() {
     })
     .collect();
     route::install(rows, nodes);
-    let mut mirrors = HashMap::new();
-    mirrors.insert(
-        "raw.githubusercontent.com".to_string(),
-        vec![
-            "https://axisnow.gh-proxy.org".to_string(),
-            "https://v4.gh-proxy.org".to_string(),
-        ],
-    );
     route::set_latency("1.2.3.4", 111);
-    let big = vec![
-        "https://big-a.example".to_string(),
-        "https://big-b.example".to_string(),
-    ];
-    let b = encode_routes(&mirrors, &big);
-    // 大文件单链按列表落盘且回读逐项相等。
-    assert!(
-        b.contains("\"mirrors_big\": ["),
-        "大文件单链应按列表落盘: {b}"
-    );
+    let b = encode_routes();
+    // 镜像链不再落盘：镜像的持久化唯一来源是 settings.json 注册表。
+    assert!(!b.contains("\"mirrors_big\""), "大文件链不再落盘: {b}");
+    assert!(!b.contains("\"mirrors_small\""), "小文件链不再落盘: {b}");
     // 节点条目必须单行
     for line in b.lines() {
         let t = line.trim();
@@ -262,14 +248,13 @@ fn encode_routes_roundtrip() {
             panic!("条目被展开成多行: {line:?}");
         }
     }
-    assert!(b.contains("\"mirrors_small\""), "镜像链板块应落盘: {b}");
     assert!(!b.contains("\"pac\""), "pac 不再落盘: {b}");
     assert!(
         b.contains("\"latency\": 111"),
         "测速值应以标量挂在节点条目里: {b}"
     );
     let (doc, _) = parse_routes_tolerant(&b, None).expect("编码结果应可解析");
-    assert_eq!(doc.big, big, "大文件单链落盘后必须能逐项回读");
+    assert!(doc.big.is_empty(), "不再落盘大文件链");
     assert_eq!(
         doc.ips
             .iter()
@@ -300,12 +285,6 @@ fn encode_routes_roundtrip() {
     assert_eq!(ips.len(), 3);
     assert_eq!(ips[1]["ip"], "5.6.7.8");
     assert_eq!(ips[2]["sni"], "");
-    assert_eq!(
-        back["mirrors_small"]["raw.githubusercontent.com"]
-            .as_array()
-            .map(|a| a.len()),
-        Some(2)
-    );
 }
 
 /// 落盘省略的默认域名读回时从节点 hosts 补齐。
@@ -472,7 +451,7 @@ fn toggle_gates_big_file_chains_only() {
         },
     ]);
     serial_load(&dir, Vec::new(), None);
-    sync_custom_mirrors(&[], true);
+    sync_custom_mirrors(&[]);
     let big = mirror_chain("objects.githubusercontent.com");
     assert!(
         big.contains(&"https://on.example".to_string()),
@@ -679,30 +658,6 @@ fn mirror_chain_load_and_topup() {
     assert!(
         b.contains("not-a-content.host"),
         "启动不应改写手改表: {b}"
-    );
-    let mut new_chain = raw_chain.clone();
-    new_chain.reverse();
-    assert!(
-        set_mirror_chain("raw.githubusercontent.com", &new_chain, "测试"),
-        "新链应写入"
-    );
-    // 运行时改链才落盘：此刻文件被规范化，未知 host 丢弃、镜像链入库。
-    let b = std::fs::read_to_string(dir.join("routes.json")).unwrap();
-    assert!(
-        !b.contains("not-a-content.host"),
-        "改链落盘后未知 host 应丢弃: {b}"
-    );
-    assert!(
-        b.contains("\"mirrors_small\""),
-        "镜像链应落盘(raw 为小文件域): {b}"
-    );
-    assert!(
-        !set_mirror_chain("raw.githubusercontent.com", &new_chain, "测试"),
-        "同链应 no-op"
-    );
-    assert!(
-        !set_mirror_chain("github.githubassets.com", &new_chain, "测试"),
-        "非内容域 host 应拒收"
     );
 }
 
@@ -998,7 +953,7 @@ fn media_rescue_chains_roundtrip_and_align_skip() {
         "视频链必须进表"
     );
 
-    // 落盘回写：手改的媒体链不能因 encode 丢掉。
+    // 落盘不再回写镜像：镜像只活在 settings 注册表。
     install_seed_routes();
     let mut mirrors = HashMap::new();
     mirrors.insert(
@@ -1013,15 +968,14 @@ fn media_rescue_chains_roundtrip_and_align_skip() {
         "raw.githubusercontent.com".to_string(),
         vec!["https://a.example.com".to_string()],
     );
-    let big = vec!["https://big-media.example".to_string()];
-    let encoded = encode_routes(&mirrors, &big);
-    assert!(encoded.contains("\"图片\""), "图片链必须回写落盘");
-    assert!(encoded.contains("\"视频\""), "视频链必须回写落盘");
-    let (doc2, _) = parse_routes_tolerant(&encoded, None).expect("回写后必须还能解析");
-    assert_eq!(doc2.big, big, "大文件单链与媒体链必须同时可回读");
-    assert_eq!(
-        doc2.chains.get(crate::pool::MEDIA_IMAGE_CHAIN).map(|c| c.len()),
-        Some(1)
+    let encoded = encode_routes();
+    assert!(
+        !encoded.contains("mirrors_small"),
+        "媒体链不再回写落盘: {encoded}"
+    );
+    assert!(
+        !encoded.contains("mirrors_big"),
+        "大文件链不再回写落盘: {encoded}"
     );
 
     // 注册表对齐与小文件链同一套：工作台启用的镜像自动进图片/视频链（按小文件档）。

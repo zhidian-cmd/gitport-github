@@ -52,4 +52,5 @@ diag*.txt
 .zread
 deliverables
 /dist/*.exe.old*
+/dist/*.exe.running-*
 *.tmp

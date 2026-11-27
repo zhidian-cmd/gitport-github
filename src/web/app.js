@@ -254,37 +254,6 @@ $('mirrorRows').addEventListener('input', e => {
   }
 });
 
-/* ---------- 图片链校准 ---------- */
-// 半自动校准：点击 → 后端按内置模板对图片(小文件)链逐镜像串行实测 TTFB → 按成绩重排链序写盘 → 返回人读报告（约 30~90s，期间按钮禁用）。
-// 大文件链不校准：速度学习由代理的实时流量调度(ECT)自动完成，无需手动。
-async function runCal(btn) {
-  const box = $('calResult');
-  btn.disabled = true;
-  box.style.display = 'block';
-  try {
-    const r = await fetch('/api/calibrate', {method: 'POST', headers: {'Content-Type': 'application/json','X-GitPort-Request':'1'}, body: '{}'});
-    const text = await r.text();
-    box.textContent = text;
-    toast('图片链校准已在后台开始');
-    refreshLogs();
-    // 后台任务完成前轮询状态；完成后把排序结果（各镜像实测值）回显出来
-    const timer = setInterval(async () => {
-      try {
-        const st = await (await fetch('/api/calibrate')).json();
-        if (st.running) { box.textContent = '校准中…'; return; }
-        clearInterval(timer);
-        box.textContent = st.report || '图片链校准完成（无可校准的链）';
-        toast('图片链校准完成');
-        refreshLogs();
-      } catch (e) { /* 网络抖动继续轮询 */ }
-    }, 1500);
-  } catch (e) {
-    box.textContent = '校准启动失败: ' + e;
-  }
-  btn.disabled = false; // 校准已后台化，按钮立即恢复（防重入在服务端）
-}
-$('calImgBtn').onclick = () => runCal($('calImgBtn'));
-
 /* ---------- IP 串发测速 ---------- */
 // 点击 → 通道池驱动搭建机器人在全部 IP 上串发建通道（TCP+TLS，建完即断）→ 建连耗时写排序基线（routes.json）+ 清空游标（settings.json）→ 结果回显。
 // 串发顺序此后由「latency 升序 + 同 IP 互避防串」接管，游标由运行时成功驻留自然重建。

@@ -112,10 +112,6 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
         )
         .route("/api/show", axum::routing::post(api_show))
         .route(
-            "/api/calibrate",
-            axum::routing::get(api_calib_status).post(api_calibrate),
-        )
-        .route(
             "/api/probe",
             axum::routing::get(api_probe_status).post(api_probe),
         )
@@ -270,47 +266,6 @@ async fn api_status(State(st): State<Arc<App>>) -> Response {
     })
 }
 
-/// 校准结束标志：Drop 复位（panic 也走到），否则按钮卡在“进行中”。
-struct CalibDone;
-
-impl Drop for CalibDone {
-    fn drop(&mut self) {
-        crate::server::mitm::CALIB_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-async fn api_calibrate(State(st): State<Arc<App>>) -> Response {
-    let log = st.log_fn();
-    if crate::server::mitm::CALIB_RUNNING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return (
-            [
-                ("content-type", "text/plain; charset=utf-8"),
-                ("cache-control", "no-store"),
-            ],
-            "校准已在后台进行中，请等当前校准结束（进度见运行日志页）".to_string(),
-        )
-            .into_response();
-    }
-    tokio::spawn(async move {
-        // 护栏：panic/提前返回也复位"进行中"标志。
-        let _done = CalibDone;
-        crate::server::mitm::set_calibrate_report(None);
-        let report = crate::server::mitm::calibrate_chains(&log).await;
-        (log)(&format!("[校准] 完成\n{report}"));
-        crate::server::mitm::set_calibrate_report(Some(report));
-    });
-    (
-        [
-            ("content-type", "text/plain; charset=utf-8"),
-            ("cache-control", "no-store"),
-        ],
-        "图片链校准已在后台开始：进度与结果见「运行日志」页，完成后新链序自动保存。\
-             关闭窗口进托盘不影响任务。"
-            .to_string(),
-    )
-        .into_response()
-}
-
 async fn api_probe_status() -> Response {
     write_json(&serde_json::json!({
         "running": pool::probe::PROBE_RUNNING.load(std::sync::atomic::Ordering::SeqCst),
@@ -392,7 +347,7 @@ async fn api_worker_mirrors(
     match settings::set_worker_mirrors(body.mirrors) {
         Ok((_, removed, added)) => {
             // settings 只存，链对齐由 pool 推一次。
-            pool::sync_custom_mirrors(&removed, true);
+            pool::sync_custom_mirrors(&removed);
             let log = st.log_fn();
             for url in added {
                 let log = log.clone();
@@ -408,7 +363,7 @@ async fn api_worker_mirrors(
                                 "[镜像] {url} {e}, 已标红(不进镜像链, 界面可改或删)"
                             ));
                             settings::set_mirror_invalid(&url, true);
-                            pool::sync_custom_mirrors(&[], true);
+                            pool::sync_custom_mirrors(&[]);
                         }
                     }
                 });
@@ -466,13 +421,6 @@ async fn api_settings() -> Response {
         github_pac: settings::github_pac(),
         worker_mirrors: settings::worker_mirrors(),
     })
-}
-
-async fn api_calib_status() -> Response {
-    write_json(&serde_json::json!({
-        "running": crate::server::mitm::CALIB_RUNNING.load(std::sync::atomic::Ordering::SeqCst),
-        "report": crate::server::mitm::last_calibrate_report(),
-    }))
 }
 
 async fn api_show() -> Response {

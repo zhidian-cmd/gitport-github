@@ -120,11 +120,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .addr-row:hover .addr{color:var(--green)}
 .hero-addr .hint{margin-top:auto;padding-top:10px}
 
-/* 校准报告：与卡片同规范的框，不再是裸文字 */
-#calResult{margin-top:10px;white-space:pre-wrap;display:none;max-height:280px;overflow:auto;
-  background:var(--panel-2);border:1px solid var(--line);border-radius:9px;padding:12px 14px;
-  font:12px var(--mono);color:var(--mid);line-height:1.7}
-
 .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-bottom:16px}
 @media (max-width:980px){.grid3{grid-template-columns:1fr}}
 .statcard{display:flex;flex-direction:column;gap:7px;background:var(--panel);
@@ -147,9 +142,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .feature-info{flex:1;min-width:0}
 .feature-info p{font-size:12.5px;color:var(--faint);line-height:1.75;margin-top:7px}
 .feature-card .btn{flex-shrink:0;min-width:96px}
-/* 校准双按钮：等宽、上下对齐、同为绿色 */
-.cal-actions{display:flex;flex-direction:column;gap:8px;min-width:236px}
-.cal-actions .btn{width:100%}
 /* 自建镜像：地址输入框 + 行操作 */
 .text-input{margin-top:9px;width:100%;max-width:460px;background:var(--panel-2);border:1px solid var(--line-strong);
             border-radius:8px;padding:8px 11px;font:12.5px var(--mono);color:var(--txt);outline:none;

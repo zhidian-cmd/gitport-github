@@ -1,4 +1,4 @@
-﻿//! 镜像链+直连腿 ECT 竞速：切块/慢段重分配/补发挑最快，全败则链序串发；图片链 TTFB 校准；剥身份头。
+﻿//! 镜像链+直连腿 ECT 竞速：切块/慢段重分配/补发挑最快，全败则链序串发；剥身份头。
 use super::merge::{self, MergeBody};
 use super::direct_split::Tpl;
 use super::super::path_of;
@@ -8,7 +8,8 @@ use crate::server::protocol::{self, BoxBody};
 use crate::server::upstream;
 use crate::util::{now_ms, LogFn};
 use bytes::Bytes;
-use http::Method;
+/// CF 系镜像拦非浏览器 UA（裸 Mozilla/5.0 一律 403），镜像腿恒定浏览器 UA。
+use crate::server::upstream::BROWSER_UA as MIRROR_UA;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1735,131 +1736,6 @@ async fn mirror_do_inner(
         std::io::Error::other,
     ));
     Ok(hyper::Response::from_parts(parts, body))
-}
-
-/// 3xx/4xx = 不支持；超时/连接错误 = 失败。
-fn calib_fail_label(e: &str) -> &'static str {
-    if e.contains("状态 ") {
-        "不支持"
-    } else {
-        "失败"
-    }
-}
-
-/// 仅小文件域；模板失效会让镜像全判"不支持"。
-pub const CALIBRATE_TEMPLATES: &[(&str, &str)] = &[
-    (
-        "raw.githubusercontent.com",
-        "https://raw.githubusercontent.com/torvalds/linux/master/README",
-    ),
-    (
-        "gist.githubusercontent.com",
-        "https://gist.githubusercontent.com/octocat/6cad326836d38bd3a7ae/raw/db9c55113504e46fa076e7df3a04ce592e2e86d8/hello_world.rb",
-    ),
-    (
-        "avatars.githubusercontent.com",
-        "https://avatars.githubusercontent.com/u/1?v=4&size=64",
-    ),
-    (
-        "user-images.githubusercontent.com",
-        "https://user-images.githubusercontent.com/3098702/171232313-daa606f1-8fd6-4b0f-a20b-2cb93c43d19b.png",
-    ),
-    (
-        "media.githubusercontent.com",
-        "https://media.githubusercontent.com/media/blooop/bencher/7e3a628e0e2768acb16c9d14630dd389075323bd/docs/evidence_animation_options/a_morph_differences.svg",
-    ),
-];
-pub static CALIB_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-static CALIB_REPORT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-pub fn last_calibrate_report() -> String {
-    CALIB_REPORT
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .unwrap_or_default()
-}
-
-pub fn set_calibrate_report(r: Option<String>) {
-    if let Ok(mut g) = CALIB_REPORT.lock() {
-        *g = r;
-    }
-}
-
-/// CF 系镜像拦非浏览器 UA（裸 Mozilla/5.0 一律 403），镜像腿恒定浏览器 UA。
-use crate::server::upstream::BROWSER_UA as MIRROR_UA;
-
-fn mirror_get(uri: http::Uri) -> Result<hyper::Request<BoxBody>, String> {
-    hyper::Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .header("user-agent", MIRROR_UA)
-        .header("accept", "*/*")
-        .body(protocol::empty_body())
-        .map_err(|e| e.to_string())
-}
-
-async fn calibrate_one(mirror: &str, tmpl: &str, log: &LogFn) -> Result<u16, String> {
-    let uri: http::Uri = format!("{mirror}/{tmpl}")
-        .parse()
-        .map_err(|e| format!("URL 解析失败: {e}"))?;
-    let resp = mirror_do(mirror_get(uri)?, mirror, log).await?;
-    Ok(resp.status().as_u16())
-}
-
-/// 毫秒小者优；失败项负数沉底。
-fn rank_by_ttfb(rows: &mut [(String, i64)]) {
-    rows.sort_by_key(|(_, ms)| (*ms < 0, ms.unsigned_abs()));
-}
-
-/// 逐 host 串行校准（跨链并发互相污染测量）。
-pub async fn calibrate_chains(log: &LogFn) -> String {
-    let chains = pool::mirror_chains_snapshot();
-    let mut report = String::new();
-    for (host, chain) in chains {
-        if pool::route::is_big_file_host(&host) {
-            continue; // 大文件域由 ECT 接管，不合成测速
-        }
-        let Some((_, tmpl)) = CALIBRATE_TEMPLATES.iter().find(|(h, _)| *h == host) else {
-            continue;
-        };
-        let mut rows: Vec<(String, i64)> = Vec::new();
-        for m in &chain {
-            let t0 = Instant::now();
-            let res = calibrate_one(m, tmpl, log).await;
-            let ms = t0.elapsed().as_millis() as i64;
-            match res {
-                Ok(st) => {
-                    (log)(&format!("[校准] {host} {m} {ms}ms {st}"));
-                    rows.push((m.clone(), ms));
-                }
-                Err(e) => {
-                    (log)(&format!("[校准] {host} {m} {}({e})", calib_fail_label(&e)));
-                    rows.push((m.clone(), -(ms.max(1))));
-                }
-            }
-        }
-        rank_by_ttfb(&mut rows);
-        let new_chain: Vec<String> = rows.iter().map(|(m, _)| m.clone()).collect();
-        let summary: Vec<String> = rows
-            .iter()
-            .map(|(m, v)| {
-                if *v >= 0 {
-                    format!("{}({}ms)", m.trim_start_matches("https://"), v)
-                } else {
-                    format!("{}(失败)", m.trim_start_matches("https://"))
-                }
-            })
-            .collect();
-        report.push_str(&format!("{host}\n  {}\n", summary.join(" -> ")));
-        pool::set_mirror_chain(&host, &new_chain, "校准");
-    }
-    if report.is_empty() {
-        "无可校准的镜像链".to_string()
-    } else {
-        report
-    }
 }
 
 #[cfg(test)]

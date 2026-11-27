@@ -231,8 +231,8 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
     Some((doc, salvaged))
 }
 
-/// 落盘：ips 在前、hosts 只写特殊行，镜像链按 CONTENT_HOSTS 序。
-fn encode_routes(mirrors: &HashMap<String, Vec<String>>, big: &[String]) -> String {
+/// 落盘：ips 在前、hosts 只写特殊行。镜像链只活在 settings.json 注册表，不再写 routes.json。
+fn encode_routes() -> String {
     let mut parts: Vec<String> = Vec::new();
 
     // 测速值跟节点走：单 IP 一标量，未测(0)不写。
@@ -298,33 +298,6 @@ fn encode_routes(mirrors: &HashMap<String, Vec<String>>, big: &[String]) -> Stri
     // hosts 表压成一行。
     parts.push(format!("  \"hosts\": {{{}}}", rows.join(", ")));
 
-    let mut small_rows: Vec<String> = Vec::new();
-    for h in CONTENT_HOSTS {
-        // 大文件域已单链化，不占 per-host 键位。
-        if route::is_big_file_host(h) {
-            continue;
-        }
-        let Some(c) = mirrors.get(*h) else { continue };
-        let items: Vec<String> = c.iter().map(json_of).collect();
-        small_rows.push(format!("    {}: [{}]", json_of(h), items.join(", ")));
-    }
-    // 媒体救援链为保留键：原样回写进 mirrors_small。
-    for h in MEDIA_CHAINS {
-        let Some(c) = mirrors.get(*h) else { continue };
-        let items: Vec<String> = c.iter().map(json_of).collect();
-        small_rows.push(format!("    {}: [{}]", json_of(h), items.join(", ")));
-    }
-    // 大文件单链列表落盘（旧 per-host map 由解析端合并迁移）。
-    if !big.is_empty() {
-        let items: Vec<String> = big.iter().map(json_of).collect();
-        parts.push(format!("  \"mirrors_big\": [{}]", items.join(", ")));
-    }
-    if !small_rows.is_empty() {
-        parts.push(format!(
-            "  \"mirrors_small\": {{\n{}\n  }}",
-            small_rows.join(",\n")
-        ));
-    }
     format!("{{\n{}\n}}\n", parts.join(",\n"))
 }
 
@@ -337,9 +310,7 @@ static ROUTES_SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 fn write_routes_file(path: &Path) {
     let _guard = ROUTES_SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    // 快照必须在写锁内拍。
-    let mirrors = mirror_chains_snapshot();
-    let data = encode_routes(&mirrors, &big_chain());
+    let data = encode_routes();
     if let Err(e) = crate::fsx::write_atomic(path, data.as_bytes()) {
         // 写盘失败必须留一行日志。
         if let Some(l) = lock(&SERIAL_LOG).as_ref() {
@@ -528,7 +499,7 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     }
     *lock(&SERIAL) = Some(tab);
     // 注册表对齐只动内存，启动不写盘。
-    sync_custom_mirrors(&[], false);
+    sync_custom_mirrors(&[]);
     // 仅文件不存在（全新安装）时生成一次；之后启动不重写。
     if raw.is_none() {
         write_routes_file(&path);
@@ -1409,8 +1380,9 @@ pub fn align_custom_mirrors(
     changed
 }
 
-/// 按注册表对齐镜像链（幂等）：开关只管大文件单链，小文件链全留仅摘已删；persist=false 只改内存。
-pub fn sync_custom_mirrors(removed: &[String], persist: bool) {
+/// 按注册表对齐运行时的内存镜像链（幂等）：开关只管大文件单链，小文件链全留仅摘已删。
+/// 不写 routes.json——镜像的持久化唯一来源是 settings.json 的 workerMirrors。
+pub fn sync_custom_mirrors(removed: &[String]) {
     let registry = crate::settings::worker_mirrors();
     // 探测标红（invalid）的条目不进链。
     let enabled: Vec<String> = registry
@@ -1439,16 +1411,10 @@ pub fn sync_custom_mirrors(removed: &[String], persist: bool) {
             tab.mirrors.entry(h.to_string()).or_default();
         }
     }
-    let mut changed = align_custom_mirrors(&mut tab.mirrors, &all, removed);
+    let _ = align_custom_mirrors(&mut tab.mirrors, &all, removed);
     // 大文件单链：启用者进链、停用者摘除。
-    if align_chain(&mut tab.big_mirrors, &enabled, &disabled) {
-        changed = true;
-    }
+    let _ = align_chain(&mut tab.big_mirrors, &enabled, &disabled);
     // 建键但未启用镜像的 host 留空链无害（无链=回落语义）。
-    drop(g);
-    if changed && persist {
-        write_routes_file(&routes_path());
-    }
 }
 
 pub fn mirror_chain(host: &str) -> Vec<String> {
@@ -1463,46 +1429,6 @@ pub fn mirror_chain(host: &str) -> Vec<String> {
     t.mirrors.get(host).cloned().unwrap_or_default()
 }
 
-/// 大文件域单链快照（落盘用）。
-fn big_chain() -> Vec<String> {
-    let g = lock(&SERIAL);
-    g.as_ref()
-        .map(|t| t.big_mirrors.clone())
-        .unwrap_or_default()
-}
-
-pub fn set_mirror_chain(host: &str, chain: &[String], why: &str) -> bool {
-    if !CONTENT_HOSTS.contains(&host) {
-        return false;
-    }
-    let vc: Vec<String> = chain
-        .iter()
-        .filter(|m| m.starts_with("https://") && !m.contains(' '))
-        .cloned()
-        .collect();
-    if vc.is_empty() {
-        return false;
-    }
-    {
-        let mut g = lock(&SERIAL);
-        let tab = g.as_mut().unwrap();
-        if tab.mirrors.get(host).map(|c| c == &vc).unwrap_or(false) {
-            return false;
-        }
-        tab.mirrors.insert(host.to_string(), vc);
-    }
-    // 写者唯一：先放锁再同步落盘，写盘期间不挡拨号。
-    write_routes_file(&routes_path());
-    if let Some(log) = lock(&SERIAL_LOG).as_ref() {
-        log(&format!("[镜像] {host} 链序更新({why})"));
-    }
-    true
-}
-
-pub fn mirror_chains_snapshot() -> HashMap<String, Vec<String>> {
-    let g = lock(&SERIAL);
-    g.as_ref().unwrap().mirrors.clone()
-}
 
 /// 熔断：按 host 记账，过期惰性清除，硬顶防沉淀。
 pub struct Breaker {

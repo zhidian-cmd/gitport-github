@@ -68,7 +68,7 @@ src/server/mitm/download/       ← 新目录（mirror.rs 已归位至此）
 ├── builder.rs      ← 阶段②已落地：镜像机器人（settings 链 → DNS → TCP+TLS → h2，仅前置可调用）
 ├── dispatcher.rs   ← 阶段②已落地：派发器（ECT 竞速 + 分来源 + n/m 调度 + 二次切片）
 ├── cutter.rs       ← 阶段③已落地：切尾器（抢占 / 对半切 / shed，切口统一走 merge::cut）
-├── mirror.rs       ← 已从 mitm/ 根归位：记账原语 + mirror_request + drive_split；旧链与校准经 mitm 重导出借用
+├── mirror.rs       ← 已从 mitm/ 根归位：记账原语 + mirror_request + drive_split；旧链经 mitm 重导出借用
 ├── merge.rs        ← 已从 mitm/ 根归位：MergeBody / 切尾切口 / Range 解析；生产调用方全在 download 内
 └── direct_split.rs ← 已从 mitm/ 根归位：只留 Tpl + fetch_segment；旧多段直连入口已删，不再对外暴露
 ```
@@ -280,7 +280,7 @@ t1  探到首字节 → 计时器记爬坡 = t1 - t0
 
 **<4MB 为什么不给派发器**：只有直连一条通道，没有 ECT 竞速的对象；送派发器只会多一道握持/调度/面板读取的开销。池自己切片、自己 `merge.feed`，闭环最短。
 
-**builder**：读 `settings.json` 的 `workerMirrors` 注册表过滤 `on && !invalid`（`settings.rs:1439 worker_mirrors`、`pool/mod.rs:1419-1422` 现成的启用过滤）→ 系统 DNS 解析域名成 IP → TCP（`dial.rs:235` 闸门）→ TLS + ALPN h2（`dial.rs:208/317`）→ H2Channel。**不读 routes.json**：它是首启种子，加载时已收编进注册表（`pool/mod.rs:493-526`），运行时"哪些镜像开着"以注册表为准；URL 模板也从 `settings.mirror_template`（`mirror.rs:1536`）读。IP 来自系统 DNS 现场解析，不用 routes.json 的 `ips` 段（那是 GitHub 边缘 IP）。只有 pool 能调 builder。
+**builder**：从 `pool::mirror_chain()` 取镜像链；链由启动时 `sync_custom_mirrors` 按 `settings.json` 的 `workerMirrors` 注册表过滤 `on && !invalid` 灌入（`settings.rs:1439 worker_mirrors`、`pool/mod.rs:1419-1422`）→ 系统 DNS 解析域名成 IP → TCP（`dial.rs:235` 闸门）→ TLS + ALPN h2（`dial.rs:208/317`）→ H2Channel。**不读 routes.json**：里面的镜像只作为老配置迁移来源，加载时收编进注册表（`pool/mod.rs:493-526`），运行时"哪些镜像开着"以注册表为准；URL 模板也从 `settings.mirror_template`（`mirror.rs:1536`）读。IP 来自系统 DNS 现场解析，不用 routes.json 的 `ips` 段（那是 GitHub 边缘 IP）。只有 pool 能调 builder。
 
 **<4MB 分档**（一条直连通道多 stream）：≤128K 单流 / 128–256K 两片 / 256–516K 三片 / 516K–1M 四片 / 1–2M 八片 / 2–4M 十六片。
 
@@ -378,6 +378,12 @@ t1  探到首字节 → 计时器记爬坡 = t1 - t0
 - 驱动循环每拍 `cut → take_fill → held → n/m 重派`，同一段 1s 内不重复动刀；切尾日志打刀口与尾巴区间。
 - 冻结通道改为**本拍跳过、下一拍恢复**（原阶段②实现会永久从 idle 剔除）；全冻结时仍放一条，避免请求吊死。
 - 旧 `download/mirror.rs` 的 15%/85% 与 `rebalance` 继续服务原链路，不删除；文件已归位到 `download/`，`mitm` 保留同路径重导出，旧调用点不变；实机大文件对比未做。
+
+### 收尾清理（2026-11-27）
+
+- **UI 图片链校准整条链删除**：页面卡片、`app.js` 的 `runCal`、`/api/calibrate`、`calibrate_chains` 与报告状态全部移除。镜像好坏交给运行时 ECT 与注册表探测标红，不再手动排序。
+- **routes.json 不再写镜像**：`encode_routes` 只写 `ips` 与 `hosts`（含 `fallback:"mirror"`）；`mirrors_big`/`mirrors_small` 停止落盘，`set_mirror_chain` 删除，`sync_custom_mirrors` 只对齐内存链、不再写盘。
+- **老配置迁移保留**：routes.json 里已有的 `mirrors_big`/`mirrors_small`（含手改）启动时仍解析并收编进 `settings.workerMirrors`，之后以注册表为准；下一次正常落盘（退出 / IP 测速）会把旧镜像字段清掉。
 
 ---
 
