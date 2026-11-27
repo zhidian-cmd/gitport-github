@@ -145,6 +145,13 @@ pub(super) async fn fetch_segment(
         )
         .await
         .map_err(|_| "段跳转后响应头超时".to_string())??;
+        // 诊断：跳转后拿到的状态码与长度头，确认重发是否真是目标区间。
+        (log)(&format!(
+            "[段跳转] {next_host} 回 {} content-range={:?} content-length={:?}",
+            resp.status(),
+            resp.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            resp.headers().get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+        ));
     }
 
     if resp.status() != StatusCode::PARTIAL_CONTENT {

@@ -5,6 +5,7 @@ use bytes::Bytes;
 use hyper::body::{Body as _, Frame};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
+use crate::util::LogFn;
 
 /// 单段缓冲上限：快段先到先存，超过就暂时不读它，等交付线推进再读。
 pub(super) const SEG_BUFFER_MAX: usize = 2 * 1024 * 1024;
@@ -268,6 +269,8 @@ pub(super) struct MergeBody {
     /// 留切明细：(留字节, 留毫秒, 切字节, 切毫秒)。
     /// 两端应当同时完成——日志打出来，实测可直接核对拖尾来源。
     pub(super) last_cut: Option<(u64, u64, u64, u64)>,
+    /// 诊断日志（仅生产构造点设置；测试构造保持 None）。
+    log: Option<LogFn>,
     finished: bool,
 }
 
@@ -296,8 +299,15 @@ impl MergeBody {
             steady_events: Vec::new(),
             last_cut_owner: None,
             last_cut: None,
+            log: None,
             finished: false,
         }
+    }
+
+    /// 挂诊断日志（生产构造点用；测试构造不挂）。
+    pub(super) fn with_log(mut self, log: LogFn) -> Self {
+        self.log = Some(log);
+        self
     }
 
     /// 关掉重分配（直连腿）：只走停滞补发。
@@ -475,6 +485,15 @@ impl MergeBody {
                 }
                 std::task::Poll::Ready(None) => {
                     progressed = true;
+                    // 诊断：段 EOF 时实收 vs 声明长度，分辨下完还是截断。
+                    if let Some(log) = &self.log {
+                        let declared = seg.end.saturating_sub(seg.start);
+                        let ms = now.saturating_duration_since(seg.begin).as_millis();
+                        (log)(&format!(
+                            "[段EOF] [{}..{}) 实收{}/声明{}B 耗时{}ms owner={}",
+                            seg.start, seg.end, seg.got, declared, ms, seg.owner
+                        ));
+                    }
                     if seg.freeze(now, true) {
                         // 提前下完：定格首帧剔除后的均速，供别人当"最快"基准并喂 EMA。
                         steady.push((seg.owner.clone(), seg.steady_rate.unwrap()));

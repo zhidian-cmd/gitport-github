@@ -193,6 +193,14 @@ fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
             // 成功即清失败记忆，下次同区间重新计数。
             st.fails.remove(&(got.from, got.to));
             st.retry_at.remove(&(got.from, got.to));
+            // 诊断：起流回执的区间与 owner，和段 EOF 日志对得上。
+            (st.log)(&format!(
+                "[起流OK] [{}..{}) 区间{}B owner={}",
+                got.from,
+                got.to,
+                got.to - got.from,
+                got.owner
+            ));
             // 极快完成拿不到 350ms 稳态窗口：用首片耗时算速度样本喂 ECT。
             // 同一耗时写进面板读数（done_ms / quick_done），口径与速度样本一致。
             if let Some(t0) = st.sent_at.remove(&idx) {
@@ -458,7 +466,7 @@ pub(crate) async fn dispatch_no_range(
     let segs = merge::split_even(0, total, LARGE_SEGS);
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     let st = DriveState {
-        mb: MergeBody::new(Vec::new(), total),
+        mb: MergeBody::new(Vec::new(), total).with_log(log.clone()),
         idle: (0..panel.channels.len()).collect(),
         held: segs.into_iter().collect(),
         tx,
@@ -575,7 +583,7 @@ pub(crate) async fn dispatch_range(
     let segs = vec![(0, len)];
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     let st = DriveState {
-        mb: MergeBody::new(Vec::new(), len),
+        mb: MergeBody::new(Vec::new(), len).with_log(log.clone()),
         idle: (0..panel.channels.len()).collect(),
         held: segs.into_iter().collect(),
         tx,

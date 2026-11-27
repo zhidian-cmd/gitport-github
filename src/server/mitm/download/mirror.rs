@@ -1137,7 +1137,7 @@ async fn split_download(
         host: host.to_string(),
         log: log.clone(),
     };
-    let mut mb = MergeBody::new(bodies, len);
+    let mut mb = MergeBody::new(bodies, len).with_log(log.clone());
     // 无 Range：头 15% 整块握持，开头留洞；尾块测速落定+切尾后才放行给派发器起流。
     // head_len=0（带 Range）时 hold_head 空操作，行为不变。
     mb.hold_head(0, head_len);

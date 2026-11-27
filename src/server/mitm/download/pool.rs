@@ -332,7 +332,7 @@ pub(super) async fn acquire_small(
         })
     };
     let body = mirror::drive_split(
-        MergeBody::new(entries, total).without_yield(),
+        MergeBody::new(entries, total).without_yield().with_log(log.clone()),
         SplitCtx {
             fetch,
             host: host.to_string(),
