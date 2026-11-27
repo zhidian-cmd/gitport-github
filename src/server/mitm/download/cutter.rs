@@ -4,7 +4,7 @@
 //! 3. 对半切：最大未完成段对半，尾半交快通道（min_split 保底，不切碎）。
 //!
 //! 本模块只出决策；切口统一由 `merge::cut` 执行，切下的尾进 fill → 派发器 held 重派。
-use super::super::merge::CutView;
+use super::merge::CutView;
 use std::time::{Duration, Instant};
 
 /// 三规则参数（参考 planner.rs / download.rs）：2s 抢占宽限、2s shed 宽限、

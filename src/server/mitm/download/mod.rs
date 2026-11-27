@@ -9,8 +9,13 @@
 mod builder;
 mod cutter;
 mod detector;
+/// 段请求模板与直连段拉取：只服务 download 内部；旧多段切片入口已删除。
+mod direct_split;
 mod dispatcher;
 mod gate;
+mod merge;
+/// 镜像链/记账原语：物理归位到 download/，旧链路与 WebUI 校准经 mitm 重导出借用。
+pub(crate) mod mirror;
 mod plan;
 mod pool;
 mod timer;

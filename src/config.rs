@@ -34,8 +34,6 @@ pub const H2_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 
 /// 闲置（无在途流）超 10s 即焚通道；无探活机制。
 pub const CONN_IDLE_RETIRE_SECS: u64 = 10;
-/// 直连切片 5s 界：未完段由镜像链续传。
-pub const MEDIA_RESCUE_WAIT_SECS: u64 = 5;
 /// CONNECT 隧道首字节看门狗 8s：黑洞时代理先判死并垫底。
 pub const TUNNEL_FIRST_BYTE_TIMEOUT_SECS: u64 = 8;
 /// 透明隧道总时长上限 3600s（兜僵死连接）。

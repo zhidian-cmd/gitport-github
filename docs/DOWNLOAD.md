@@ -34,7 +34,7 @@
 | 文件 | 职责 | 关键入口 |
 |---|---|---|
 | `switchboard.rs` | URL 级分诊 | `dispatch` (`:17`) |
-| `direct_split.rs` | 大图/视频直连多段（同通道多 stream），带 Range 直接 `return None` | `try_direct_split` (`:293`)、媒体判据 (`:47`) |
+| `direct_split.rs` | 现状（阶段③后）：只留 `Tpl` + `fetch_segment` 段请求底座；旧多段直连入口已删 | `Tpl`、`fetch_segment` |
 | `mirror.rs` (1867 行) | 镜像链 + 直连腿编排、ECT、切片、在途账、拨段 | `chain_fetch` (`:400`)、`split_download` (`:866`)、`range_bytes` (`:291`)、`pick_mirror` (`:200`) |
 | `merge.rs` | 合并交付、握持放行、慢段让尾、停滞收尸 | `MergeBody` (`:259`)、`parse_range` (`:41`)、`split_even` (`:24`)、`rebalance` (`:508`) |
 | `pool/mod.rs` | 直连通道池：收 host → 给通道 id | `get_or_build` (`:1057`)、`gather_channels` (`:1325`) |
@@ -59,7 +59,7 @@
 ### 4.1 目录结构
 
 ```
-src/server/mitm/download/       ← 新目录（与 mirror.rs 同级）
+src/server/mitm/download/       ← 新目录（mirror.rs 已归位至此）
 ├── mod.rs          ← 门：四类白名单；按带不带 Range 分岔
 ├── gate.rs         ← 分流：四类复核；带 Range → 派发器；不带 → 通道池
 ├── pool.rs         ← 阶段①已落地：唯一通道供给方；首连接即探针；<4MB 自闭环（≥4MB 回原链路）
@@ -68,7 +68,9 @@ src/server/mitm/download/       ← 新目录（与 mirror.rs 同级）
 ├── builder.rs      ← 阶段②已落地：镜像机器人（settings 链 → DNS → TCP+TLS → h2，仅前置可调用）
 ├── dispatcher.rs   ← 阶段②已落地：派发器（ECT 竞速 + 分来源 + n/m 调度 + 二次切片）
 ├── cutter.rs       ← 阶段③已落地：切尾器（抢占 / 对半切 / shed，切口统一走 merge::cut）
-└── merge.rs        ← 复用现有 merge.rs::MergeBody，不另建文件
+├── mirror.rs       ← 已从 mitm/ 根归位：记账原语 + mirror_request + drive_split；旧链与校准经 mitm 重导出借用
+├── merge.rs        ← 已从 mitm/ 根归位：MergeBody / 切尾切口 / Range 解析；生产调用方全在 download 内
+└── direct_split.rs ← 已从 mitm/ 根归位：只留 Tpl + fetch_segment；旧多段直连入口已删，不再对外暴露
 ```
 
 ### 4.2 职责边界（本次重划的核心）
@@ -177,7 +179,7 @@ MergeBody::new / feed / queue_fill / take_fill / rebalance / reap_stalled
 
 ### 5.1 gate 门：四类白名单 + 带不带 Range 分岔
 
-**只送四类**：release（`release-assets` / `github.com/releases/download/...`，`route.rs:527,532`）、codeload、视频、图片（`direct_split.rs:47`）。头像、raw、gist、user-images、media、普通资产已知不超 128KB，不进门，走原直连路，省一次探大小往返。
+**只送四类**：release（`release-assets` / `github.com/releases/download/...`，`route.rs:527,532`）、codeload、视频、图片（`gate.rs` 四类判据）。头像（avatars）、raw、gist、普通资产已知是小文件，不进门，也不做多段直连——多段要先探一次大小，纯浪费往返，直接单流。
 
 **分岔**：
 
@@ -347,7 +349,7 @@ t1  探到首字节 → 计时器记爬坡 = t1 - t0
 |---|---|---|
 | ① 骨架 + 4MB 闭环 | ✅ 已落地：建 `download/`；gate 接总机；pool 首连接即探针；<4MB 池内闭环、不接派发器 | ✅ 中小文件按档、分片不泄露给派发器、MergeBody 字节序、全量 269 测试绿 |
 | ② 派发器 + 通道前置 | ✅ 已落地：detector/timer/builder；带 Range 入口守卫；分来源；n/m 调度 + 二次切片；>4MB 建镜像通道、32 片进握持队列 | ✅ n/m 分支与二次切片单测、来源判定单测、逐片在途账、全量 273 测试绿 |
-| ③ 切尾器 + 收尾 | ✅ 已落地：cutter 三规则；与 rebalance 合用一个切口；旧 mirror/direct_split 代码保留不动（避免波及原链路） | ✅ 抢占/对半切/shed 单测、冻结本拍跳过不永久剔除、全量 276 测试绿；实机大文件对比未做 |
+| ③ 切尾器 + 收尾 | ✅ 已落地：cutter 三规则；与 rebalance 合用一个切口；mirror / merge / direct_split 已归位 `download/`；direct_split 旧多段入口已删，只留 Tpl/fetch_segment | ✅ 抢占/对半切/shed 单测、冻结本拍跳过不永久剔除、全量 269 测试绿；实机大文件对比未做 |
 
 每阶段单独编译 + 全量测试 + 部署验证，不跨阶段合并。
 
@@ -375,7 +377,7 @@ t1  探到首字节 → 计时器记爬坡 = t1 - t0
 - 切口统一走 `merge::cut(start, at)`：旧 `rebalance` 与切尾器共用这一个执行口，切下的尾进 `fill`。
 - 驱动循环每拍 `cut → take_fill → held → n/m 重派`，同一段 1s 内不重复动刀；切尾日志打刀口与尾巴区间。
 - 冻结通道改为**本拍跳过、下一拍恢复**（原阶段②实现会永久从 idle 剔除）；全冻结时仍放一条，避免请求吊死。
-- 旧 `mirror.rs` 的 15%/85% 与 `rebalance` 继续服务原链路，不删除；实机大文件对比未做。
+- 旧 `download/mirror.rs` 的 15%/85% 与 `rebalance` 继续服务原链路，不删除；文件已归位到 `download/`，`mitm` 保留同路径重导出，旧调用点不变；实机大文件对比未做。
 
 ---
 

@@ -82,10 +82,10 @@ pub(crate) async fn enter(
     }
     let chain_host = crate::pool::route::mirror_chain_host(host, &path);
     if let Some(range) = out.headers().get(http::header::RANGE).and_then(|v| v.to_str().ok()) {
-        let Some((base, Some(hi))) = super::super::merge::parse_range(Some(range)) else {
+        let Some((base, Some(hi))) = super::merge::parse_range(Some(range)) else {
             return None; // 开区间/多区间：原链路单流
         };
-        if hi < base || super::super::merge::is_probe_range(Some(range)) {
+        if hi < base || super::merge::is_probe_range(Some(range)) {
             return None;
         }
         return super::dispatcher::dispatch_range(

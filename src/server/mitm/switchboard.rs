@@ -1,7 +1,7 @@
 //! 总机：URL 级分诊单点；镜像回落域→镜像加速，切片资格域→直连切片，其余→直连；mitm_http 只管缓冲与善后。
 use super::{
-    direct_split, dns_direct_fetch, download, gh_defuse, get_direct, mirror, mirror_or_direct,
-    mitm_unavailable, UpstreamInfo,
+    dns_direct_fetch, download, gh_defuse, get_direct, mirror, mirror_or_direct, mitm_unavailable,
+    UpstreamInfo,
 };
 use super::super::protocol::BoxBody;
 use crate::{pool, util::LogFn};
@@ -51,12 +51,6 @@ pub(super) async fn dispatch(
             host,
             "镜像与直连均不可用, 疑似封锁窗口期, 代理正在按表自动重试。",
         ));
-    }
-    // 大文件切片：下发片数；不满足或段失败回单流。
-    if is_simple {
-        if let Some(resp) = direct_split::try_direct_split(log, out_body, host, info, 8).await {
-            return Ok((resp, "direct-split"));
-        }
     }
     let mut resp = match get_direct(log, out_body, host, info, replay).await {
         Ok(r) => r,

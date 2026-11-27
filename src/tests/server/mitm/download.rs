@@ -198,7 +198,7 @@ fn timer_scores_ect_and_quick_done() {
 #[test]
 fn cutter_preempts_no_first_frame_and_stalled() {
     use super::cutter::{decide, Policy, Reason};
-    use super::super::merge::CutView;
+    use super::merge::CutView;
     use std::time::{Duration, Instant};
     let now = Instant::now();
     let view = |pos, first_at, stalled| CutView {
@@ -239,7 +239,7 @@ fn cutter_preempts_no_first_frame_and_stalled() {
 #[test]
 fn cutter_sheds_slow_tail_but_spares_fast() {
     use super::cutter::{decide, Policy, Reason};
-    use super::super::merge::CutView;
+    use super::merge::CutView;
     use std::time::{Duration, Instant};
     let now = Instant::now();
     let slow = CutView {
@@ -268,7 +268,7 @@ fn cutter_sheds_slow_tail_but_spares_fast() {
 #[test]
 fn cutter_halves_large_slow_segment_with_floor() {
     use super::cutter::{decide, Policy, Reason};
-    use super::super::merge::CutView;
+    use super::merge::CutView;
     use std::time::{Duration, Instant};
     let now = Instant::now();
     let mk = |remaining: u64| CutView {

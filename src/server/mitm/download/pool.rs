@@ -3,12 +3,12 @@
 //! 分片，经 MergeBody 按字节序交付。≥4MB / 探测异常 / 任一段失败 → 回原链路，不进派发器、不产面板。
 //! builder/detector/timer/dispatcher/cutter 属阶段②，当前不在这里。
 use super::plan::{segments_for, ECT_THRESHOLD};
-use super::super::{
+use super::{
     direct_split::{self, Tpl},
     merge::{self, MergeBody},
     mirror::{self, Fetch, FilledSeg, SplitCtx},
-    path_of, UpstreamInfo,
 };
+use super::super::{path_of, UpstreamInfo};
 use crate::server::{
     protocol::{self, BoxBody},
     upstream,

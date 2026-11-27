@@ -16,14 +16,13 @@ use std::time::{Duration, Instant};
  mod defuse;
 mod download;
 mod entry;
- mod direct_split;
- mod merge;
  mod page_cache;
  mod switchboard;
 pub(crate) mod quiet;
 mod redirect_memo;
 
-pub(crate) mod mirror;
+// mirror.rs 已归位到 download/；这里保留同路径重导出，旧链路与 WebUI 调用点不用改。
+pub(crate) use download::mirror;
 
 pub use mirror::{calibrate_chains, last_calibrate_report, set_calibrate_report, CALIB_RUNNING};
 

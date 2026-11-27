@@ -1,6 +1,6 @@
 ﻿//! 切片合并：按段位并发拉、按边界泵成单流；段是可缩边界而非固定连接——慢段让尾、断点续拉，不整段判死；交付线只认相对偏移。
 
-use super::protocol::{self, BoxBody};
+use super::super::protocol::{self, BoxBody};
 use bytes::Bytes;
 use hyper::body::{Body as _, Frame};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -269,8 +269,6 @@ pub(super) struct MergeBody {
     /// 两端应当同时完成——日志打出来，实测可直接核对拖尾来源。
     pub(super) last_cut: Option<(u64, u64, u64, u64)>,
     finished: bool,
-    /// 生命周期钩子：随 body 丢弃注销在途区间。
-    _guard: Option<Box<dyn Send + Sync>>,
 }
 
 impl MergeBody {
@@ -299,19 +297,12 @@ impl MergeBody {
             last_cut_owner: None,
             last_cut: None,
             finished: false,
-            _guard: None,
         }
     }
 
     /// 关掉重分配（直连腿）：只走停滞补发。
     pub(super) fn without_yield(mut self) -> Self {
         self.allow_yield = false;
-        self
-    }
-
-    /// 挂生命周期钩子，body 丢弃时注销登记。
-    pub(super) fn hold(mut self, g: Box<dyn Send + Sync>) -> Self {
-        self._guard = Some(g);
         self
     }
 
@@ -725,5 +716,5 @@ impl hyper::body::Body for MergeBody {
 }
 
 #[cfg(test)]
-#[path = "../../tests/server/mitm/merge.rs"]
+#[path = "../../../tests/server/mitm/merge.rs"]
 mod tests;

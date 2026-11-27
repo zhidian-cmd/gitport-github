@@ -1,5 +1,5 @@
 //! 流检测器（阶段②）：读 MirrorLoad 的流数/字节数，区分「下完转闲」与「有流但字节停滞」。
-use super::super::mirror::MirrorLoad;
+use super::mirror::MirrorLoad;
 use std::sync::atomic::Ordering;
 
 /// 通道当前有流在跑（在途流数 > 0）。归零=片下完，通道转闲，不是冻结。

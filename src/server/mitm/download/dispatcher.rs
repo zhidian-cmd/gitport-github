@@ -1,12 +1,12 @@
 //! 派发器（阶段②）：面板就绪后做 n/m 调度 + 二次切片，逐片按 ECT 挑通道起 206 流，
 //! 内部代理来源进 MergeBody 按字节序交付；外部下载器来源单流直回（下载器自己按 Range 拼）。
 //! 不探大小、不建通道：面板由 pool/builder 前置建齐后才进这里。
-use super::super::{
+use super::{
     direct_split::{self, Tpl},
     merge::{self, MergeBody},
     mirror::{self, LoadGuard},
-    path_of,
 };
+use super::super::path_of;
 use super::{builder, cutter, detector, timer, Source};
 use crate::server::{
     protocol::{self, BoxBody},

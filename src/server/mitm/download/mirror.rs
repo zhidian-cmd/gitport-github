@@ -1,8 +1,8 @@
 ﻿//! 镜像链+直连腿 ECT 竞速：切块/慢段重分配/补发挑最快，全败则链序串发；图片链 TTFB 校准；剥身份头。
 use super::merge::{self, MergeBody};
 use super::direct_split::Tpl;
-use super::path_of;
-use super::quiet;
+use super::super::path_of;
+use super::super::quiet;
 use crate::pool;
 use crate::server::protocol::{self, BoxBody};
 use crate::server::upstream;
@@ -31,17 +31,17 @@ const ASSUMED_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 每面镜像的记账：在途字节/流数、单流稳态速度、失败降权窗、建连首包 ttfb、爬坡 EMA。
 #[derive(Default)]
-pub(super) struct MirrorLoad {
-    pub(super) in_flight_bytes: AtomicU64,
-    pub(super) in_flight_streams: AtomicU64,
+pub(in crate::server::mitm) struct MirrorLoad {
+    pub(in crate::server::mitm) in_flight_bytes: AtomicU64,
+    pub(in crate::server::mitm) in_flight_streams: AtomicU64,
     /// 单流稳态速度 B/s EMA(α=1/4)，取切片段 350-500ms 窗；ECT 分母=速度×在途流数，0=无历史垫底。
-    pub(super) steady_rate_bps: AtomicU64,
+    pub(in crate::server::mitm) steady_rate_bps: AtomicU64,
     /// 失败降权到期时刻(纪元 ms)，0=健康；超时短窗、硬错长窗。
-    pub(super) fail_until: AtomicU64,
+    pub(in crate::server::mitm) fail_until: AtomicU64,
     /// 请求→响应头毫秒 EMA(α=1/4)，镜像腿建连+首包估计；直连腿不写恒 0。
-    pub(super) ttfb_ms: AtomicU64,
+    pub(in crate::server::mitm) ttfb_ms: AtomicU64,
     /// 爬坡毫秒 EMA(α=1/4)=响应头→首帧；切尾判据与 ECT 派发读它；镜像首切/补发、直连段写，单流不写(0=无先验)。
-    pub(super) ramp_ms: AtomicU64,
+    pub(in crate::server::mitm) ramp_ms: AtomicU64,
 }
 
 static MIRROR_LOAD: LazyLock<Mutex<HashMap<String, Arc<MirrorLoad>>>> =
@@ -73,7 +73,7 @@ fn is_timeout_err(e: &str) -> bool {
 }
 
 /// 供直连腿(mod.rs)记账：与镜像共用同一张负载表。
-pub(super) fn mirror_load(mirror: &str) -> Arc<MirrorLoad> {
+pub(in crate::server::mitm) fn mirror_load(mirror: &str) -> Arc<MirrorLoad> {
     let mut g = MIRROR_LOAD.lock().unwrap_or_else(|p| p.into_inner());
     g.entry(mirror.to_string())
         .or_insert_with(|| Arc::new(MirrorLoad::default()))
@@ -81,12 +81,12 @@ pub(super) fn mirror_load(mirror: &str) -> Arc<MirrorLoad> {
 }
 
 /// 直连候选的记账键(mod.rs 组装直连腿前后共用)。
-pub(super) fn direct_load_key(chain_host: &str) -> String {
+pub(in crate::server::mitm) fn direct_load_key(chain_host: &str) -> String {
     format!("direct/{chain_host}")
 }
 
 /// 镜像腿"请求→响应头"毫秒入账（EMA α=1/4，首次直入）；只镜像腿写，直连键恒 0。
-pub(super) fn note_ttfb(mirror: &str, ms: u64) {
+pub(in crate::server::mitm) fn note_ttfb(mirror: &str, ms: u64) {
     let ld = mirror_load(mirror);
     let old = ld.ttfb_ms.load(Ordering::Relaxed);
     let ema = if old == 0 { ms } else { old * 3 / 4 + ms / 4 };
@@ -94,14 +94,14 @@ pub(super) fn note_ttfb(mirror: &str, ms: u64) {
 }
 
 /// 爬坡毫秒入账（EMA α=1/4，响应头→首帧），LoadGuard 首帧时调；切尾判据与 ECT 派发读它。
-pub(super) fn note_ramp(load: &MirrorLoad, ms: u64) {
+pub(in crate::server::mitm) fn note_ramp(load: &MirrorLoad, ms: u64) {
     let old = load.ramp_ms.load(Ordering::Relaxed);
     let ema = if old == 0 { ms } else { old * 3 / 4 + ms / 4 };
     load.ramp_ms.store(ema, Ordering::Relaxed);
 }
 
 /// 段级稳态速度入账（EMA α=1/4），MergeBody 于 500ms 窗/提前收尾时交；0(空窗)不写。
-pub(super) fn note_steady(mirror: &str, bps: f64) {
+pub(in crate::server::mitm) fn note_steady(mirror: &str, bps: f64) {
     if !bps.is_finite() || bps <= 0.0 {
         return;
     }
@@ -113,7 +113,7 @@ pub(super) fn note_steady(mirror: &str, bps: f64) {
 }
 
 /// 记账守卫：派发记在途、逐帧归还、Drop 清残余；归还封顶于记账额，采样走原始字节。
-pub(super) struct LoadGuard {
+pub(in crate::server::mitm) struct LoadGuard {
     load: Arc<MirrorLoad>,
     /// 大文件标记：false=小文件流，与速度/在途/失败窗无关。
     big: bool,
@@ -130,7 +130,7 @@ pub(super) struct LoadGuard {
 
 impl LoadGuard {
     /// big=false=小文件流：零充值/归还/采样，与大文件机器解耦。
-    pub(super) fn charge(load: Arc<MirrorLoad>, new_bytes: u64, big: bool) -> Self {
+    pub(in crate::server::mitm) fn charge(load: Arc<MirrorLoad>, new_bytes: u64, big: bool) -> Self {
         let charged = if big { new_bytes } else { 0 };
         if big {
             load.in_flight_bytes.fetch_add(charged, Ordering::Relaxed);
@@ -149,13 +149,13 @@ impl LoadGuard {
     }
 
     /// 切片段：记下传输起点(响应头到达)，段结束据此打吞吐。
-    pub(super) fn segment_from(mut self, t: Instant) -> Self {
+    pub(in crate::server::mitm) fn segment_from(mut self, t: Instant) -> Self {
         self.seg_start = Some(t);
         self
     }
 
     /// 交付一帧：按记账额归还(封顶)、原始字节累计；速度走 MergeBody 600ms 稳态窗。
-    pub(super) fn on_frame(&mut self, n: u64) {
+    pub(in crate::server::mitm) fn on_frame(&mut self, n: u64) {
         if n > 0 && self.seg_first.is_none() {
             let at = Instant::now();
             self.seg_first = Some(at);
@@ -175,7 +175,7 @@ impl LoadGuard {
     }
 
     /// 响应头到达时重置测速时钟：建连等待不进速度样本。
-    pub(super) fn restart_mark(&mut self) {
+    pub(in crate::server::mitm) fn restart_mark(&mut self) {
         self.head_at = Instant::now();
     }
 }
@@ -288,7 +288,7 @@ fn append_direct_if_missed(
 }
 
 /// bytes=a-b → b-a+1；开放区间/无头/畸形按假设值。派发记账与直连腿共用。
-pub(super) fn range_bytes(range: Option<&str>) -> u64 {
+pub(in crate::server::mitm) fn range_bytes(range: Option<&str>) -> u64 {
     let Some(spec) = range.and_then(|r| r.trim().strip_prefix("bytes=")) else {
         return ASSUMED_REQUEST_BYTES;
     };
@@ -393,16 +393,16 @@ fn mirror_chain_cap(host: &str) -> Option<usize> {
 }
 
 /// 直连腿注入接口：拨号/记账由 mod.rs 组装，这里只管 ECT 派发与失败降权。
-pub(super) type DirectLeg<'a> = std::pin::Pin<
+pub(in crate::server::mitm) type DirectLeg<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<hyper::Response<BoxBody>, String>> + Send + 'a>,
 >;
 
-pub(super) async fn chain_fetch(
+pub(in crate::server::mitm) async fn chain_fetch(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,
     host: &str,
     direct: DirectLeg<'_>,
-    info: &super::UpstreamInfo,
+    info: &super::super::UpstreamInfo,
     replay: &Option<Bytes>,
 ) -> Result<hyper::Response<BoxBody>, String> {
     let orig_url = format!(
@@ -643,7 +643,7 @@ async fn probe_total(
     cands: &[&str],
     orig_url: &str,
     host: &str,
-    info: &super::UpstreamInfo,
+    info: &super::super::UpstreamInfo,
     replay: &Option<Bytes>,
     tpl: &Tpl,
 ) -> Result<Probe, String> {
@@ -667,7 +667,7 @@ async fn probe_total_one(
     mirror: &str,
     orig_url: &str,
     host: &str,
-    info: &super::UpstreamInfo,
+    info: &super::super::UpstreamInfo,
     replay: &Option<Bytes>,
     tpl: &Tpl,
 ) -> Result<Probe, String> {
@@ -738,7 +738,7 @@ async fn segment_direct(
     log: &LogFn,
     tpl: &Tpl,
     host: &str,
-    info: &super::UpstreamInfo,
+    info: &super::super::UpstreamInfo,
     replay: &Option<Bytes>,
     range: Option<http::HeaderValue>,
     hop_budget: Option<Duration>,
@@ -754,10 +754,10 @@ async fn segment_direct(
     }
     strip_body_headers(&mut req);
     let mut resp = match hop_budget {
-        Some(b) => tokio::time::timeout(b, super::get_direct(log, &req, host, info, replay))
+        Some(b) => tokio::time::timeout(b, super::super::get_direct(log, &req, host, info, replay))
             .await
             .map_err(|_| format!("直连首包超时({}ms)", b.as_millis()))??,
-        None => super::get_direct(log, &req, host, info, replay).await?,
+        None => super::super::get_direct(log, &req, host, info, replay).await?,
     };
 
     // 3xx 最多跟两跳，每跳各付各的预算。
@@ -793,15 +793,15 @@ async fn segment_direct(
             req2.headers_mut()
                 .insert(http::header::RANGE, range.clone());
         }
-        let fresh = super::UpstreamInfo::default();
+        let fresh = super::super::UpstreamInfo::default();
         resp = match hop_budget {
             Some(b) => tokio::time::timeout(
                 b,
-                super::get_direct(log, &req2, &next_host, &fresh, replay),
+                super::super::get_direct(log, &req2, &next_host, &fresh, replay),
             )
             .await
             .map_err(|_| format!("直连跳转首包超时({}ms)", b.as_millis()))??,
-            None => super::get_direct(log, &req2, &next_host, &fresh, replay).await?,
+            None => super::super::get_direct(log, &req2, &next_host, &fresh, replay).await?,
         };
         (log)(&format!("[切片] 直连 {next_host} 回 {}", resp.status()));
     }
@@ -869,7 +869,7 @@ async fn split_download(
     orig_url: &str,
     host: &str,
     candidates: &[String],
-    info: &super::UpstreamInfo,
+    info: &super::super::UpstreamInfo,
     replay: &Option<Bytes>,
 ) -> Result<Option<hyper::Response<BoxBody>>, String> {
     if out.method() != http::Method::GET {
@@ -1171,7 +1171,7 @@ async fn split_fetch(
     to: u64,
     log: &LogFn,
     tpl: &Tpl,
-    info: &super::UpstreamInfo,
+    info: &super::super::UpstreamInfo,
     replay: &Option<Bytes>,
 ) -> Result<FilledSeg, String> {
     // 按 ECT(排空毫秒+爬坡毫秒)挑最小，不挑最空闲。
@@ -1215,7 +1215,7 @@ async fn fetch_segment_direct(
     log: &LogFn,
     tpl: &Tpl,
     host: &str,
-    info: &super::UpstreamInfo,
+    info: &super::super::UpstreamInfo,
     replay: &Option<Bytes>,
     m: &str,
     s: u64,
@@ -1664,7 +1664,7 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
     Err("试遍已知用法都不匹配".to_string())
 }
 
-pub(super) fn mirror_request(
+pub(in crate::server::mitm) fn mirror_request(
     out: &hyper::Request<BoxBody>,
     mirror: &str,
     orig_url: &str,
@@ -1698,7 +1698,7 @@ pub(super) fn mirror_request(
         .map_err(|e| e.to_string())
 }
 /// 单镜像取响应（响应头预算 5s，体流式）；直连切片救援也走这里。
-pub(super) async fn mirror_do(
+pub(in crate::server::mitm) async fn mirror_do(
     req: hyper::Request<BoxBody>,
     mirror: &str,
     log: &LogFn,
@@ -1863,5 +1863,5 @@ pub async fn calibrate_chains(log: &LogFn) -> String {
 }
 
 #[cfg(test)]
-#[path = "../../tests/server/mitm/mirror.rs"]
+#[path = "../../../tests/server/mitm/mirror.rs"]
 mod tests;
