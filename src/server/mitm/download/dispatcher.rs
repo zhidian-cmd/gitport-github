@@ -24,8 +24,6 @@ use std::{
 
 /// 大文件初片数（无 Range >4MB / 内部代理区间）。
 const LARGE_SEGS: usize = 32;
-/// 二次切片下限，防止切出 1 字节碎片段。
-const MIN_SPLIT: u64 = 16 * 1024;
 /// 单家镜像最多建几条通道。
 const MIRROR_CAP: usize = 5;
 /// 起流头预算与驱动刷新间隔。
@@ -34,6 +32,13 @@ const TICK: Duration = Duration::from_millis(100);
 const RETRY_BACKOFF: Duration = Duration::from_millis(250);
 /// 同一段两次动刀的最小间隔，避免每拍重复切同一条慢腿。
 const CUT_COOLDOWN: Duration = Duration::from_secs(1);
+/// 通道冷却：限流类错误短暂停，404 这类明确不可用停久一点。
+const CD_LIMIT: Duration = Duration::from_secs(5);
+const CD_NOT_FOUND: Duration = Duration::from_secs(30);
+const CD_FAIL: Duration = Duration::from_millis(500);
+/// 同一段连续失败后的重派延迟：300ms 起，翻倍，封顶 5s。
+const RETRY_BASE: Duration = Duration::from_millis(300);
+const RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// 面板里的通道：镜像和直连都带 h2 句柄；key 是 MirrorLoad 记账键（ECT 读它）。
 #[derive(Clone)]
@@ -55,8 +60,8 @@ pub(super) struct ChannelPanel {
 /// n/m 调度：n=静止通道数，m=手中未派片数。
 /// - m>n：取字节最大的前 n 片整片派出测速，其余继续握持。
 /// - m==n：一一对应派出。
-/// - m<n：算 avg，从最大片开始按 avg 二次切，切不出（低于 min_split）就换下一片，直到喂满 n 条。
-pub(crate) fn schedule(mut held: Vec<(u64, u64)>, n: usize, min_split: u64) -> Vec<(u64, u64)> {
+/// - m<n：算 avg，从最大片开始按 avg 二次切，剩余不足 avg 就整片保留，换下一片，直到喂满 n 条。
+pub(crate) fn schedule(mut held: Vec<(u64, u64)>, n: usize) -> Vec<(u64, u64)> {
     if n == 0 || held.is_empty() {
         return Vec::new();
     }
@@ -75,8 +80,8 @@ pub(crate) fn schedule(mut held: Vec<(u64, u64)>, n: usize, min_split: u64) -> V
         let mut cur = s;
         while out.len() < n {
             let next = (cur + avg).min(e);
-            // 切不出（本片或尾巴不足下限）→ 整片保留，换下一片。
-            if next - cur < min_split || e - next < min_split {
+            // 剩余不足 avg → 切不出，整片保留，换下一片。
+            if next >= e {
                 out.push((cur, e));
                 break;
             }
@@ -88,7 +93,7 @@ pub(crate) fn schedule(mut held: Vec<(u64, u64)>, n: usize, min_split: u64) -> V
 }
 
 /// 前置：面板建齐（镜像按 settings 注册表链 + 直连池）。镜像建连失败跳过，不交半就绪面板。
-async fn ensure_panel(host: &str, chain_host: &str, want_direct: usize, log: &LogFn) -> ChannelPanel {
+async fn ensure_panel(host: &str, chain_host: &str, log: &LogFn) -> ChannelPanel {
     let mut channels = Vec::new();
     // 各家并行建连，单家预算 8s 不会串行叠加成几十秒。
     let connects = futures_util::future::join_all(
@@ -110,8 +115,9 @@ async fn ensure_panel(host: &str, chain_host: &str, want_direct: usize, log: &Lo
             Err(e) => (log)(&format!("[派发器] 镜像 {mirror} 建连跳过({e})")),
         }
     }
+    // 直连只要一条：h2 多流复用，不按 host 分档、不多 IP 补建。
     let key = mirror::direct_load_key(chain_host);
-    for up in pool::gather_channels(host, want_direct, log).await {
+    for up in pool::gather_channels(host, 1, log).await {
         channels.push(Channel {
             key: key.clone(),
             kind: ChannelKind::Direct(up),
@@ -220,6 +226,11 @@ struct DriveState {
     sent_at: HashMap<usize, Instant>,
     /// 段起点 → 上次动刀时刻，切尾防抖。
     cut_last: HashMap<u64, Instant>,
+    /// 通道 idx → 冷却到期时刻：限流/404 后本拍不再派它。
+    cooldown: HashMap<usize, Instant>,
+    /// 段 → 下次允许重派时刻与连续失败次数，防同一段风暴式重试。
+    retry_at: HashMap<(u64, u64), Instant>,
+    fails: HashMap<(u64, u64), u32>,
     pending: usize,
     dead: u8,
 }
@@ -229,6 +240,9 @@ fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
     st.pending = st.pending.saturating_sub(1);
     match msg {
         Fed::Ok { idx, got } => {
+            // 成功即清失败记忆，下次同区间重新计数。
+            st.fails.remove(&(got.from, got.to));
+            st.retry_at.remove(&(got.from, got.to));
             // 极快完成拿不到 350ms 稳态窗口：用首片耗时算速度样本喂 ECT。
             if let Some(t0) = st.sent_at.remove(&idx) {
                 let ms = t0.elapsed().as_millis() as u64;
@@ -242,8 +256,27 @@ fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
         }
         Fed::Err { idx, from, to, err } => {
             st.sent_at.remove(&idx);
+            // 同一段连续失败：延迟重派，300ms 起翻倍，封顶 5s，止住风暴。
+            let fails = st.fails.entry((from, to)).or_insert(0);
+            *fails += 1;
+            let n = *fails;
+            if n >= 2 {
+                let shift = (n.min(4) - 2).min(8);
+                let backoff = RETRY_BASE.saturating_mul(1u32 << shift).min(RETRY_MAX);
+                st.retry_at.insert((from, to), now + backoff);
+            }
+            // 通道冷却：限流类（h2 过量负载）停 5s，404 停 30s，其余 500ms。
+            let cd = if err.contains("too_many_internal_resets") || err.contains("流配额") {
+                CD_LIMIT
+            } else if err.contains("404") {
+                CD_NOT_FOUND
+            } else {
+                CD_FAIL
+            };
+            st.cooldown.insert(idx, now + cd);
             (st.log)(&format!(
-                "[派发器] [{from}..{to}) 起流失败({err}), 回握持队列"
+                "[派发器] [{from}..{to}) 起流失败({err}), 通道冷却 {}ms, 回握持队列",
+                cd.as_millis()
             ));
             st.mb.retry_fill(from, to);
             st.idle.push(idx);
@@ -304,6 +337,9 @@ fn drive(st: DriveState) -> BoxBody {
         async move {
             loop {
                 let now = Instant::now();
+                // 冷却/重派延迟到期即清，下一拍自然恢复可用。
+                st.cooldown.retain(|_, t| now < *t);
+                st.retry_at.retain(|_, t| now < *t);
                 // 补发坑回到握持队列，走同一套 n/m 调度，不另开路径。
                 while let Some(seg) = st.mb.take_fill() {
                     st.held.push_back(seg);
@@ -346,11 +382,19 @@ fn drive(st: DriveState) -> BoxBody {
                     .iter()
                     .copied()
                     .filter(|i| !skip.contains(i))
+                    .filter(|i| st.cooldown.get(i).map_or(true, |t| now >= *t))
+                    .collect();
+                // 失败过的段按退避时间放行，没到点的继续等。
+                let ready: Vec<(u64, u64)> = st
+                    .held
+                    .iter()
+                    .copied()
+                    .filter(|seg| st.retry_at.get(seg).map_or(true, |t| now >= *t))
                     .collect();
                 // n/m 调度：按 ECT 排序挑静止通道，逐片起流；charge 在 fetch_one 内做。
-                if !candidates.is_empty() && !st.held.is_empty() {
+                if !candidates.is_empty() && !ready.is_empty() {
                     let n = candidates.len();
-                    let batch = schedule(Vec::from(st.held.clone()), n, MIN_SPLIT);
+                    let batch = schedule(ready, n);
                     for seg in &batch {
                         st.held.retain(|h| h != seg);
                     }
@@ -464,7 +508,7 @@ pub(crate) async fn dispatch_no_range(
     chain_host: &str,
     total: u64,
 ) -> Option<hyper::Response<BoxBody>> {
-    let panel = ensure_panel(host, chain_host, 4, log).await;
+    let panel = ensure_panel(host, chain_host, log).await;
     if panel.channels.is_empty() {
         return None;
     }
@@ -484,6 +528,9 @@ pub(crate) async fn dispatch_no_range(
         last_bytes: HashMap::new(),
         sent_at: HashMap::new(),
         cut_last: HashMap::new(),
+        cooldown: HashMap::new(),
+        retry_at: HashMap::new(),
+        fails: HashMap::new(),
         pending: 0,
         dead: 0,
         panel,
@@ -537,7 +584,7 @@ pub(crate) async fn dispatch_range(
     source: Source,
 ) -> Option<hyper::Response<BoxBody>> {
     let total = probe_total(log, out, host, base).await?;
-    let panel = ensure_panel(host, chain_host, 4, log).await;
+    let panel = ensure_panel(host, chain_host, log).await;
     if panel.channels.is_empty() {
         return None;
     }
@@ -565,13 +612,10 @@ pub(crate) async fn dispatch_range(
         .await
         .ok()?
         .ok()?;
-        let mut builder = hyper::Response::builder().status(StatusCode::PARTIAL_CONTENT);
-        for (k, v) in got.headers.iter() {
-            if direct_split::skip_response_header(k.as_str()) {
-                continue;
-            }
-            builder = builder.header(k.clone(), v.clone());
-        }
+        let builder = direct_split::copy_response_headers(
+            hyper::Response::builder().status(StatusCode::PARTIAL_CONTENT),
+            &got.headers,
+        );
         return builder
             .header(
                 "content-range",
@@ -581,8 +625,9 @@ pub(crate) async fn dispatch_range(
             .body(got.body)
             .ok();
     }
-    // 内部代理：相对区间 [0,len) 切 32 片，MergeBody 按字节序合并成一个 206。
-    let segs = merge::split_even(0, len, LARGE_SEGS);
+    // 内部代理：MergeBody 按字节序把整段合并成一个 206。
+    // 带 Range：整段交给 n/m，不预切。m=1、n>1 时 avg=len，切不出，整片派。
+    let segs = vec![(0, len)];
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     let st = DriveState {
         mb: MergeBody::new(Vec::new(), len),
@@ -598,6 +643,9 @@ pub(crate) async fn dispatch_range(
         last_bytes: HashMap::new(),
         sent_at: HashMap::new(),
         cut_last: HashMap::new(),
+        cooldown: HashMap::new(),
+        retry_at: HashMap::new(),
+        fails: HashMap::new(),
         pending: 0,
         dead: 0,
         panel,

@@ -80,6 +80,21 @@ pub(super) fn skip_response_header(k: &str) -> bool {
     )
 }
 
+/// 把上游响应头复制到交付响应：剥 Range/逐跳头。
+/// pool 的 200 与派发器的 206 共用这一份，加删过滤规则只改这里。
+pub(super) fn copy_response_headers(
+    mut builder: http::response::Builder,
+    headers: &HeaderMap,
+) -> http::response::Builder {
+    for (k, v) in headers.iter() {
+        if skip_response_header(k.as_str()) {
+            continue;
+        }
+        builder = builder.header(k.clone(), v.clone());
+    }
+    builder
+}
+
 /// 直连段拉取：发 206、校验区间边界，返回响应体与头。
 pub(super) async fn fetch_segment(
     up: &upstream::H2Upstream,

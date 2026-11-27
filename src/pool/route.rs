@@ -529,7 +529,8 @@ pub fn is_big_file_host(host: &str) -> bool {
 }
 
 /// github.com /releases/download/... → 归属 release-assets。
-fn is_release_asset_path(host: &str, path: &str) -> bool {
+/// 下载门也直接复用这一份判据，不再另抄。
+pub fn is_release_asset_path(host: &str, path: &str) -> bool {
     if host != "github.com" {
         return false;
     }

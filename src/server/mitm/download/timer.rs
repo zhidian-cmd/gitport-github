@@ -14,7 +14,11 @@ pub(crate) fn ect_score(load: &MirrorLoad, new_bytes: u64) -> u64 {
     }
     let streams = load.in_flight_streams.load(Ordering::Relaxed).max(1);
     let capacity = rate.saturating_mul(streams);
-    (inflight + new_bytes) * 1000 / capacity.max(1) + ramp
+    inflight
+        .saturating_add(new_bytes)
+        .saturating_mul(1000)
+        / capacity.max(1)
+        + ramp
 }
 
 /// 极快完成（<350ms 拿不到窗口速度）时，用 [首字节,归零] 的下完耗时算速度样本供 ECT。

@@ -249,13 +249,10 @@ fn into_200(
     total: u64,
     body: BoxBody,
 ) -> Option<hyper::Response<BoxBody>> {
-    let mut builder = hyper::Response::builder().status(StatusCode::OK);
-    for (k, v) in headers.iter() {
-        if direct_split::skip_response_header(k.as_str()) {
-            continue;
-        }
-        builder = builder.header(k.clone(), v.clone());
-    }
+    let builder = direct_split::copy_response_headers(
+        hyper::Response::builder().status(StatusCode::OK),
+        headers,
+    );
     builder
         .header(http::header::CONTENT_LENGTH, total)
         .header(http::header::ACCEPT_RANGES, "bytes")

@@ -616,8 +616,27 @@ fn fill_template_url_enc_keeps_unreserved_only() {
         out,
         "https://m.example/https%3A%2F%2Fraw.githubusercontent.com%2Fa%2Fb%2Fmain%2F%E6%96%87%E4%BB%B6%20name.png%3Fq%3D1"
     );
+    // 带 query 的 {url} 也必须编码：原样拼会让镜像把 ?q=1 当成自己的 query，
+    // release-assets 的签名参数就是这样丢的。
     let plain = fill_template("{mirror}/{url}".to_string(), "https://m.example", url);
-    assert_eq!(plain, "https://m.example/".to_string() + url, "{url} 原样拼接");
+    assert_eq!(
+        plain,
+        "https://m.example/https%3A%2F%2Fraw.githubusercontent.com%2Fa%2Fb%2Fmain%2F%E6%96%87%E4%BB%B6%20name.png%3Fq%3D1"
+    );
+    // 无 query 的普通 release 路径保持原样，不影响已验证成功的链路。
+    assert_eq!(
+        fill_template(
+            "{mirror}/{url}".to_string(),
+            "https://m.example",
+            "https://github.com/o/r/releases/download/v1/a.zip"
+        ),
+        "https://m.example/https://github.com/o/r/releases/download/v1/a.zip"
+    );
+    assert_eq!(url_for_suffix("https://x/a.png"), "https://x/a.png");
+    assert_eq!(
+        url_for_suffix("https://x/a?q=1&sig=2"),
+        "https%3A%2F%2Fx%2Fa%3Fq%3D1%26sig%3D2"
+    );
 }
 
 #[test]

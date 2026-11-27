@@ -13,7 +13,7 @@ use crate::util::LogFn;
 pub(crate) fn is_download_class(host: &str, path: &str) -> bool {
     let h = host.to_ascii_lowercase();
     // release：大文件域 + release 下载路径
-    if pool::route::is_big_file_host(&h) || is_release_download_path(&h, path) {
+    if pool::route::is_big_file_host(&h) || pool::route::is_release_asset_path(&h, path) {
         return true;
     }
     // codeload 源码包
@@ -37,8 +37,8 @@ pub(crate) enum Source {
     InternalProxy,
 }
 
-/// 入站判定必须在 mirror_request 剥 UA 之前做：有 sec-fetch-* 即浏览器；CLI UA 即下载器。
-/// 灰区（Mozilla 但无 sec-fetch / 未知 UA）按下载器单流处理，与现有行为一致。
+/// 入站判定必须在 mirror_request 剥 UA 之前做：有 sec-fetch-* 即浏览器，其余一律按下载器单流。
+/// 不再看 UA——以前那段 curl/wget 判断的两个分支返回值相同，是死代码。
 pub(crate) fn source_of<B>(req: &hyper::Request<B>) -> Source {
     let h = req.headers();
     if h.contains_key("sec-fetch-mode")
@@ -46,17 +46,6 @@ pub(crate) fn source_of<B>(req: &hyper::Request<B>) -> Source {
         || h.contains_key("sec-fetch-site")
     {
         return Source::InternalProxy;
-    }
-    let ua = h
-        .get(http::header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ["curl/", "wget/", "aria2/", "git/", "go-http-client/", "python-requests/"]
-        .iter()
-        .any(|p| ua.starts_with(p))
-    {
-        return Source::ExternalDownloader;
     }
     Source::ExternalDownloader
 }
@@ -119,15 +108,3 @@ pub(crate) async fn enter(
     super::dispatcher::dispatch_no_range(log, out, host, &chain_host, total).await
 }
 
-/// github.com /releases/download/... 与 /releases/latest/download/... 判据（与 route.rs:532 同）。
-fn is_release_download_path(host: &str, path: &str) -> bool {
-    if host != "github.com" {
-        return false;
-    }
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    matches!(
-        (segs.get(2), segs.get(3), segs.get(4)),
-        (Some(&"releases"), Some(&"download"), _)
-            | (Some(&"releases"), Some(&"latest"), Some(&"download"))
-    )
-}

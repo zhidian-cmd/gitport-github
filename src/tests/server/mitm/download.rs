@@ -72,19 +72,24 @@ fn scheduler_implements_nm_rules() {
     let seg = |s, e| (s, e);
     // m>n：取字节最大的前 n 片整片派出，其余握持。
     let held = vec![seg(0, 100), seg(100, 400), seg(400, 500), seg(500, 650)];
-    assert_eq!(schedule(held, 2, 16), vec![seg(100, 400), seg(500, 650)]);
+    assert_eq!(schedule(held, 2), vec![seg(100, 400), seg(500, 650)]);
     // m==n：一一对应（按大小排序派出）。
     let held = vec![seg(0, 100), seg(100, 300)];
-    assert_eq!(schedule(held, 2, 16), vec![seg(100, 300), seg(0, 100)]);
-    // m<n：从最大片按 avg 切；不足 min_split 的尾巴留作一片，不切碎。
+    assert_eq!(schedule(held, 2), vec![seg(100, 300), seg(0, 100)]);
+    // m<n：从最大片按 avg 切；剩余不足 avg 留作一片。
     // 与方案示例一致（800/400，avg=600）→ 切成 600/200/400 共 3 片给 3 条通道。
     let held = vec![seg(0, 800), seg(800, 1200)];
-    let out = schedule(held, 4, 16);
+    let out = schedule(held, 4);
     assert_eq!(out, vec![seg(0, 600), seg(600, 800), seg(800, 1200)]);
     assert!(out.windows(2).all(|w| w[0].1 <= w[1].0));
+    // 带 Range 只有 1 片：n>1 也切不出，整片派，不预切成碎段。
+    assert_eq!(
+        schedule(vec![seg(0, 23 * 1024)], 4),
+        vec![seg(0, 23 * 1024)]
+    );
     // n=0 / 空握持：不出片。
-    assert!(schedule(vec![seg(0, 100)], 0, 16).is_empty());
-    assert!(schedule(vec![], 3, 16).is_empty());
+    assert!(schedule(vec![seg(0, 100)], 0).is_empty());
+    assert!(schedule(vec![], 3).is_empty());
 }
 
 #[test]

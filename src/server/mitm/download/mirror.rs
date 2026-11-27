@@ -201,22 +201,6 @@ impl Drop for LoadGuard {
 fn pick_mirror(chain: &[String], new_bytes: u64) -> usize {
     let now = now_ms();
     let loads: Vec<Arc<MirrorLoad>> = chain.iter().map(|m| mirror_load(m)).collect();
-    let ect_of = |ld: &MirrorLoad| -> u64 {
-        let rate = ld.steady_rate_bps.load(Ordering::Relaxed);
-        let ramp = ld.ramp_ms.load(Ordering::Relaxed);
-        if rate == 0 {
-            // 零历史：+∞ 垫底，档内按在途字节排序(闲者先试)，爬坡照样加。
-            return u64::MAX / 2 + ld.in_flight_bytes.load(Ordering::Relaxed) + ramp;
-        }
-        let streams = ld.in_flight_streams.load(Ordering::Relaxed).max(1);
-        let capacity = rate.saturating_mul(streams); // B/s，镜像并行吞吐估计
-        ld.in_flight_bytes
-            .load(Ordering::Relaxed)
-            .saturating_add(new_bytes)
-            .saturating_mul(1000) // 秒 → 毫秒
-            / capacity.max(1)
-            + ramp
-    };
 
     let healthy = |ld: &MirrorLoad, allow_recent_failures: bool| -> bool {
         allow_recent_failures || !fail_window_active(ld, now)
@@ -231,12 +215,12 @@ fn pick_mirror(chain: &[String], new_bytes: u64) -> usize {
         // 绝对最小; 完全相等才二级判据。
         let best = elig
             .iter()
-            .map(|&i| ect_of(&loads[i]))
+            .map(|&i| super::timer::ect_score(&loads[i], new_bytes))
             .min()
             .unwrap_or(u64::MAX);
         let tied: Vec<usize> = elig
             .into_iter()
-            .filter(|&i| ect_of(&loads[i]) == best)
+            .filter(|&i| super::timer::ect_score(&loads[i], new_bytes) == best)
             .collect();
         if tied.len() == 1 {
             return tied[0];
@@ -1535,9 +1519,20 @@ pub(super) fn drive_split(mb: MergeBody, ctx: SplitCtx) -> BoxBody {
 fn mirror_url(mirror: &str, orig_url: &str) -> String {
     let tpl = crate::settings::mirror_template(mirror);
     if tpl.is_empty() {
-        return format!("{mirror}/{orig_url}");
+        return format!("{mirror}/{}", url_for_suffix(orig_url));
     }
     fill_template(tpl, mirror, orig_url)
+}
+
+/// 拼到镜像路径后的原链接：带 query 时必须先编码。
+/// 否则 `?sp=...&sig=...` 会被镜像站当成它自己的 query，转发路径只剩 `?` 之前，
+/// release-assets 这类签名 URL 就会 404。无 query 的普通 release 路径保持原样。
+fn url_for_suffix(orig_url: &str) -> String {
+    if orig_url.contains('?') {
+        utf8_percent_encode(orig_url, UNRESERVED_SET).to_string()
+    } else {
+        orig_url.to_string()
+    }
 }
 
 /// {url_enc} 转义集：字母数字与 . - _ ~ 之外全转义(RFC 3986 unreserved)。
@@ -1563,9 +1558,11 @@ fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String {
     } else {
         String::new()
     };
+    // {url} 也走同一口径：带 query 就编码，否则镜像会把签名参数吞成自己的 query。
+    let url_value = url_for_suffix(orig_url);
     let mut out = tpl
         .replace("{mirror}", mirror)
-        .replace("{url}", orig_url)
+        .replace("{url}", &url_value)
         .replace("{owner}", owner)
         .replace("{repo}", repo)
         .replace("{ref}", reference)
