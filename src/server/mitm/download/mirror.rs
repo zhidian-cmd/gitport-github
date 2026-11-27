@@ -12,7 +12,7 @@ use bytes::Bytes;
 use crate::server::upstream::BROWSER_UA as MIRROR_UA;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -43,6 +43,10 @@ pub(in crate::server::mitm) struct MirrorLoad {
     pub(in crate::server::mitm) ttfb_ms: AtomicU64,
     /// 爬坡毫秒 EMA(α=1/4)=响应头→首帧；切尾判据与 ECT 派发读它；镜像首切/补发、直连段写，单流不写(0=无先验)。
     pub(in crate::server::mitm) ramp_ms: AtomicU64,
+    /// 最近一次片下完耗时毫秒 [首字节,归零]，不含爬坡；面板读数。
+    pub(in crate::server::mitm) done_ms: AtomicU64,
+    /// 最近一次下完是否落在 350ms 窗口内（拿不到稳态速度、用下完耗时补 ECT）；面板读数。
+    pub(in crate::server::mitm) quick_done: AtomicBool,
 }
 
 static MIRROR_LOAD: LazyLock<Mutex<HashMap<String, Arc<MirrorLoad>>>> =

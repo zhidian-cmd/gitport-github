@@ -56,7 +56,8 @@ pub(crate) fn admissible(method: &http::Method, host: &str, path: &str) -> bool 
 }
 
 /// 阶段②门入口：四类 GET 统一分岔。
-/// - 带 Range：大小从 Range 头已知，不探区间；闭区间才进派发器，开区间/单字节探片回原链路。
+/// - 带 Range：大小从 Range 头已知，不探区间；单字节探片走单流直发（找直连池要通道、原请求原样发）；
+///   其余闭区间才进派发器，开区间/多区间回原链路。
 /// - 无 Range：先走阶段①池内 <4MB 闭环；≥4MB 探针取总长后切 32 片交派发器。
 /// 任何一步失败都返回 None，交回总机原链路，不让请求吊死。
 pub(crate) async fn enter(
@@ -74,8 +75,13 @@ pub(crate) async fn enter(
         let Some((base, Some(hi))) = super::merge::parse_range(Some(range)) else {
             return None; // 开区间/多区间：原链路单流
         };
-        if hi < base || super::merge::is_probe_range(Some(range)) {
+        if hi < base {
             return None;
+        }
+        // 单字节探片（bytes=a-a）：外部下载器探总长，不切片不记分。
+        // 找直连池要一条通道，原请求原样发、原样回；不探大小、不建面板。
+        if super::merge::is_probe_range(Some(range)) {
+            return download_pool::probe_direct(log, out, host).await;
         }
         return super::dispatcher::dispatch_range(
             log,

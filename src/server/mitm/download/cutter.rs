@@ -58,13 +58,16 @@ pub(crate) fn decide(v: &CutView, best_rate: f64, now: Instant, p: &Policy) -> O
         return None;
     }
 
-    // 抢占：首帧迟迟不来；或有流但字节停滞（ stalled_since 由 merge 段级维护）。
-    let waited = now.saturating_duration_since(v.begin);
-    let no_first = v.first_at.is_none() && waited >= p.preempt_after;
+    // 抢占：首字节耗时（从派发到首帧）超阈值——没首帧按已等待时长算，
+    // 有首帧按 first_at - begin 算；或有流但字节停滞（ stalled_since 由 merge 段级维护）。
+    let ttfb = v.first_at.map_or(now.saturating_duration_since(v.begin), |first| {
+        first.saturating_duration_since(v.begin)
+    });
+    let slow_first = ttfb >= p.preempt_after;
     let stalled = v
         .stalled
         .is_some_and(|d| d >= p.preempt_after);
-    if no_first || stalled {
+    if slow_first || stalled {
         return Some(Cut {
             start: v.start,
             at: v.pos,

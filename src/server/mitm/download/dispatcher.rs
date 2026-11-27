@@ -7,7 +7,7 @@ use super::{
     mirror::{self, LoadGuard},
 };
 use super::super::path_of;
-use super::{builder, cutter, detector, timer, Source};
+use super::{cutter, detector, timer, Source};
 use crate::server::{
     protocol::{self, BoxBody},
     upstream,
@@ -24,8 +24,6 @@ use std::{
 
 /// 大文件初片数（无 Range >4MB / 内部代理区间）。
 const LARGE_SEGS: usize = 32;
-/// 单家镜像最多建几条通道。
-const MIRROR_CAP: usize = 5;
 /// 起流头预算与驱动刷新间隔。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(100);
@@ -41,21 +39,7 @@ const RETRY_BASE: Duration = Duration::from_millis(300);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// 面板里的通道：镜像和直连都带 h2 句柄；key 是 MirrorLoad 记账键（ECT 读它）。
-#[derive(Clone)]
-pub(super) enum ChannelKind {
-    Mirror { base: String, up: upstream::H2Upstream },
-    Direct(upstream::H2Upstream),
-}
-
-#[derive(Clone)]
-pub(super) struct Channel {
-    pub(super) key: String,
-    pub(super) kind: ChannelKind,
-}
-
-pub(super) struct ChannelPanel {
-    pub(super) channels: Vec<Channel>,
-}
+pub(super) use super::pool::{Channel, ChannelKind, ChannelPanel};
 
 /// n/m 调度：n=静止通道数，m=手中未派片数。
 /// - m>n：取字节最大的前 n 片整片派出测速，其余继续握持。
@@ -90,40 +74,6 @@ pub(crate) fn schedule(mut held: Vec<(u64, u64)>, n: usize) -> Vec<(u64, u64)> {
         }
     }
     out
-}
-
-/// 前置：面板建齐（镜像按 settings 注册表链 + 直连池）。镜像建连失败跳过，不交半就绪面板。
-async fn ensure_panel(host: &str, chain_host: &str, log: &LogFn) -> ChannelPanel {
-    let mut channels = Vec::new();
-    // 各家并行建连，单家预算 8s 不会串行叠加成几十秒。
-    let connects = futures_util::future::join_all(
-        pool::mirror_chain(chain_host)
-            .into_iter()
-            .take(MIRROR_CAP)
-            .map(|mirror| async move {
-                let result = builder::connect(&mirror, log).await;
-                (mirror, result)
-            }),
-    )
-    .await;
-    for (mirror, result) in connects {
-        match result {
-            Ok(up) => channels.push(Channel {
-                key: mirror.clone(),
-                kind: ChannelKind::Mirror { base: mirror, up },
-            }),
-            Err(e) => (log)(&format!("[派发器] 镜像 {mirror} 建连跳过({e})")),
-        }
-    }
-    // 直连只要一条：h2 多流复用，不按 host 分档、不多 IP 补建。
-    let key = mirror::direct_load_key(chain_host);
-    for up in pool::gather_channels(host, 1, log).await {
-        channels.push(Channel {
-            key: key.clone(),
-            kind: ChannelKind::Direct(up),
-        });
-    }
-    ChannelPanel { channels }
 }
 
 /// 起一片 206 流：镜像走 h2_send（URI 已由 mirror_request 展开成镜像完整地址），直连走 fetch_segment。
@@ -244,9 +194,14 @@ fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
             st.fails.remove(&(got.from, got.to));
             st.retry_at.remove(&(got.from, got.to));
             // 极快完成拿不到 350ms 稳态窗口：用首片耗时算速度样本喂 ECT。
+            // 同一耗时写进面板读数（done_ms / quick_done），口径与速度样本一致。
             if let Some(t0) = st.sent_at.remove(&idx) {
                 let ms = t0.elapsed().as_millis() as u64;
-                if ms > 0 && ms < 350 {
+                let load = mirror::mirror_load(&got.owner);
+                load.done_ms.store(ms, Ordering::Relaxed);
+                let quick = ms > 0 && ms < 350;
+                load.quick_done.store(quick, Ordering::Relaxed);
+                if quick {
                     let bps = timer::quick_done_bps(got.to - got.from, ms);
                     mirror::note_steady(&got.owner, bps as f64);
                 }
@@ -383,6 +338,10 @@ fn drive(st: DriveState) -> BoxBody {
                     .copied()
                     .filter(|i| !skip.contains(i))
                     .filter(|i| st.cooldown.get(i).map_or(true, |t| now >= *t))
+                    // 静止 = 面板读出没流在跑；idle 是收完回执的名单，两者都满足才算可派。
+                    .filter(|i| !detector::active(&mirror::mirror_load(
+                        &st.panel.channels[*i].key,
+                    )))
                     .collect();
                 // 失败过的段按退避时间放行，没到点的继续等。
                 let ready: Vec<(u64, u64)> = st
@@ -508,9 +467,11 @@ pub(crate) async fn dispatch_no_range(
     chain_host: &str,
     total: u64,
 ) -> Option<hyper::Response<BoxBody>> {
-    let panel = ensure_panel(host, chain_host, log).await;
+    let panel = super::pool::ensure_channels(host, chain_host, log).await;
     if panel.channels.is_empty() {
-        return None;
+        // 面板建不出来：先用单流直发试一次（原请求原样发），失败再回原链路。
+        (log)(&format!("[派发器] {host} 面板空, 单流直发兜底"));
+        return super::pool::probe_direct(log, out, host).await;
     }
     let segs = merge::split_even(0, total, LARGE_SEGS);
     let (tx, rx) = tokio::sync::mpsc::channel(16);
@@ -583,10 +544,12 @@ pub(crate) async fn dispatch_range(
     len: u64,
     source: Source,
 ) -> Option<hyper::Response<BoxBody>> {
-    let total = probe_total(log, out, host, base).await?;
-    let panel = ensure_panel(host, chain_host, log).await;
+    // 不探文件总长：派发器只需区间长度 len，响应头分母写 *（HTTP 允许未知总长）。
+    let panel = super::pool::ensure_channels(host, chain_host, log).await;
     if panel.channels.is_empty() {
-        return None;
+        // 面板建不出来：先用单流直发试一次（原请求原样发），失败再回原链路。
+        (log)(&format!("[派发器] {host} 面板空, 单流直发兜底"));
+        return super::pool::probe_direct(log, out, host).await;
     }
     let orig_url = Arc::new(format!("https://{host}{}", path_of(out.uri())));
     let tpl = Tpl::of(out);
@@ -619,7 +582,7 @@ pub(crate) async fn dispatch_range(
         return builder
             .header(
                 "content-range",
-                format!("bytes {}-{}/{total}", base, base + len - 1),
+                format!("bytes {}-{}/*", base, base + len - 1),
             )
             .header(http::header::CONTENT_LENGTH, len)
             .body(got.body)
@@ -655,7 +618,7 @@ pub(crate) async fn dispatch_range(
         .status(StatusCode::PARTIAL_CONTENT)
         .header(
             "content-range",
-            format!("bytes {}-{}/{total}", base, base + len - 1),
+            format!("bytes {}-{}/*", base, base + len - 1),
         )
         .header(http::header::CONTENT_LENGTH, len)
         .header(http::header::ACCEPT_RANGES, "bytes")

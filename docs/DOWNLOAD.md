@@ -114,6 +114,9 @@ src/server/mitm/download/       ← 新目录（mirror.rs 已归位至此）
 
 ### 4.3 模块接口（草案签名）
 
+> **落地状态（2026-11-27）**：`ensure_channels`、`ChannelPanel` 的通道供给、`done_ms`/`quick_done` 读数、面板 TTL 缓存已落地；其余签名仍是纸面草案。
+> 明确不实现的两处：`gate::enter` 的 `replay` 参数（门不消费重放 body）、`dispatcher::dispatch` 单一入口（与"派发器只管派发"冲突，实际保留 `dispatch_no_range`/`dispatch_range` 两入口）。`ChannelReadout`（含 `ch: H2Channel`）和 `cut_plan` 代码里没有对应类型，读数仍实时读 `mirror_load`。差异逐条见 `docs/DOWNLOAD_修正清单.md` 第四节。
+
 ```rust
 // gate.rs
 pub(super) async fn enter(
@@ -184,7 +187,7 @@ MergeBody::new / feed / queue_fill / take_fill / rebalance / reap_stalled
 **分岔**：
 
 - 不带 Range → 通道池（`acquire`）：首连接即探针探大小 → <4MB 池自己处理完（不给派发器）/ >4MB 建齐通道、切 32 片交派发器。
-- 带 Range → 派发器（`dispatch`）：大小从 Range 头直接得，不探；**入口守卫先确认面板有通道，没有就通知通道池建齐**（§5.2）。
+- 带 Range → 单字节探片（`bytes=a-a`）走单流直发：通道池找直连通道池要一条通道，原请求原样发、原样回，不探大小、不切片、不建面板（§6.3）；其余闭区间 → 派发器（`dispatch`），大小从 Range 头直接得，入口守卫先确认面板有通道（§5.2）。
 
 ### 5.2 带 Range：派发器启动前先让通道池建齐通道
 
@@ -205,7 +208,9 @@ MergeBody::new / feed / queue_fill / take_fill / rebalance / reap_stalled
 
 **区间长度决定建什么通道**（沿用 §5.5 的 4MB 边界）：Range 区间 ≤4MB → 池只备直连通道；>4MB → 池备齐镜像 + 直连通道。派发器拿到的面板永远是"已经建好的"，它不处理"半就绪"状态。
 
-**旧路要迁**：现在带 Range 走 hyper 直通 / 校准期每家一片（`switchboard.rs:31-47`、`mirror.rs:901`），本次一并迁进派发器，不再留独立带 Range 路径。
+**探片例外**：单字节探片（`bytes=a-a`）是外部下载器探总长，区间只有 1 字节，不值得建面板/切片/记分。总机照常交给 download，门识别后走通道池单流直发——找直连通道池要一条通道，原请求原样发、原样回（§6.3）。只有这条带 Range 路径不进派发器。
+
+**旧路要迁**：其余带 Range（非探片）走 hyper 直通 / 校准期每家一片（`switchboard.rs:31-47`、`mirror.rs:901`），本次一并迁进派发器，不再留独立带 Range 路径。
 
 **来源决定出口**：外部下载器的片直接回（下载器自己按 Range 拼）；内部代理（如浏览器视频拖动）的片进 `MergeBody` 合并后回。
 
@@ -325,6 +330,16 @@ t1  探到首字节 → 计时器记爬坡 = t1 - t0
 
 ### 6.3 带 Range（外部下载器）
 
+**单字节探片（`bytes=a-a`，探总长）**：
+
+```
+总机(四类) → gate → 通道池 probe_direct
+  → 找直连通道池要一条通道(有就复用) → 原请求原样发 → 上游响应原样回
+  → 不探大小、不切片、不建面板、不进派发器
+```
+
+**区间下载（`bytes=lo-hi`，lo<hi）**：
+
 ```
 总机(四类) → gate → 派发器 dispatch(ExternalDownloader)
   → 入口守卫: 面板无通道 → 通知通道池 ensure_channels
@@ -364,7 +379,7 @@ t1  探到首字节 → 计时器记爬坡 = t1 - t0
 
 ### 阶段②落地口径（2026-11-27）
 
-- `gate::enter` 统一分岔：四类 GET，无 Range 先走阶段①池闭环（<4MB），池没接（≥4MB）取总长后切 32 片交派发器；带 Range 从 `bytes=lo-hi` 算长度，开区间/多区间/单字节探片仍回原链路。
+- `gate::enter` 统一分岔：四类 GET，无 Range 先走阶段①池闭环（<4MB），池没接（≥4MB）取总长后切 32 片交派发器；带 Range 单字节探片（`bytes=a-a`）走 `pool::probe_direct` 单流直发（找直连池要通道、原请求原样发回，不切片不建面板），其余闭区间从 `bytes=lo-hi` 算长度交派发器，开区间/多区间回原链路。
 - **前置建通道**：`ensure_panel` 并行建每家镜像 h2（`dial_tls_simple` → `h2_from_dialed` → `store_h2`，池 key 为镜像域名）+ 直连 h2；面板为空就回原链路，不把半就绪面板交给派发器。
 - **分来源**：`source_of` 在 `mirror_request` 剥 UA 之前判定——有 `sec-fetch-*` = 内部代理（多片合并回一个 206）；CLI UA 或无浏览器元数据 = 外部下载器（按 ECT 挑一条通道整段直回 206，不进 merge）。
 - **n/m 调度**：n=静止通道数，m=握持片数；m>n 取字节最大的前 n 片整片测速，m<n 按 `avg = 总字节 ÷ m` 从最大片二次切、剩余不足 avg 整片保留（无片长下限），m==n 一一对应。带 Range 只握 1 片，m=1 时 avg=len 切不出，整片派。起流失败或补发坑回握持队列，逐片 `LoadGuard::charge` 记账，快完成（<350ms）用下完耗时算速度样本补 ECT。
