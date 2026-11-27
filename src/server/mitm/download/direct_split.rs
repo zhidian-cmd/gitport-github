@@ -7,6 +7,7 @@ use super::super::super::{
 };
 use super::merge;
 use bytes::Bytes;
+use crate::util::LogFn;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use std::time::Duration;
 
@@ -96,16 +97,56 @@ pub(super) fn copy_response_headers(
 }
 
 /// 直连段拉取：发 206、校验区间边界，返回响应体与头。
+/// 3xx 跟一跳：按 Location 的新 host 向直连通道池要通道，带原 Range 重发。
 pub(super) async fn fetch_segment(
     up: &upstream::H2Upstream,
     tpl: &Tpl,
     s: u64,
     e: u64,
+    log: &LogFn,
 ) -> Result<(BoxBody, HeaderMap), String> {
     let req = tpl.build(s, e)?;
-    let resp = tokio::time::timeout(SEG_HEAD_BUDGET, upstream::h2_send(up, &req, &None::<Bytes>))
+    let mut resp = tokio::time::timeout(SEG_HEAD_BUDGET, upstream::h2_send(up, &req, &None::<Bytes>))
         .await
         .map_err(|_| "段响应头超时".to_string())??;
+
+    // release 附件固定从 github.com 302 到 release-assets，必须跟一跳才拿得到 206。
+    // 现有 up 绑的是原 host（authority 取请求 URI），不能复用，按新 host 向池要一条。
+    if resp.status().is_redirection() {
+        let loc = resp
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| format!("段回 {} 但无 Location", resp.status()))?;
+        let uri: http::Uri = loc
+            .parse()
+            .map_err(|_| format!("段跳转 URI 非法: {loc}"))?;
+        let next_host = uri
+            .host()
+            .map(str::to_string)
+            .ok_or_else(|| "段跳转 URI 缺 host".to_string())?;
+        (log)(&format!("[直连段] 跳转到 {next_host}, 向池要通道重发"));
+        let (up2, _) = crate::pool::get_or_build(&next_host, log).await?;
+        // 新 URI + 原请求头（去逐跳/凭据），Range 保持本段区间。
+        let mut req2 = hyper::Request::builder()
+            .method(tpl.method.clone())
+            .uri(uri)
+            .body(protocol::empty_body())
+            .map_err(|err| err.to_string())?;
+        for (k, v) in req.headers() {
+            if k.as_str().eq_ignore_ascii_case("host") {
+                continue;
+            }
+            req2.headers_mut().insert(k.clone(), v.clone());
+        }
+        resp = tokio::time::timeout(
+            SEG_HEAD_BUDGET,
+            upstream::h2_send(&up2, &req2, &None::<Bytes>),
+        )
+        .await
+        .map_err(|_| "段跳转后响应头超时".to_string())??;
+    }
+
     if resp.status() != StatusCode::PARTIAL_CONTENT {
         return Err(format!("段回 {}", resp.status()));
     }

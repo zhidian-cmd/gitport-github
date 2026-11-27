@@ -255,12 +255,13 @@ pub(super) async fn acquire_small(
     let futs = segs.iter().map(|&(s, e)| {
         let up = up.clone();
         let tpl = tpl.clone();
+        let log = log.clone();
         async move {
             let mut last = String::new();
             for _ in 0..SEG_ATTEMPTS {
                 let res = tokio::time::timeout(
                     SEG_HEAD_BUDGET,
-                    direct_split::fetch_segment(&up, &tpl, s, e),
+                    direct_split::fetch_segment(&up, &tpl, s, e, &log),
                 )
                 .await;
                 match res {
@@ -321,7 +322,7 @@ pub(super) async fn acquire_small(
             let log = log.clone();
             Box::pin(async move {
                 let (up, _) = crate::pool::get_or_build(&host, &log).await?;
-                let (body, _) = direct_split::fetch_segment(&up, &tpl, from, to).await?;
+                let (body, _) = direct_split::fetch_segment(&up, &tpl, from, to, &log).await?;
                 Ok(FilledSeg {
                     body,
                     owner: format!("pool/{host}"),

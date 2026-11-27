@@ -86,6 +86,7 @@ async fn fetch_one(
     base: u64,
     from: u64,
     to: u64,
+    log: &LogFn,
 ) -> Result<FetchOk, String> {
     let (s, e) = (base + from, base + to);
     let load = mirror::mirror_load(&ch.key);
@@ -115,7 +116,7 @@ async fn fetch_one(
             (body, parts.headers)
         }
         ChannelKind::Direct(up) => {
-            let (body, hs) = direct_split::fetch_segment(&up, &tpl, s, e).await?;
+            let (body, hs) = direct_split::fetch_segment(&up, &tpl, s, e, log).await?;
             (body, hs)
         }
     };
@@ -354,13 +355,14 @@ fn drive(st: DriveState) -> BoxBody {
                         let tpl = st.tpl.clone();
                         let base = st.base;
                         let tx = st.tx.clone();
+                        let log = st.log.clone();
                         st.pending += 1;
                         st.sent_at.insert(idx, Instant::now());
                         tokio::spawn(async move {
                             let t = Instant::now();
                             let msg = match tokio::time::timeout(
                                 FETCH_TIMEOUT,
-                                fetch_one(ch, out, url, tpl, base, from, to),
+                                fetch_one(ch, out, url, tpl, base, from, to, &log),
                             )
                             .await
                             {
@@ -549,6 +551,7 @@ pub(crate) async fn dispatch_range(
                 base,
                 0,
                 len,
+                log,
             ),
         )
         .await
