@@ -237,9 +237,15 @@ fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
                 CD_FAIL
             };
             st.cooldown.insert(idx, now + cd);
-            // 诊断日志：带本段第几次失败 + 区间长度，用来分辨派发器内重试与客户端重发。
+            // 诊断日志：带通道名 + 第几次失败 + 区间长度，看清是哪条镜像/直连失败的。
+            let ch_key = st
+                .panel
+                .channels
+                .get(idx)
+                .map(|c| c.key.as_str())
+                .unwrap_or("?");
             (st.log)(&format!(
-                "[派发器] [{from}..{to}) 第{n}次失败({err}) 区间{}B, 通道冷却 {}ms, 回握持队列",
+                "[派发器] [{from}..{to}) 第{n}次失败({err}) 通道={ch_key} 区间{}B, 冷却 {}ms, 回握持队列",
                 to - from,
                 cd.as_millis()
             ));
