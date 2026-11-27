@@ -71,7 +71,7 @@ impl Tpl {
     }
 
     /// [s,e) → Range: bytes=s-(e-1)；URL/凭据头原样，剥段语义头与逐跳头。
-    fn build(&self, s: u64, e: u64) -> Result<hyper::Request<BoxBody>, String> {
+    pub(super) fn build(&self, s: u64, e: u64) -> Result<hyper::Request<BoxBody>, String> {
         let mut b = hyper::Request::builder()
             .method(self.method.clone())
             .uri(self.uri.clone());
@@ -175,7 +175,7 @@ fn memo_put(key: &str, total: u64, kind: MediaKind) {
 /// 救援链全灭熔断 60s。
 static MEDIA_RESCUE_BREAKER: pool::Breaker = pool::Breaker::new(60);
 
-async fn fetch_segment(
+pub(super) async fn fetch_segment(
     up: &upstream::H2Upstream,
     tpl: &Tpl,
     s: u64,

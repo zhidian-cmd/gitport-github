@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 pub(super) const SEG_BUFFER_MAX: usize = 2 * 1024 * 1024;
 /// 停滞判定 5s。
 pub(super) const STALL_MS: u64 = 5_000;
-/// 稳态速度：首帧后 500ms 基线、600ms 落定取 100ms 增量；增量为 0 时用整段均速兜底。
-const STEADY_BASE_MS: u64 = 500;
-const STEADY_RATE_MS: u64 = 600;
+/// 稳态速度：首帧后 350ms 基线、500ms 落定取 150ms 增量；增量为 0 时用整段均速兜底。
+const STEADY_BASE_MS: u64 = 350;
+const STEADY_RATE_MS: u64 = 500;
 /// 连续多少次补发一个字节都没下到就认输（有进展立刻清零）。
 pub(super) const MAX_DEAD_FILLS: u32 = 6;
 /// 轮询断档超过此值重新起算停滞（忙队首，非上游死）。
@@ -108,10 +108,10 @@ struct Seg {
     got: u64,
     /// 速率起点（首帧到达时刻），算速率用；首帧前为 None。
     first_at: Option<Instant>,
-    /// 稳态窗基线：首帧后 500ms 的 (时刻, 字节)，600ms 算速度。
+    /// 稳态窗基线：首帧后 350ms 的 (时刻, 字节)，500ms 算速度。
     w1_at: Option<Instant>,
     w1_got: u64,
-    /// 段级稳态速度：500→600ms 窗实测；一趟到齐用整段均速。
+    /// 段级稳态速度：350→500ms 窗实测；一趟到齐用整段均速。
     /// 一旦落定值不再变；没样本为 None，不动刀、不进 V_fast。
     steady_rate: Option<f64>,
     /// 首帧前的占位起点，仅用于 last_poll 初始化。
@@ -216,6 +216,25 @@ impl Seg {
     }
 }
 
+/// 段级只读快照：供 download/cutter 判抢占 / shed / 对半切，不暴露可变段本身。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CutView {
+    pub(super) start: u64,
+    /// 已收到位置（含缓冲）。
+    pub(super) pos: u64,
+    pub(super) end: u64,
+    /// 起跑时刻（首帧前由 begin 起算）。
+    pub(super) begin: Instant,
+    pub(super) first_at: Option<Instant>,
+    /// 段级稳态速度 B/s；首帧不足/无样本为 None。
+    pub(super) rate: Option<f64>,
+    /// 推了但没收到字节的持续时间。
+    pub(super) stalled: Option<Duration>,
+    pub(super) done: bool,
+    /// 已被切过（越过刀口即掐流）。
+    pub(super) cut: bool,
+}
+
 pub(super) struct MergeBody {
     /// 按段起点排序，交付线在其中穿行。
     segs: BTreeMap<u64, Seg>,
@@ -225,6 +244,10 @@ pub(super) struct MergeBody {
     total: u64,
     /// 待发请求的区间：缺口、被重分配切掉的尾巴。
     fill: VecDeque<(u64, u64)>,
+    /// 握持的缺口：15% 首块先不发，测速落定+切尾后才释放进 fill 交派发器。
+    held: VecDeque<(u64, u64)>,
+    /// 握持兜底到期：测速一直没落定时也放行，避免首块饿死。
+    held_until: Option<Instant>,
     /// 区间去重含在途（不只查 fill 队列）。
     inflight: HashSet<(u64, u64)>,
     /// 连续"补发一个字节都没下到"的次数，有进展清零。
@@ -264,6 +287,8 @@ impl MergeBody {
             sent: 0,
             total,
             fill: VecDeque::new(),
+            held: VecDeque::new(),
+            held_until: None,
             inflight: HashSet::new(),
             dead_fills: 0,
             last_tick: Instant::now(),
@@ -321,6 +346,56 @@ impl MergeBody {
     /// 取走本拍新落定的段级稳态速度，喂镜像级 EMA；取走即清。
     pub(super) fn take_steady_events(&mut self) -> Vec<(String, f64)> {
         std::mem::take(&mut self.steady_events)
+    }
+
+    /// 切尾器只读快照：段级首帧/停滞/速度，不把可变段借出去。
+    pub(super) fn cut_views(&self) -> Vec<CutView> {
+        let now = Instant::now();
+        self.segs
+            .values()
+            .map(|s| CutView {
+                start: s.start,
+                pos: s.pos(),
+                end: s.end,
+                begin: s.begin,
+                first_at: s.first_at,
+                rate: s.steady_rate,
+                stalled: s.stalled_since.map(|t| now.saturating_duration_since(t)),
+                done: s.done,
+                cut: s.cut,
+            })
+            .collect()
+    }
+
+    /// 握持首块：记进 held，测速落定前不进 fill、不发起。
+    /// 同时起兜底时钟：测速迟迟不落定，到点也放行，避免开头饿死。
+    pub(super) fn hold_head(&mut self, from: u64, to: u64) {
+        if to > from {
+            self.held.push_back((from, to));
+            self.held_until = Some(Instant::now() + Duration::from_secs(2));
+        }
+    }
+
+    /// 是否还有握持未放行的首块。
+    pub(super) fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// 兜底到期：测速一直没落定也该放行。
+    pub(super) fn held_timed_out(&self, now: Instant) -> bool {
+        self.held_until.is_some_and(|t| now >= t)
+    }
+
+    /// 测速落定后解锁：把握持的区间转进待发队列，交给派发器逐片起流。
+    /// 返回解锁的字节数（供日志核对）。
+    pub(super) fn release_held(&mut self) -> u64 {
+        self.held_until = None;
+        let mut bytes = 0;
+        while let Some(iv) = self.held.pop_front() {
+            bytes += iv.1.saturating_sub(iv.0);
+            self.queue_fill(iv.0, iv.1);
+        }
+        bytes
     }
 
     /// 取待发区间；派出登记在途，回来才清。
@@ -550,7 +625,8 @@ impl MergeBody {
     }
 
     /// 边界缩到 cut，[cut, old_end) 排补发；cut == pos 整段让出，到新边界掐流。
-    fn cut(&mut self, start: u64, cut: u64) -> Option<(u64, u64)> {
+    /// 切尾器与 rebalance 共用这一个执行口，不让两套切口逻辑打架。
+    pub(super) fn cut(&mut self, start: u64, cut: u64) -> Option<(u64, u64)> {
         let seg = self.segs.get_mut(&start)?;
         let old_end = seg.end;
         if cut < seg.pos() || cut >= old_end {
@@ -589,7 +665,9 @@ impl hyper::body::Body for MergeBody {
                 .map(|(&k, _)| k)
                 .filter(|k| me.segs.get(k).is_some_and(|s| sent < s.end));
             let Some(k) = key else {
-                // 洞还没补上（补发在路上），定时器会来叫醒。
+                // 开头是握持洞（15% 首块未放行）：仍要泵其余段跑出速度样本，
+                // 否则测速事件永远不来、首块永不解锁。洞等派发器补上。
+                me.fill_all(cx);
                 return std::task::Poll::Pending;
             };
             // 缩边界后父流还在跑：交到新边界就放手，连接不必再读。

@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
  mod asset_store;
  mod defuse;
+mod download;
 mod entry;
  mod direct_split;
  mod merge;

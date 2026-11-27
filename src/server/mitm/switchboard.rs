@@ -1,6 +1,6 @@
 //! 总机：URL 级分诊单点；镜像回落域→镜像加速，切片资格域→直连切片，其余→直连；mitm_http 只管缓冲与善后。
 use super::{
-    direct_split, dns_direct_fetch, gh_defuse, get_direct, mirror, mirror_or_direct,
+    direct_split, dns_direct_fetch, download, gh_defuse, get_direct, mirror, mirror_or_direct,
     mitm_unavailable, UpstreamInfo,
 };
 use super::super::protocol::BoxBody;
@@ -27,6 +27,13 @@ pub(super) async fn dispatch(
     axum::response::Response<BoxBody>,
 > {
     let is_simple = is_simple(out_body.method());
+    // 阶段①下载门：四类无 Range GET 在池内闭环拉 <4MB；不接/失败一律回下方原链路。
+    // 带 Range 不进门（大小已知，属阶段②派发器），行为完全不变。
+    if is_simple {
+        if let Some(resp) = download::enter(log, out_body, host, info).await {
+            return Ok((resp, "download-pool"));
+        }
+    }
     // 镜像回落域：镜像链 + 直连竞速，全部耗尽才 502。
     if is_simple
         && pool::route::is_mirror_route(host, out_body.method().as_str(), path)

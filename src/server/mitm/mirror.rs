@@ -34,7 +34,7 @@ const ASSUMED_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) struct MirrorLoad {
     pub(super) in_flight_bytes: AtomicU64,
     pub(super) in_flight_streams: AtomicU64,
-    /// 单流稳态速度 B/s EMA(α=1/4)，取切片段 500-600ms 窗；ECT 分母=速度×在途流数，0=无历史垫底。
+    /// 单流稳态速度 B/s EMA(α=1/4)，取切片段 350-500ms 窗；ECT 分母=速度×在途流数，0=无历史垫底。
     pub(super) steady_rate_bps: AtomicU64,
     /// 失败降权到期时刻(纪元 ms)，0=健康；超时短窗、硬错长窗。
     pub(super) fail_until: AtomicU64,
@@ -100,7 +100,7 @@ pub(super) fn note_ramp(load: &MirrorLoad, ms: u64) {
     load.ramp_ms.store(ema, Ordering::Relaxed);
 }
 
-/// 段级稳态速度入账（EMA α=1/4），MergeBody 于 600ms 窗/提前收尾时交；0(空窗)不写。
+/// 段级稳态速度入账（EMA α=1/4），MergeBody 于 500ms 窗/提前收尾时交；0(空窗)不写。
 pub(super) fn note_steady(mirror: &str, bps: f64) {
     if !bps.is_finite() || bps <= 0.0 {
         return;
@@ -825,15 +825,17 @@ fn segment_range(s: u64, end: u64) -> Result<http::HeaderValue, String> {
     http::HeaderValue::from_str(&format!("bytes={s}-{end}")).map_err(|err| err.to_string())
 }
 
-/// 无 Range 固定 16 片；带 Range 按候选数每家一片，并行度归下载器。
-const NATIVE_DOWNLOAD_SEGS: usize = 16;
+/// 无 Range 首块占比（千分比）：15% 整块握持，测速落定后交派发器起流；
+/// 其余 85% 按镜像+直连家数拆片立即并发，边下边出速度样本。带 Range 不设首块。
+const NATIVE_HEAD_PERMILLE: u64 = 150;
 
-/// 分流：无 Range → 16 片；有 Range → 每家一片。
-fn split_want(no_range: bool, candidates: usize) -> usize {
+/// 切片计划：(首块字节数, 立即发的片数)。
+/// 无 Range → 15% 首块握持 + 85% 按家数每家一片；带 Range → 无首块，按家数每家一片。
+fn split_plan(no_range: bool, candidates: usize, len: u64) -> (u64, usize) {
     if no_range {
-        NATIVE_DOWNLOAD_SEGS
+        (len * NATIVE_HEAD_PERMILLE / 1000, candidates.max(1))
     } else {
-        candidates
+        (0, candidates)
     }
 }
 
@@ -938,14 +940,15 @@ async fn split_download(
             }
         },
     };
-    // 无 Range 固定 16 片；带 Range 校准期按候选数每家一片，同一批 5ms 窗出成绩。
-    let want = split_want(range.is_none(), idle.len());
-    let segs = merge::split_even(base, len, want);
+    // 无 Range：头 15% 整块握持，尾 85% 按家数每家一片并发测速；带 Range 全长按家数每家一片。
+    let (head_len, want) = split_plan(range.is_none(), idle.len(), len);
+    let segs = merge::split_even(base + head_len, len - head_len, want);
     if segs.len() < 2 {
         return Ok(None);
     }
     (log)(&format!(
-        "[切片] {host}{path} 切 {} 段(每镜像一片), 并发拉取",
+        "[切片] {host}{path} 头块 {}KB 握持, 尾 {} 段(每家一片)并发测速",
+        head_len / 1024,
         segs.len()
     ));
     // 有镜像兜底才给直连设按跳预算；零镜像时不设预算。
@@ -1146,6 +1149,9 @@ async fn split_download(
         log: log.clone(),
     };
     let mut mb = MergeBody::new(bodies, len);
+    // 无 Range：头 15% 整块握持，开头留洞；尾块测速落定+切尾后才放行给派发器起流。
+    // head_len=0（带 Range）时 hold_head 空操作，行为不变。
+    mb.hold_head(0, head_len);
     // 开场失败的段立刻排队补发。
     for (a, b) in failed {
         mb.queue_fill(a, b);
@@ -1421,7 +1427,7 @@ pub(super) fn drive_split(mb: MergeBody, ctx: SplitCtx) -> BoxBody {
                             let _ = tx.send(msg).await;
                         });
                     }
-                    // 段级稳态速度落定(600ms 窗/提前收尾) → 喂镜像级 EMA。
+                    // 段级稳态速度落定(500ms 窗/提前收尾) → 喂镜像级 EMA。
                     for (owner, rate) in mb.take_steady_events() {
                         note_steady(&owner, rate);
                     }
@@ -1433,6 +1439,7 @@ pub(super) fn drive_split(mb: MergeBody, ctx: SplitCtx) -> BoxBody {
                             (ctx.log)(&format!("[切片] {} 有段停滞, 尾巴转补发", ctx.host));
                             continue;
                         }
+                        // 先切尾：rebalance 有「fill 非空就不切」的守卫，首块放行必须排在它后面。
                         let moved = mb.rebalance(now);
                         if moved > 0 {
                             let owner = mb.last_cut_owner.as_deref().unwrap_or("?");
@@ -1453,6 +1460,24 @@ pub(super) fn drive_split(mb: MergeBody, ctx: SplitCtx) -> BoxBody {
                                 ctx.host,
                                 moved / 1024
                             ));
+                        }
+                        // 测速落定（或兜底到期）→ 放行握持的首块进 fill。
+                        // 与切尾的坑同拍入队，一起交派发器 take_fill 逐片起流。
+                        let released = if mb.has_held() && (done_event || mb.held_timed_out(now)) {
+                            let n = mb.release_held();
+                            if n > 0 {
+                                (ctx.log)(&format!(
+                                    "[切片] {} 测速落定, 放行首块 {}KB 交派发器",
+                                    ctx.host,
+                                    n / 1024
+                                ));
+                            }
+                            n
+                        } else {
+                            0
+                        };
+                        // 切了尾或放了首块 → 回循环顶部，派发器把新坑逐片起流。
+                        if moved > 0 || released > 0 {
                             continue;
                         }
                     }

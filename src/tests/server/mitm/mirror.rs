@@ -31,22 +31,33 @@ fn mirror_chain_cap_scope() {
     }
 }
 
-/// 浏览器原生下载（无 Range）固定 16 片，带 Range 的校准期仍每家一片；现有 split_even 据此零缝覆盖。
+/// 浏览器原生下载（无 Range）：头 15% 整块握持，尾 85% 按家数每家一片。
+/// 带 Range 的校准期仍整份按家数每家一片，不设握持头。
 #[test]
-fn native_download_splits_into_sixteen_segments() {
-    assert_eq!(split_want(true, 11), 16, "无 Range 固定 16 片");
-    assert_eq!(split_want(false, 11), 11, "带 Range 校准仍每家一片");
-    assert_eq!(split_want(true, 1), 16, "候选只有 1 家也报 16（split_even 会收缩到字节数）");
+fn native_download_splits_head_hold_and_tail_per_candidate() {
+    let len = 8 * 1024 * 1024;
+    let (head, want) = split_plan(true, 11, len);
+    assert_eq!(head, len * 150 / 1000, "无 Range 头块 = 总长 15%");
+    assert_eq!(want, 11, "尾块按候选数每家一片");
 
-    let segs = merge::split_even(0, 8 * 1024 * 1024, split_want(true, 11));
-    assert_eq!(segs.len(), 16);
-    let mut next = 0;
-    for (s, e) in segs {
-        assert_eq!(s, next, "段间零缝");
+    let (head_r, want_r) = split_plan(false, 11, len);
+    assert_eq!(head_r, 0, "带 Range 不设握持头");
+    assert_eq!(want_r, 11, "带 Range 仍每家一片");
+
+    let (_, want_one) = split_plan(true, 1, len);
+    assert_eq!(want_one, 1, "候选 1 家时尾块 1 片（split_even 会收缩到字节数）");
+
+    // 尾块零缝覆盖 [head, len)，与握持头拼起来正好整份。
+    let tail = merge::split_even(head, len - head, want);
+    assert_eq!(tail.len(), 11);
+    let mut next = head;
+    for (s, e) in tail {
+        assert_eq!(s, next, "尾块段间零缝");
         assert!(e > s, "每段至少 1 字节");
         next = e;
     }
-    assert_eq!(next, 8 * 1024 * 1024, "覆盖到文件尾");
+    assert_eq!(next, len, "尾块覆盖到文件尾");
+    assert_eq!(head + (len - head), len, "头 + 尾 = 整份");
 }
 
 #[test]

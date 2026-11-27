@@ -505,7 +505,7 @@ fn segment_completion_raises_done_probe() {
     assert!(!m.take_done_probe(), "取走即清，避免重复触发");
 }
 
-/// 稳态采样：首帧 burst 不进分子，只用 500→600ms 窗内的实收字节算速度。
+/// 稳态采样：首帧 burst 不进分子，只用 350→500ms 窗内的实收字节算速度。
 #[test]
 fn steady_rate_uses_only_post_first_frame_window() {
     let now = Instant::now();
@@ -517,23 +517,23 @@ fn steady_rate_uses_only_post_first_frame_window() {
     s.on_first_frame(first);
     s.got = 800 * 1024;
     assert!(
-        !s.sample_steady(first + Duration::from_millis(400)),
-        "没到 500ms 基线不落定"
+        !s.sample_steady(first + Duration::from_millis(300)),
+        "没到 350ms 基线不落定"
     );
 
-    // 500ms 基线：此刻 got 已是首帧+首帧后那 1000B。
-    let base = first + Duration::from_millis(500);
+    // 350ms 基线：此刻 got 已是首帧+首帧后那 1000B。
+    let base = first + Duration::from_millis(350);
     s.got += 1000;
     assert!(!s.sample_steady(base), "基线拍只记快照，不落定");
 
-    // 600ms：窗内又收 1000B（100ms）→ 10000B/s。
-    let end = first + Duration::from_millis(600);
+    // 500ms：窗内又收 1000B（150ms）→ 6666.67B/s。
+    let end = first + Duration::from_millis(500);
     s.got += 1000;
-    assert!(s.sample_steady(end), "600ms 应落定稳态速度");
+    assert!(s.sample_steady(end), "500ms 应落定稳态速度");
     let r = s.steady_rate.unwrap();
     assert!(
-        (r - 10_000.0).abs() < 100.0,
-        "只用窗内 1000B/100ms 算，首帧 burst 不进分子: {r}"
+        (r - 1000.0 / 0.15).abs() < 100.0,
+        "只用窗内 1000B/150ms 算，首帧 burst 不进分子: {r}"
     );
     // 落定后不再变：后续再收多少都不改。
     s.got += 1_000_000;
@@ -541,7 +541,7 @@ fn steady_rate_uses_only_post_first_frame_window() {
     assert_eq!(s.steady_rate.unwrap(), r, "稳态速度一旦落定不再变");
 }
 
-/// 提前收尾的路：一趟到齐等不到 600ms 窗，用已知区间长度算全程均速，不从 got 累加、不剔首帧。
+/// 提前收尾的路：一趟到齐等不到 500ms 窗，用已知区间长度算全程均速，不从 got 累加、不剔首帧。
 #[test]
 fn early_finish_freeze_uses_known_range() {
     let now = Instant::now();
@@ -581,4 +581,60 @@ fn dead_fill_counter_resets_on_progress() {
     let mut out = Vec::new();
     assert!(drain(&mut m, &mut out));
     assert!(!m.exhausted(), "字节流动起来就该清零");
+}
+
+
+/// 握持首块：hold 期间不进 fill、开头洞不交付；release 后按字节序补回派发队列。
+#[test]
+fn hold_then_release_head_block() {
+    let now = Instant::now();
+    // 尾块在 [15, 100)，头块 [0, 15) 握持。
+    let mut m = MergeBody::new(vec![t(15, 100, now, seg(&[b'B'; 85]))], 100);
+    m.hold_head(0, 15);
+    assert!(m.has_held(), "首块应处于握持态");
+    assert!(m.fill.is_empty(), "握持期间不进 fill");
+
+    // 开头是洞：泵尾块也不吐字节（交付线卡在 0）。
+    let mut out = Vec::new();
+    drain(&mut m, &mut out);
+    assert!(out.is_empty(), "头块未放行时不交付任何字节");
+
+    // 测速落定 → 放行：头块进 fill，交给派发器取走起流。
+    let n = m.release_held();
+    assert_eq!(n, 15, "放行字节数 = 头块长度");
+    assert!(!m.has_held(), "放行后不再握持");
+    assert_eq!(m.take_fill(), Some((0, 15)), "头块排进派发队列");
+
+    // 起流回来 feed 头块后，交付线贯通，头尾按序吐出。
+    m.feed(0, 15, now, seg(&[b'A'; 15]), "test".to_string(), 0);
+    drain(&mut m, &mut out);
+    assert_eq!(out.len(), 100, "头尾合计 100 字节");
+    assert!(out[..15].iter().all(|&b| b == b'A'), "先头块");
+    assert!(out[15..].iter().all(|&b| b == b'B'), "后尾块");
+}
+
+/// 兜底到期也放行：测速一直不落定时，靠 held_until 避免头块饿死。
+#[test]
+fn held_head_releases_on_timeout() {
+    let now = Instant::now();
+    let mut m = MergeBody::new(vec![t(15, 100, now, seg(&[b'B'; 85]))], 100);
+    m.hold_head(0, 15);
+    assert!(!m.held_timed_out(now), "刚握持不该到期");
+    // 把兜底时钟拨到过去，模拟测速迟迟不落定。
+    m.held_until = Some(now - Duration::from_millis(1));
+    assert!(m.held_timed_out(now), "到期应放行");
+    m.release_held();
+    assert_eq!(m.take_fill(), Some((0, 15)));
+}
+
+/// 带 Range 无握持：head_len=0 时 hold_head 空操作，行为不变。
+#[test]
+fn hold_head_zero_is_noop() {
+    let now = Instant::now();
+    let mut m = MergeBody::new(vec![t(0, 40, now, seg(&[b'A'; 40]))], 40);
+    m.hold_head(0, 0);
+    assert!(!m.has_held(), "零长度不握持");
+    let mut out = Vec::new();
+    drain(&mut m, &mut out);
+    assert_eq!(out.len(), 40, "正常交付");
 }
