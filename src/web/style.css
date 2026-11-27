@@ -190,6 +190,8 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 #logsBox .lg{display:flex;gap:10px;align-items:flex-start;padding:0 2px}
 #logsBox .lg .lt{flex:none;width:70px;color:#4a5768;font-variant-numeric:tabular-nums}
 #logsBox .lg .lm{flex:1;min-width:0;white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere}
+#logsBox .lg .lg-more{flex:none;color:var(--sub);cursor:pointer;user-select:none;white-space:nowrap}
+#logsBox .lg .lg-more:hover{text-decoration:underline}
 #logsBox .lg.err{color:#c9837c}   /* 柔化红：低饱和，长行不刺眼 */
 #logsBox .lg.warn{color:#c2a35e}  /* 柔化黄：降级/冷却类 */
 #logsBox .lg.ok{color:#7fbf98}    /* 柔化绿：成功路径（主线：用通道） */

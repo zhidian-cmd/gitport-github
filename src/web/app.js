@@ -113,8 +113,30 @@ async function refreshLogs() {
       ts.textContent = m ? '[' + m[1] + ']' : '';
       const msg = document.createElement('span');
       msg.className = 'lm';
-      msg.textContent = m ? m[2] : l;
-      row.append(ts, msg);
+      const full = m ? m[2] : l;
+      // 超长日志（如带签名的 release URL）默认只显示前 120 字，点「展开」看全文。
+      if (full.length > 120) {
+        msg.dataset.full = full;
+        msg.textContent = full.slice(0, 120) + ' …';
+        const more = document.createElement('span');
+        more.className = 'lg-more';
+        more.textContent = '展开';
+        more.onclick = () => {
+          if (msg.dataset.open === '1') {
+            msg.textContent = full.slice(0, 120) + ' …';
+            more.textContent = '展开';
+            msg.dataset.open = '';
+          } else {
+            msg.textContent = full;
+            more.textContent = '收起';
+            msg.dataset.open = '1';
+          }
+        };
+        row.append(ts, msg, more);
+      } else {
+        msg.textContent = full;
+        row.append(ts, msg);
+      }
       frag.appendChild(row);
     }
     box.appendChild(frag);
@@ -122,6 +144,18 @@ async function refreshLogs() {
     if ($('autoScroll').checked && atBottom) box.scrollTop = box.scrollHeight;
   }
   logSeq = d.latest;
+}
+
+// 复制全部：折叠行取 dataset.full 的完整文本，未折叠行取 textContent。
+function copyAllLogs() {
+  const box = $('logsBox');
+  const text = Array.from(box.children).map(row => {
+    const msg = row.querySelector('.lm');
+    if (!msg) return row.textContent;
+    const ts = row.querySelector('.lt');
+    return (ts ? ts.textContent : '') + (msg.dataset.full || msg.textContent);
+  }).join('\n');
+  copyText(text);
 }
 
 async function clearLogs() {
