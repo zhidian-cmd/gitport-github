@@ -168,18 +168,14 @@ fn plan_small_is_seamless_and_obeys_tiers() {
 }
 
 #[test]
-fn detector_distinguishes_done_from_frozen() {
+fn detector_marks_channel_active_by_streams() {
     use super::super::mirror::MirrorLoad;
     use std::sync::atomic::Ordering;
     let load = MirrorLoad::default();
-    // 流数归零 = 片下完，通道转闲：不是冻结。
+    // 流数归零 = 片下完，通道转闲，可派新片。
     assert!(!detector_active(&load));
-    assert!(!detector_frozen(&load, 100, 100));
     load.in_flight_streams.store(1, Ordering::Relaxed);
     assert!(detector_active(&load));
-    // 有流但字节不动才叫冻结。
-    assert!(detector_frozen(&load, 100, 100));
-    assert!(!detector_frozen(&load, 100, 90));
 }
 
 #[test]

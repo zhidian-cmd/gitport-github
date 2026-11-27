@@ -72,6 +72,11 @@ pub(crate) async fn enter(
     }
     let chain_host = crate::pool::route::mirror_chain_host(host, &path);
     if let Some(range) = out.headers().get(http::header::RANGE).and_then(|v| v.to_str().ok()) {
+        // 诊断日志：记原始 Range + 来源，用来分辨下载器在探片 / 预取 / 真下载。
+        (log)(&format!(
+            "[下载门] {host}{path} Range={range} source={:?}",
+            source_of(out)
+        ));
         let Some((base, Some(hi))) = super::merge::parse_range(Some(range)) else {
             return None; // 开区间/多区间：原链路单流
         };

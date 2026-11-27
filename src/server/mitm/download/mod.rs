@@ -23,7 +23,7 @@ mod timer;
 pub(crate) use gate::{enter, Source};
 // 纯逻辑判定只给单测用：生产路径走 enter → pool::acquire_small，不留死导出。
 #[cfg(test)]
-pub(super) use detector::{active as detector_active, frozen as detector_frozen};
+pub(super) use detector::active as detector_active;
 #[cfg(test)]
 pub(crate) use dispatcher::schedule;
 #[cfg(test)]

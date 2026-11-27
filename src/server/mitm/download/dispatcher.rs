@@ -172,7 +172,6 @@ struct DriveState {
     tpl: Tpl,
     base: u64,
     log: LogFn,
-    last_bytes: HashMap<String, u64>,
     sent_at: HashMap<usize, Instant>,
     /// 段起点 → 上次动刀时刻，切尾防抖。
     cut_last: HashMap<u64, Instant>,
@@ -229,8 +228,10 @@ fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
                 CD_FAIL
             };
             st.cooldown.insert(idx, now + cd);
+            // 诊断日志：带本段第几次失败 + 区间长度，用来分辨派发器内重试与客户端重发。
             (st.log)(&format!(
-                "[派发器] [{from}..{to}) 起流失败({err}), 通道冷却 {}ms, 回握持队列",
+                "[派发器] [{from}..{to}) 第{n}次失败({err}) 区间{}B, 通道冷却 {}ms, 回握持队列",
+                to - from,
                 cd.as_millis()
             ));
             st.mb.retry_fill(from, to);
@@ -286,7 +287,7 @@ fn run_cutter(st: &mut DriveState, now: Instant) {
     }
 }
 
-/// 驱动循环：先收结果 → 稳态落定 → 切尾 → n/m 派发 → 冻结本拍跳过 → 泵数据/体检。
+/// 驱动循环：先收结果 → 稳态落定 → 切尾 → n/m 派发（ECT 排序）→ 泵数据/体检。
 fn drive(st: DriveState) -> BoxBody {
     let stream = unfold(st, move |mut st| {
         async move {
@@ -310,33 +311,12 @@ fn drive(st: DriveState) -> BoxBody {
                 while let Some(seg) = st.mb.take_fill() {
                     st.held.push_back(seg);
                 }
-                // 冻结通道只本拍跳过，不从面板永久剔除：切尾器会处理它的段，
-                // 流归零（片下完）后下一拍自然恢复可派。
-                let mut skip = std::collections::HashSet::new();
-                for &i in &st.idle {
-                    let ch = &st.panel.channels[i];
-                    let load = mirror::mirror_load(&ch.key);
-                    let b = detector::bytes(&load);
-                    let prev = *st.last_bytes.entry(ch.key.clone()).or_insert(b);
-                    st.last_bytes.insert(ch.key.clone(), b);
-                    if detector::frozen(&load, prev, b) {
-                        skip.insert(i);
-                    }
-                }
-                if !skip.is_empty() {
-                    (st.log)(&format!("[派发器] {} 条通道冻结, 本拍跳过", skip.len()));
-                }
-                // 全冻结时不能把请求吊死：仍放行一条，由切尾器继续盯它的段。
-                if skip.len() == st.idle.len() {
-                    if let Some(&i) = st.idle.first() {
-                        skip.remove(&i);
-                    }
-                }
+                // 通道选择只靠 ECT：卡住的通道在途字节/爬坡高、得分大，自然排后面。
+                // 不再单独判"冻结跳过"——切尾器另看段级停滞，两者职责不重叠。
                 let mut candidates: Vec<usize> = st
                     .idle
                     .iter()
                     .copied()
-                    .filter(|i| !skip.contains(i))
                     .filter(|i| st.cooldown.get(i).map_or(true, |t| now >= *t))
                     // 静止 = 面板读出没流在跑；idle 是收完回执的名单，两者都满足才算可派。
                     .filter(|i| !detector::active(&mirror::mirror_load(
@@ -486,7 +466,6 @@ pub(crate) async fn dispatch_no_range(
         tpl: Tpl::of(out),
         base: 0,
         log: log.clone(),
-        last_bytes: HashMap::new(),
         sent_at: HashMap::new(),
         cut_last: HashMap::new(),
         cooldown: HashMap::new(),
@@ -603,7 +582,6 @@ pub(crate) async fn dispatch_range(
         tpl,
         base,
         log: log.clone(),
-        last_bytes: HashMap::new(),
         sent_at: HashMap::new(),
         cut_last: HashMap::new(),
         cooldown: HashMap::new(),

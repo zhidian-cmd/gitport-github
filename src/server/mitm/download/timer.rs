@@ -1,6 +1,6 @@
 //! 通道计时器（阶段②）：ECT 打分 + 快完成速度样本。
-//! 爬坡/首字节/稳态/冻结由 mirror.rs 的 MirrorLoad 与 detector 供数：
-//! 稳态 350ms+150ms 窗口落定后每 100ms 由 MergeBody 刷新；流数归零=片下完，单记下完耗时，不判冻结。
+//! 爬坡/首字节/稳态由 mirror.rs 的 MirrorLoad 供数：
+//! 稳态 350ms+150ms 窗口落定后每 100ms 由 MergeBody 刷新；流数归零=片下完，单记下完耗时。
 use super::mirror::MirrorLoad;
 use std::sync::atomic::Ordering;
 
