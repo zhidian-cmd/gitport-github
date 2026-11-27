@@ -96,6 +96,25 @@ function logTone(l) {
   return '';
 }
 
+/* 只折叠「长 URL」本身，不折叠整行：带 SAS/JWT 签名的 release 链接动辄上千字符，
+   而普通日志行（哪怕 200 字中文）一律原样显示，避免误杀。
+   头取到查询串起点（域名+完整路径，一眼能认出是哪个文件），尾取最后一段参数
+   （response-content-type 之类），中间只留一句省略说明。 */
+const LONG_URL = /(?:https?:\/\/)?[A-Za-z0-9][A-Za-z0-9._-]*\.[A-Za-z]{2,}\/\S*/g;
+function foldUrl(u) {
+  if (u.length < 120) return u;
+  const q = u.indexOf('?');
+  // 路径本身就不短时退回按字数切，别把整条路径都吐出来。
+  const cut = q > 0 && q <= 120 ? q + 1 : 90;
+  // 尾部按最后一个参数整段保留（response-content-type 这类要完整才看得懂），过长才退回按字数切。
+  const amp = u.lastIndexOf('&');
+  const tailStart = amp > cut && u.length - amp <= 60 ? amp : u.length - 44;
+  return u.slice(0, cut) + '…(省略 ' + (tailStart - cut) + ' 字)…' + u.slice(tailStart);
+}
+function foldLine(s) {
+  return s.replace(LONG_URL, foldUrl);
+}
+
 async function refreshLogs() {
   let d;
   try { d = await (await fetch('/api/logs?after=' + logSeq)).json(); } catch (e) { return; }
@@ -114,23 +133,19 @@ async function refreshLogs() {
       const msg = document.createElement('span');
       msg.className = 'lm';
       const full = m ? m[2] : l;
-      // 超长日志（如带签名的 release URL）默认只显示前 120 字，点「展开」看全文。
-      if (full.length > 120) {
+      // 只折叠行内那种带签名超长查询串的 URL，其余行无论多长都原样显示（不整行截断）。
+      const folded = foldLine(full);
+      if (folded !== full) {
         msg.dataset.full = full;
-        msg.textContent = full.slice(0, 120) + ' …';
+        msg.textContent = folded;
         const more = document.createElement('span');
         more.className = 'lg-more';
         more.textContent = '展开';
         more.onclick = () => {
-          if (msg.dataset.open === '1') {
-            msg.textContent = full.slice(0, 120) + ' …';
-            more.textContent = '展开';
-            msg.dataset.open = '';
-          } else {
-            msg.textContent = full;
-            more.textContent = '收起';
-            msg.dataset.open = '1';
-          }
+          const open = msg.dataset.open === '1';
+          msg.textContent = open ? folded : full;
+          more.textContent = open ? '展开' : '收起';
+          msg.dataset.open = open ? '' : '1';
         };
         row.append(ts, msg, more);
       } else {
