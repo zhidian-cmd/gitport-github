@@ -96,23 +96,22 @@ function logTone(l) {
   return '';
 }
 
-/* 只折叠「长 URL」本身，不折叠整行：带 SAS/JWT 签名的 release 链接动辄上千字符，
-   而普通日志行（哪怕 200 字中文）一律原样显示，避免误杀。
-   头取到查询串起点（域名+完整路径，一眼能认出是哪个文件），尾取最后一段参数
-   （response-content-type 之类），中间只留一句省略说明。 */
-const LONG_URL = /(?:https?:\/\/)?[A-Za-z0-9][A-Za-z0-9._-]*\.[A-Za-z]{2,}\/\S*/g;
-function foldUrl(u) {
-  if (u.length < 120) return u;
+/* 只认这一种链接：release-assets 的资产下载地址（/github-production-release-asset/ 后面
+   挂一长串 SAS 签名查询串）。命中就把 URL 的中间折掉——头留到「?」为止（域名+完整路径），
+   尾留最后一个查询参数；不看字数，不匹配的行一律原样显示。 */
+const SIGNED_ASSET =
+  /(?:https?:\/\/)?release-assets\.githubusercontent\.com\/github-production-release-asset\/\S+/g;
+
+function foldOne(u) {
   const q = u.indexOf('?');
-  // 路径本身就不短时退回按字数切，别把整条路径都吐出来。
-  const cut = q > 0 && q <= 120 ? q + 1 : 90;
-  // 尾部按最后一个参数整段保留（response-content-type 这类要完整才看得懂），过长才退回按字数切。
+  if (q < 0) return u;
   const amp = u.lastIndexOf('&');
-  const tailStart = amp > cut && u.length - amp <= 60 ? amp : u.length - 44;
-  return u.slice(0, cut) + '…(省略 ' + (tailStart - cut) + ' 字)…' + u.slice(tailStart);
+  if (amp <= q) return u; // 只有一个参数，折了也没变化
+  return u.slice(0, q + 1) + '…(省略 ' + (amp - q - 1) + ' 字)…' + u.slice(amp);
 }
+
 function foldLine(s) {
-  return s.replace(LONG_URL, foldUrl);
+  return s.replace(SIGNED_ASSET, foldOne);
 }
 
 async function refreshLogs() {
