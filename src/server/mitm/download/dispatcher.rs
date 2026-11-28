@@ -187,7 +187,6 @@ struct DriveState {
     /// 上次 500ms 结算时刻：活跃通道平滑速度进 EWMV。
     last_settle: Instant,
     pending: usize,
-    dead: u8,
 }
 
 /// 起流结果回执：成功喂 MergeBody，失败把坑交回握持队列，通道转闲。
@@ -466,23 +465,8 @@ fn drive(st: DriveState) -> BoxBody {
                         });
                     }
                 }
-                // 全无在途、握持也空但没交完 → 失败收尾，别吊死请求。
-                if st.pending == 0 && st.held.is_empty() && st.mb.sent() < st.mb.total() {
-                    st.dead += 1;
-                    if st.dead >= 10 {
-                        (st.log)(&format!(
-                            "[派发器] 片源耗尽 {}/{}, 放弃",
-                            st.mb.sent(),
-                            st.mb.total()
-                        ));
-                        return Some((
-                            Err(std::io::Error::other("派发器片源耗尽")),
-                            st,
-                        ));
-                    }
-                } else {
-                    st.dead = 0;
-                }
+                // 不设"无进展就放弃"的兜底：有洞必有坑在队列/在途/活段（queue_fill 五条
+                // 产生源全审计过），卡流的恢复归切尾器抢占与看门狗重拨，误伤健康流的事不再干。
                 let wake = tokio::select! {
                     Some(msg) = st.rx.recv() => Wake::Fed(msg),
                     r = tokio::time::timeout(TICK, std::future::poll_fn(|cx| {
@@ -555,7 +539,6 @@ pub(crate) async fn dispatch_no_range(
         redialed: HashMap::new(),
         last_settle: Instant::now(),
         pending: 0,
-        dead: 0,
         panel,
     };
     let body = drive(st);
@@ -674,7 +657,6 @@ pub(crate) async fn dispatch_range(
         redialed: HashMap::new(),
         last_settle: Instant::now(),
         pending: 0,
-        dead: 0,
         panel,
     };
     let body = drive(st);
