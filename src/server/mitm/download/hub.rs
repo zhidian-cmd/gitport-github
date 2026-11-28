@@ -176,6 +176,16 @@ impl HubLedger {
         self.settle_inner(v)
     }
 
+    /// 500ms 结算（池调令入口）：stalled=true = 有在途流但 1s 没收到帧——
+    /// 体流装死，这窗样本记 0，方差断崖拉高（公式一"QoS 真抽风"用例），ECT 当场排后。
+    pub fn settle_stalled(&self, stalled: bool) -> bool {
+        if stalled {
+            self.settle_inner(0.0)
+        } else {
+            self.settle()
+        }
+    }
+
     fn settle_inner(&self, v: f64) -> bool {
         let n = self.settled.load(Ordering::Relaxed);
         self.settled.store(n.saturating_add(1), Ordering::Relaxed);

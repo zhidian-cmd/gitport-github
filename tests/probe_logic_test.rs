@@ -193,4 +193,24 @@ fn scene_e_settle_variance_and_penalty() {
     live.record_frame(KB64);
     assert!(live.settle(), "有速度就能落样本");
     assert_eq!(live.penalty(), 1.0, "首样本信任门槛");
+
+    // 场景 F：burst 后装死（体流 1s 没帧，settle_stalled(true) 样本记 0）。
+    // 高速样本立住的均值被 0 样本砸出断崖方差，惩罚顶格——公式一"QoS 真抽风"用例。
+    let ghost = HubLedger::new();
+    for _ in 0..4 {
+        ghost.settle_sample(100.0);
+    }
+    assert!((ghost.penalty() - 1.0).abs() < EPS, "burst 期稳如老狗");
+    ghost.settle_stalled(true);
+    let pf = ghost.penalty();
+    println!("[F] 装死一窗后 penalty={pf:.3}");
+    assert!(pf > 1.5, "断崖方差必须现形: {pf}");
+    assert!(pf <= 4.0, "惩罚封顶 4");
+    // 恢复后好样本把惩罚洗回去。
+    for _ in 0..60 {
+        ghost.settle_sample(100.0);
+    }
+    let pr = ghost.penalty();
+    println!("[F] 恢复 60 窗后 penalty={pr:.3}");
+    assert!(pr < pf && pr < 1.2, "装死记忆指数衰减: {pr}");
 }

@@ -76,17 +76,31 @@ fn scheduler_implements_nm_rules() {
     // m==n：一一对应（按大小排序派出）。
     let held = vec![seg(0, 100), seg(100, 300)];
     assert_eq!(schedule(held, 2), vec![seg(100, 300), seg(0, 100)]);
-    // m<n：从最大片按 avg 切；剩余不足 avg 留作一片。
-    // 与方案示例一致（800/400，avg=600）→ 切成 600/200/400 共 3 片给 3 条通道。
-    let held = vec![seg(0, 800), seg(800, 1200)];
-    let out = schedule(held, 4);
-    assert_eq!(out, vec![seg(0, 600), seg(600, 800), seg(800, 1200)]);
-    assert!(out.windows(2).all(|w| w[0].1 <= w[1].0));
-    // 带 Range 只有 1 片：n>1 也切不出，整片派，不预切成碎段。
+    // m<n：avg=总字节÷通道数 二次切分，保证每个通道一片（800KB 一片、4 通道 → 4×200KB）。
+    let out = schedule(vec![seg(0, 800_000)], 4);
     assert_eq!(
-        schedule(vec![seg(0, 23 * 1024)], 4),
-        vec![seg(0, 23 * 1024)]
+        out,
+        vec![seg(0, 200_000), seg(200_000, 400_000), seg(400_000, 600_000), seg(600_000, 800_000)]
     );
+    // 多片也照切（总 1.2MB、n=4、avg=300K）：零缝全覆盖，可以多于 n 片（余片回握持队列）。
+    let out = schedule(vec![seg(0, 800_000), seg(800_000, 1_200_000)], 4);
+    assert_eq!(
+        out,
+        vec![
+            seg(0, 300_000),
+            seg(300_000, 600_000),
+            seg(600_000, 800_000),
+            seg(800_000, 1_100_000),
+            seg(1_100_000, 1_200_000)
+        ]
+    );
+    for w in out.windows(2) {
+        assert_eq!(w[0].1, w[1].0, "二次切分零缝");
+    }
+    assert_eq!(out.first().unwrap().0, 0);
+    assert_eq!(out.last().unwrap().1, 1_200_000, "二次切分全覆盖，不丢字节");
+    // 片均不足 16KB（SPLIT_FLOOR）：整片派，不切出碎段。
+    assert_eq!(schedule(vec![seg(0, 23 * 1024)], 4), vec![seg(0, 23 * 1024)]);
     // n=0 / 空握持：不出片。
     assert!(schedule(vec![seg(0, 100)], 0).is_empty());
     assert!(schedule(vec![], 3).is_empty());

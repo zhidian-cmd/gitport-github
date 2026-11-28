@@ -1,6 +1,6 @@
 //! 门：四类白名单判定 + 入口。release / codeload / 视频 / 图片的 GET 进门——
 //! 无 Range 走池内 <4MB 闭环、≥4MB 探总长切 32 片交派发器；带 Range 单字节探片直发，
-//! 其余大小已知直接进派发器（外部下载器单流直回、内部代理多片合并成 206）。
+//! 其余大小已知直接进派发器（n/m 二次切分、多通道并行、合并回一个 206，不分内外）。
 //! 交回总机原链路的只有三种：非四类流量与非 GET（HEAD 没有体可切）、
 //! 畸形 Range（开区间/多区间/逆区间）、门内任何一步失败（一律回退，不影响线上行为）。
 use super::pool as download_pool;
@@ -116,7 +116,6 @@ pub(crate) async fn enter(
             &chain_host,
             base,
             hi - base + 1,
-            source_of(out),
         )
         .await;
     }

@@ -22,7 +22,7 @@ mod pool;
 
 pub(in crate::server::mitm) use crew::{chain_fetch, DirectLeg};
 pub(crate) use crew::discover_template;
-pub(in crate::server::mitm) use gate::{enter, range_bytes, Source};
+pub(in crate::server::mitm) use gate::{enter, range_bytes};
 pub(in crate::server::mitm) use pool::{direct_load_key, load_of, ChannelGuard};
 
 // 纯逻辑判定只给单测用：生产路径走 enter → pool::acquire_small，不留死导出。
@@ -33,7 +33,7 @@ pub(super) use ect::{ect_score, quick_done_bps};
 #[cfg(test)]
 pub(super) use pool::active as detector_active;
 #[cfg(test)]
-pub(crate) use gate::{admissible, is_download_class, source_of};
+pub(crate) use gate::{admissible, is_download_class, source_of, Source};
 #[cfg(test)]
 pub(crate) use plan::{segments_for, ECT_THRESHOLD};
 #[cfg(test)]

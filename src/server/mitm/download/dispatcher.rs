@@ -9,7 +9,7 @@ use super::{
     pool::{self, Channel, ChannelGuard, ChannelKind, ChannelPanel},
 };
 use super::super::path_of;
-use super::{cutter, Source};
+use super::cutter;
 use crate::server::{
     protocol::{self, BoxBody},
     upstream,
@@ -18,7 +18,7 @@ use crate::pool::gather_channels;
 use crate::util::LogFn;
 use bytes::Bytes;
 use futures_util::stream::unfold;
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::{HeaderValue, StatusCode};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{atomic::Ordering, Arc},
@@ -42,11 +42,17 @@ const RETRY_BASE: Duration = Duration::from_millis(300);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 /// 500ms 结算：活跃通道平滑速度进 EWMV，振荡率落字典。
 const SETTLE_EVERY: Duration = Duration::from_millis(500);
+/// 有在途流但 1s 没帧 = 体流装死，结算样本记 0。
+const STALL_SAMPLE_US: u64 = 1_000_000;
 
-/// n/m 调度：n=静止通道数，m=手中未派片数。
-/// - m>n：取字节最大的前 n 片整片派出测速，其余继续握持。
-/// - m==n：一一对应派出。
-/// - m<n：算 avg，从最大片开始按 avg 二次切，剩余不足 avg 就整片保留，换下一片，直到喂满 n 条。
+/// 二次切分的片均下限：片均比这还小就整片派，跟切尾器 16KB 保底同一把尺。
+const SPLIT_FLOOR: u64 = 16 * 1024;
+
+/// n/m 调度（方案文档派发器③）：n=静止通道数，m=手中未派片数。
+/// - m≥n：取字节最大的前 n 片整片派出，其余继续握持。
+/// - m<n：avg=总字节÷通道数，从最大片起按 avg 二次切——保证每个通道有一片可测速
+///   （外部下载器给的片一般不够，池切的 32 片足够）。切出的子片可以多于 n，
+///   派发循环派得出多少算多少，余片回握持队列等下一拍，一个字节不丢。
 pub(crate) fn schedule(mut held: Vec<(u64, u64)>, n: usize) -> Vec<(u64, u64)> {
     if n == 0 || held.is_empty() {
         return Vec::new();
@@ -57,23 +63,20 @@ pub(crate) fn schedule(mut held: Vec<(u64, u64)>, n: usize) -> Vec<(u64, u64)> {
         return held;
     }
     let total: u64 = held.iter().map(|&(s, e)| e - s).sum();
-    let avg = total / held.len() as u64;
-    let mut out = Vec::with_capacity(n);
+    // 每通道分摊不足 16KB：切了也是碎段，整片派。
+    let per_channel = total / n as u64;
+    if per_channel < SPLIT_FLOOR {
+        return held;
+    }
+    let avg = per_channel;
+    let mut out = Vec::new();
     for (s, e) in held {
-        if out.len() >= n {
-            break;
-        }
         let mut cur = s;
-        while out.len() < n {
-            let next = (cur + avg).min(e);
-            // 剩余不足 avg → 切不出，整片保留，换下一片。
-            if next >= e {
-                out.push((cur, e));
-                break;
-            }
-            out.push((cur, next));
-            cur = next;
+        while e - cur > avg {
+            out.push((cur, cur + avg));
+            cur += avg;
         }
+        out.push((cur, e));
     }
     out
 }
@@ -93,7 +96,7 @@ async fn fetch_one(
     let (s, e) = (base + from, base + to);
     let load = pool::load_of(&ch.key);
     let mut guard = ChannelGuard::charge(load.clone(), to - from, true);
-    let (body, headers) = match ch.kind {
+    let body = match ch.kind {
         ChannelKind::Mirror { base: mirror, up } => {
             let mut req = crew::mirror_request(&out, &mirror, &orig_url)?;
             let hv = HeaderValue::from_str(&format!("bytes={s}-{}", e - 1))
@@ -114,12 +117,12 @@ async fn fetch_one(
                     .and_then(|v| v.to_str().ok()),
                 s,
             )?;
-            let (parts, body) = resp.into_parts();
-            (body, parts.headers)
+            let body = resp.into_body();
+            body
         }
         ChannelKind::Direct(up) => {
-            let (body, hs) = direct::fetch_segment(&up, &tpl, s, e, log).await?;
-            (body, hs)
+            let (body, _hs) = direct::fetch_segment(&up, &tpl, s, e, log).await?;
+            body
         }
     };
     guard = guard.segment_from(Instant::now());
@@ -143,7 +146,6 @@ async fn fetch_one(
         to,
         body,
         owner: ch.key,
-        headers,
     })
 }
 
@@ -152,7 +154,6 @@ struct FetchOk {
     to: u64,
     body: BoxBody,
     owner: String,
-    headers: HeaderMap,
 }
 
 enum Fed {
@@ -369,10 +370,14 @@ fn drive(st: DriveState) -> BoxBody {
                 st.cooldown.retain(|_, t| now < *t);
                 st.retry_at.retain(|_, t| now < *t);
                 // 500ms 结算：活跃通道的平滑速度进 EWMV，振荡率落字典。
+                // 有在途流但 1s 没帧 = 体流装死：这窗样本记 0，方差断崖、惩罚顶格，ECT 当场排后。
                 if now.saturating_duration_since(st.last_settle) >= SETTLE_EVERY {
                     st.last_settle = now;
                     for ch in &st.panel.channels {
-                        pool::load_of(&ch.key).hub.settle();
+                        let cst = pool::load_of(&ch.key);
+                        let stalled =
+                            pool::active(&cst) && cst.hub.gap_us(now) > STALL_SAMPLE_US;
+                        cst.hub.settle_stalled(stalled);
                     }
                 }
                 // 补发坑回到握持队列，走同一套 n/m 调度，不另开路径。
@@ -410,10 +415,11 @@ fn drive(st: DriveState) -> BoxBody {
                     .filter(|seg| st.retry_at.get(seg).map_or(true, |t| now >= *t))
                     .collect();
                 // n/m 调度：按 ECT 排序挑静止通道，逐片起流；charge 在 fetch_one 内做。
+                // 二次切分可能切出多于通道数的子片：派得出多少算多少，余片回握持队列。
                 if !candidates.is_empty() && !ready.is_empty() {
                     let n = candidates.len();
-                    let batch = schedule(ready, n);
-                    for seg in &batch {
+                    let batch = schedule(ready.clone(), n);
+                    for seg in &ready {
                         st.held.retain(|h| h != seg);
                     }
                     candidates.sort_by_key(|&i| {
@@ -422,7 +428,8 @@ fn drive(st: DriveState) -> BoxBody {
                             batch.first().map(|&(s, e)| e - s).unwrap_or(0),
                         )
                     });
-                    for (from, to) in batch {
+                    let mut pieces = batch.into_iter();
+                    for (from, to) in pieces.by_ref() {
                         if candidates.is_empty() {
                             break;
                         }
@@ -463,6 +470,9 @@ fn drive(st: DriveState) -> BoxBody {
                             }
                             let _ = tx.send(msg).await;
                         });
+                    }
+                    for piece in pieces {
+                        st.held.push_back(piece);
                     }
                 }
                 // 不设"无进展就放弃"的兜底：有洞必有坑在队列/在途/活段（queue_fill 五条
@@ -579,7 +589,8 @@ pub(super) async fn probe_total(
     }
 }
 
-/// 带 Range：大小已知，先确保面板就绪；外部下载器单段直回，内部代理多片合并回 206。
+/// 带 Range：大小已知，先确保面板就绪；整段交给 n/m 二次切分，多通道并行、
+/// MergeBody 按字节序合并回一个 206（内部代理与外部下载器同一管线，切尾器/看门狗片内值班）。
 pub(crate) async fn dispatch_range(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,
@@ -587,7 +598,6 @@ pub(crate) async fn dispatch_range(
     chain_host: &str,
     base: u64,
     len: u64,
-    source: Source,
 ) -> Option<hyper::Response<BoxBody>> {
     // 不探文件总长：派发器只需区间长度 len，响应头分母写 *（HTTP 允许未知总长）。
     let panel = super::pool::ensure_channels(host, chain_host, log).await;
@@ -598,44 +608,7 @@ pub(crate) async fn dispatch_range(
     }
     let orig_url = Arc::new(format!("https://{host}{}", path_of(out.uri())));
     let tpl = Tpl::of(out);
-    if source == Source::ExternalDownloader {
-        // 下载器一段一请求：按 ECT 挑一条通道整段拉回，不进 merge。
-        let mut order: Vec<usize> = (0..panel.channels.len()).collect();
-        order.sort_by_key(|&i| {
-            ect::ect_score(&pool::load_of(&panel.channels[i].key), len)
-        });
-        let idx = order[0];
-        let got = tokio::time::timeout(
-            FETCH_TIMEOUT,
-            fetch_one(
-                panel.channels[idx].clone(),
-                Arc::new(owned_request(out)),
-                orig_url,
-                tpl,
-                base,
-                0,
-                len,
-                log,
-            ),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        let builder = direct::copy_response_headers(
-            hyper::Response::builder().status(StatusCode::PARTIAL_CONTENT),
-            &got.headers,
-        );
-        return builder
-            .header(
-                "content-range",
-                format!("bytes {}-{}/*", base, base + len - 1),
-            )
-            .header(http::header::CONTENT_LENGTH, len)
-            .body(got.body)
-            .ok();
-    }
-    // 内部代理：MergeBody 按字节序把整段合并成一个 206。
-    // 带 Range：整段交给 n/m，不预切。m=1、n>1 时 avg=len，切不出，整片派。
+    // MergeBody 按字节序把整段合并成一个 206：整段交给 n/m 二次切分。
     let segs = vec![(0, len)];
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     let st = DriveState {
