@@ -11,6 +11,20 @@ license = "Apache-2.0"
 name = "gitport-github"
 path = "src/main.rs"
 
+# 独立探针测试：与 src/tests 的单测不同，这几个是独立编译的集成测试靶，
+# 各自 #[path] 引入被测源文件，纯逻辑零 crate 依赖。
+[[test]]
+name = "probe_logic_test"
+path = "src/tests/probe_logic_test.rs"
+
+[[test]]
+name = "probe_volatility"
+path = "src/tests/probe_volatility.rs"
+
+[[test]]
+name = "probe_tcp_info"
+path = "src/tests/probe_tcp_info.rs"
+
 [dependencies]
 tokio = { version = "1", features = ["net", "time", "io-util", "sync", "rt", "rt-multi-thread", "macros"] }
 rustls-pki-types = "1"

@@ -30,7 +30,6 @@ const LARGE_SEGS: usize = 32;
 /// 起流头预算与驱动刷新间隔。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(100);
-const RETRY_BACKOFF: Duration = Duration::from_millis(250);
 /// 同一段两次动刀的最小间隔，避免每拍重复切同一条慢腿。
 const CUT_COOLDOWN: Duration = Duration::from_secs(1);
 /// 通道冷却：限流类错误短暂停，404 这类明确不可用停久一点。
@@ -452,9 +451,6 @@ fn drive(st: DriveState) -> BoxBody {
                                     err: format!("起流超时 {}ms", t.elapsed().as_millis()),
                                 },
                             };
-                            if matches!(msg, Fed::Err { .. }) {
-                                tokio::time::sleep(RETRY_BACKOFF).await;
-                            }
                             let _ = tx.send(msg).await;
                         });
                     }

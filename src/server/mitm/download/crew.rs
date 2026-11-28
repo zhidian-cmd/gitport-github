@@ -361,8 +361,6 @@ pub(in crate::server::mitm) async fn chain_fetch(
                     ));
                     continue;
                 }
-                // 头已到：重跑码表；建连/等待耗时不进速度样本。
-                guard.restart_mark();
                 if big {
                     pool::load_of(m).fail_until.store(0, Ordering::Relaxed);
                 }

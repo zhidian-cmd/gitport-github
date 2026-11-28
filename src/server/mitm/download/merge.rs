@@ -1,4 +1,4 @@
-﻿//! 切片合并：按段位并发拉、按边界泵成单流；段是可缩边界而非固定连接——慢段让尾、断点续拉，不整段判死；交付线只认相对偏移。
+//! 切片合并：按段位并发拉、按边界泵成单流；段是可缩边界而非固定连接——慢段让尾、断点续拉，不整段判死；交付线只认相对偏移。
 
 use super::super::protocol::{self, BoxBody};
 use bytes::Bytes;
@@ -126,8 +126,6 @@ struct Seg {
     cut: bool,
     /// 上游已结束（正常收尾、出错、或被停滞收割）。
     done: bool,
-    /// 结束原因（仅 done 时有意义）。
-    err: Option<std::io::Error>,
 }
 
 impl Seg {
@@ -149,7 +147,6 @@ impl Seg {
             stalled_since: None,
             cut: false,
             done: false,
-            err: None,
         }
     }
 
@@ -414,11 +411,10 @@ impl MergeBody {
                         seg.stalled_since = None;
                     }
                 }
-                std::task::Poll::Ready(Some(Err(e))) => {
+                std::task::Poll::Ready(Some(Err(_e))) => {
                     progressed = true;
                     seg.freeze(now, false); // 出错段不落速度样本
                     seg.done = true;
-                    seg.err = Some(e);
                 }
                 std::task::Poll::Ready(None) => {
                     progressed = true;
@@ -473,10 +469,6 @@ impl MergeBody {
             seg.body = protocol::empty_body();
             seg.freeze(now, false); // 停滞段不落速度样本（不进基准、不喂 EMA）
             seg.done = true;
-            seg.err = Some(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "段停滞，尾巴转补发",
-            ));
             tails.push((pos, old_end));
             any = true;
         }
@@ -609,8 +601,6 @@ pub(super) struct SplitCtx {
 
 /// 补发响应头预算 5s。
 const FILL_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
-/// 起流失败重试间隔 250ms。
-const FILL_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 /// 旁路起流的结果：成功就接上这条流，失败就排队重发。
 enum Filled {
@@ -720,11 +710,8 @@ pub(super) fn drive_split(mb: MergeBody, ctx: SplitCtx) -> BoxBody {
                                         ms: t.elapsed().as_millis(),
                                     },
                                 };
-                            if matches!(msg, Filled::Err { .. }) {
-                                tokio::time::sleep(FILL_RETRY_BACKOFF).await;
-                            }
-                            let _ = tx.send(msg).await;
-                        });
+                                let _ = tx.send(msg).await;
+                            });
                     }
                     // 段级稳态速度落定(500ms 窗/提前收尾) → 喂通道字典。
                     for (owner, rate) in mb.take_steady_events() {

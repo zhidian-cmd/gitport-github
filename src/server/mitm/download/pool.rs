@@ -130,17 +130,14 @@ pub(crate) fn active(st: &ChannelState) -> bool {
         > 0
 }
 
-/// 记账守卫：派发记在途、逐帧归还、Drop 清残余；归还封顶于记账额，采样走原始字节。
+/// 记账守卫：派发记在途、逐帧归还、Drop 清残余；归还封顶于记账额。
 pub(in crate::server::mitm) struct ChannelGuard {
     st: Arc<ChannelState>,
     /// 大文件标记：false=小文件流，与速度/在途/失败窗无关。
     big: bool,
     charged: u64,
     delivered: u64,
-    raw_delivered: u64,
-    /// 体流起点(响应头到达)：建连打点与段速率分母的起算点。
-    head_at: Instant,
-    /// 切片段传输起点（收到 206 的时刻，不含建连）：段结束时据此打实测吞吐。
+    /// 切片段传输起点（收到 206 的时刻）：首帧据此记爬坡。
     seg_start: Option<Instant>,
     /// 首包时刻：用于区分握手慢/传输慢。
     seg_first: Option<Instant>,
@@ -161,20 +158,18 @@ impl ChannelGuard {
             big,
             charged,
             delivered: 0,
-            raw_delivered: 0,
-            head_at: Instant::now(),
             seg_start: None,
             seg_first: None,
         }
     }
 
-    /// 切片段：记下传输起点(响应头到达)，段结束据此打吞吐。
+    /// 切片段：记下传输起点(响应头到达)，首帧据此记爬坡。
     pub(in crate::server::mitm) fn segment_from(mut self, t: Instant) -> Self {
         self.seg_start = Some(t);
         self
     }
 
-    /// 交付一帧：按记账额归还(封顶)、原始字节累计；速度走 MergeBody 500ms 稳态窗。
+    /// 交付一帧：按记账额归还(封顶)；速度走 MergeBody 500ms 稳态窗 + hub 逐帧账。
     pub(in crate::server::mitm) fn on_frame(&mut self, n: u64) {
         if n > 0 {
             // 数据中枢逐帧记账：平滑速度/间隔/停滞（听池调令，喂帧入口收敛在这里）。
@@ -190,17 +185,11 @@ impl ChannelGuard {
         }
         let credit = n.min(self.charged.saturating_sub(self.delivered));
         self.delivered += credit;
-        self.raw_delivered += n;
         if credit > 0 {
             self.st
                 .in_flight_bytes
                 .fetch_sub(credit, std::sync::atomic::Ordering::Relaxed);
         }
-    }
-
-    /// 响应头到达时重置测速时钟：建连等待不进速度样本。
-    pub(in crate::server::mitm) fn restart_mark(&mut self) {
-        self.head_at = Instant::now();
     }
 }
 

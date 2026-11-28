@@ -2,7 +2,7 @@
 //!
 //! 运行：cargo test --test probe_logic_test -- --nocapture
 
-#[path = "../src/server/mitm/download/hub.rs"]
+#[path = "../server/mitm/download/hub.rs"]
 mod probe_logic;
 
 use probe_logic::HubLedger;
