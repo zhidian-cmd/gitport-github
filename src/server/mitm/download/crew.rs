@@ -20,8 +20,6 @@ const MIRROR_CHAIN_CAP: usize = 5;
 /// crew 拨号预算（方案文档）：TCP 2s、TLS 2s；h2 SETTINGS 握手另有 5s。
 const CREW_TCP_MS: u64 = 2_000;
 const CREW_TLS_MS: u64 = 2_000;
-/// 单家镜像最多建几条通道（通道池拿货上限）。
-const MIRROR_CAP: usize = 5;
 
 /// 通道记账键的直连腿类型（mod.rs 组装直连腿注入 chain_fetch）。
 pub(in crate::server::mitm) type DirectLeg<'a> = std::pin::Pin<
@@ -54,7 +52,8 @@ pub(super) async fn connect(mirror_base: &str, log: &LogFn) -> Result<upstream::
     Ok::<_, String>(upstream::store_h2(&host, up))
 }
 
-/// 按镜像数并发拨号：读 settings 镜像清单（全系统只有这里读），每家一个任务，只拨一次。
+/// 按开着的镜像数并发拨号（方案文档：按开着的镜像数建立线程，不设家数帽）：
+/// 读 settings 镜像清单（全系统只有这里读），每家一个任务，只拨一次。
 /// 成功/失败结果原样交池，由池决定去留。
 pub(super) async fn dial_crew(
     chain_host: &str,
@@ -63,7 +62,6 @@ pub(super) async fn dial_crew(
     futures_util::future::join_all(
         crate::pool::mirror_chain(chain_host)
             .into_iter()
-            .take(MIRROR_CAP)
             .map(|mirror| async move {
                 let result = connect(&mirror, log).await;
                 (mirror, result)

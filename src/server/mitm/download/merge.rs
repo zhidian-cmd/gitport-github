@@ -8,8 +8,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use crate::util::LogFn;
 
-/// 单段缓冲上限：快段先到先存，超过就暂时不读它，等交付线推进再读。
-pub(super) const SEG_BUFFER_MAX: usize = 2 * 1024 * 1024;
 /// 停滞判定 5s。
 pub(super) const STALL_MS: u64 = 5_000;
 /// 稳态速度：首帧后 350ms 基线、500ms 落定取 150ms 增量；增量为 0 时用整段均速兜底。
@@ -392,7 +390,7 @@ impl MergeBody {
             if !seg.done && seg.sample_steady(now) {
                 steady.push((seg.owner.clone(), seg.steady_rate.unwrap()));
             }
-            if seg.done || seg.buffered >= SEG_BUFFER_MAX {
+            if seg.done {
                 continue;
             }
             // 轮询断档（我们在忙队首）：这段没被看着的时间不算停滞。

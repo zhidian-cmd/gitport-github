@@ -40,19 +40,14 @@ const CD_FAIL: Duration = Duration::from_millis(500);
 /// 同一段连续失败后的重派延迟：300ms 起，翻倍，封顶 5s。
 const RETRY_BASE: Duration = Duration::from_millis(300);
 const RETRY_MAX: Duration = Duration::from_secs(5);
-/// 500ms 结算：活跃通道平滑速度进 EWMV，振荡率落字典。
-const SETTLE_EVERY: Duration = Duration::from_millis(500);
 /// 有在途流但 1s 没帧 = 体流装死，结算样本记 0。
 const STALL_SAMPLE_US: u64 = 1_000_000;
-
-/// 二次切分的片均下限：片均比这还小就整片派，跟切尾器 16KB 保底同一把尺。
-const SPLIT_FLOOR: u64 = 16 * 1024;
 
 /// n/m 调度（方案文档派发器③）：n=静止通道数，m=手中未派片数。
 /// - m≥n：取字节最大的前 n 片整片派出，其余继续握持。
 /// - m<n：avg=总字节÷通道数，从最大片起按 avg 二次切——保证每个通道有一片可测速
-///   （外部下载器给的片一般不够，池切的 32 片足够）。切出的子片可以多于 n，
-///   派发循环派得出多少算多少，余片回握持队列等下一拍，一个字节不丢。
+///   （外部下载器给的片一般不够，池切的 32 片足够）。无任何门槛：切出的子片可以
+///   多于 n，派发循环派得出多少算多少，余片回握持队列等下一拍，一个字节不丢。
 pub(crate) fn schedule(mut held: Vec<(u64, u64)>, n: usize) -> Vec<(u64, u64)> {
     if n == 0 || held.is_empty() {
         return Vec::new();
@@ -63,12 +58,8 @@ pub(crate) fn schedule(mut held: Vec<(u64, u64)>, n: usize) -> Vec<(u64, u64)> {
         return held;
     }
     let total: u64 = held.iter().map(|&(s, e)| e - s).sum();
-    // 每通道分摊不足 16KB：切了也是碎段，整片派。
-    let per_channel = total / n as u64;
-    if per_channel < SPLIT_FLOOR {
-        return held;
-    }
-    let avg = per_channel;
+    // avg≥1 是除法语义（total<n 时兜住零长度死循环），不是策略门槛。
+    let avg = (total / n as u64).max(1);
     let mut out = Vec::new();
     for (s, e) in held {
         let mut cur = s;
@@ -187,8 +178,6 @@ struct DriveState {
     fails: HashMap<(u64, u64), u32>,
     /// 通道 key → 上次看门狗重拨时刻：一条停滞期只拨一次，防风暴。
     redialed: HashMap<String, Instant>,
-    /// 上次 500ms 结算时刻：活跃通道平滑速度进 EWMV。
-    last_settle: Instant,
     pending: usize,
 }
 
@@ -371,16 +360,12 @@ fn drive(st: DriveState) -> BoxBody {
                 // 冷却/重派延迟到期即清，下一拍自然恢复可用。
                 st.cooldown.retain(|_, t| now < *t);
                 st.retry_at.retain(|_, t| now < *t);
-                // 500ms 结算：活跃通道的平滑速度进 EWMV，振荡率落字典。
+                // 结算：活跃通道的平滑速度进 EWMV，振荡率落字典（节奏账本自管，500ms 一个样本）。
                 // 有在途流但 1s 没帧 = 体流装死：这窗样本记 0，方差断崖、惩罚顶格，ECT 当场排后。
-                if now.saturating_duration_since(st.last_settle) >= SETTLE_EVERY {
-                    st.last_settle = now;
-                    for ch in &st.panel.channels {
-                        let cst = pool::load_of(&ch.key);
-                        let stalled =
-                            pool::active(&cst) && cst.hub.gap_us(now) > STALL_SAMPLE_US;
-                        cst.hub.settle_stalled(stalled);
-                    }
+                for ch in &st.panel.channels {
+                    let cst = pool::load_of(&ch.key);
+                    let stalled = pool::active(&cst) && cst.hub.gap_us(now) > STALL_SAMPLE_US;
+                    cst.hub.settle_stalled_if_due(stalled);
                 }
                 // 补发坑回到握持队列，走同一套 n/m 调度，不另开路径。
                 while let Some(seg) = st.mb.take_fill() {
@@ -549,7 +534,6 @@ pub(crate) async fn dispatch_no_range(
         retry_at: HashMap::new(),
         fails: HashMap::new(),
         redialed: HashMap::new(),
-        last_settle: Instant::now(),
         pending: 0,
         panel,
     };
@@ -671,7 +655,6 @@ pub(crate) async fn dispatch_range(
         retry_at: HashMap::new(),
         fails: HashMap::new(),
         redialed: HashMap::new(),
-        last_settle: Instant::now(),
         pending: 0,
         panel,
     };

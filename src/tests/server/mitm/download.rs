@@ -99,8 +99,13 @@ fn scheduler_implements_nm_rules() {
     }
     assert_eq!(out.first().unwrap().0, 0);
     assert_eq!(out.last().unwrap().1, 1_200_000, "二次切分全覆盖，不丢字节");
-    // 片均不足 16KB（SPLIT_FLOOR）：整片派，不切出碎段。
-    assert_eq!(schedule(vec![seg(0, 23 * 1024)], 4), vec![seg(0, 23 * 1024)]);
+    // 小片照切（23KB、4 通道 → 4×5888），无任何门槛；total<n 时 avg 兜 1 不出零长片。
+    let out = schedule(vec![seg(0, 23 * 1024)], 4);
+    assert_eq!(
+        out,
+        vec![seg(0, 5888), seg(5888, 11776), seg(11776, 17664), seg(17664, 23552)]
+    );
+    assert_eq!(schedule(vec![seg(0, 2)], 3), vec![seg(0, 1), seg(1, 2)]);
     // n=0 / 空握持：不出片。
     assert!(schedule(vec![seg(0, 100)], 0).is_empty());
     assert!(schedule(vec![], 3).is_empty());

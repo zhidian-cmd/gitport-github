@@ -30,6 +30,8 @@ const SETTLE_BETA: f64 = 0.15;
 const VOL_K: f64 = 1.5;
 /// CV 封顶：惩罚最高 1 + K×2 = 4，防一个坏样本把通道打入冷宫。
 const CV_CAP: f64 = 2.0;
+/// 结算节奏：每通道至多 500ms 一个样本。
+const SETTLE_EVERY_US: u64 = 500_000;
 
 /// 一次注入的结果。
 #[allow(dead_code)] // is_frozen 供独立验收与后续面板读；生产喂帧方暂不读。
@@ -61,6 +63,8 @@ pub struct HubLedger {
     var: AtomicU64,
     /// 已结算样本数。
     settled: AtomicU32,
+    /// 上次结算时刻（距 epoch 微秒）：结算节奏账本自管，并发多少个请求也至多 500ms 一个样本。
+    settle_last_us: AtomicU64,
 }
 
 impl Default for HubLedger {
@@ -82,6 +86,7 @@ impl HubLedger {
             mean: AtomicU64::new(0),
             var: AtomicU64::new(0),
             settled: AtomicU32::new(0),
+            settle_last_us: AtomicU64::new(0),
         }
     }
 
@@ -176,9 +181,17 @@ impl HubLedger {
         self.settle_inner(v)
     }
 
-    /// 500ms 结算（池调令入口）：stalled=true = 有在途流但 1s 没收到帧——
-    /// 体流装死，这窗样本记 0，方差断崖拉高（公式一"QoS 真抽风"用例），ECT 当场排后。
-    pub fn settle_stalled(&self, stalled: bool) -> bool {
+    /// 500ms 结算（池调令入口，节奏账本自管）：并发多少个驱动循环来叫，
+    /// 每通道至多 500ms 落一个样本——EWMV 的时间常数不被并发请求搅乱。
+    /// stalled=true = 有在途流但 1s 没收到帧——体流装死，这窗样本记 0。
+    pub fn settle_stalled_if_due(&self, stalled: bool) -> bool {
+        let now_us = self.epoch.elapsed().as_micros() as u64;
+        let last = self.settle_last_us.load(Ordering::Relaxed);
+        // last==0 = 从未结算，立即到期；存值强制 ≥1，哨兵与"时刻 0"解耦。
+        if last != 0 && now_us.saturating_sub(last) < SETTLE_EVERY_US {
+            return false;
+        }
+        self.settle_last_us.store(now_us.max(1), Ordering::Relaxed);
         if stalled {
             self.settle_inner(0.0)
         } else {
