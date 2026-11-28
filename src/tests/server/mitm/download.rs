@@ -273,6 +273,18 @@ fn cutter_never_cuts_for_slowness() {
     assert!(decide(&slow, now, &Policy::default()).is_none(), "只慢不故障不动刀");
 }
 
+/// 校准切尾公式手算例题：V_slow=1MB/s、V_fast=10MB/s、爬坡 1s、R=100MB → 切走 90MB 留 10MB。
+#[test]
+fn calibration_cut_matches_hand_example() {
+    use super::cutter::calibration_cut;
+    // 爬坡占大头：留尾自己跑完不比快通道爬坡久 → 切 0。
+    assert_eq!(
+        calibration_cut(100_000_000, 1_000_000.0, 10_000_000.0, 1.0),
+        Some(90_000_000)
+    );
+    assert_eq!(calibration_cut(900_000, 100_000.0, 100_000.0, 20.0), None);
+}
+
 #[test]
 fn watchdog_fires_after_1s_stall_with_cooldown() {
     use super::cutter::{watchdog_due, Policy};

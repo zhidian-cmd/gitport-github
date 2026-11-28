@@ -170,6 +170,8 @@ struct DriveState {
     sent_at: HashMap<usize, Instant>,
     /// 上次切尾器评估时刻：500ms 一拍，切一次即待机。
     last_cut_eval: Instant,
+    /// 校准切尾已做过：第一个稳态窗按公式切这一次，之后慢不切。
+    calibrated: bool,
     /// 通道 idx → 冷却到期时刻：限流/404 后本拍不再派它。
     cooldown: HashMap<usize, Instant>,
     /// 段 → 下次允许重派时刻与连续失败次数，防同一段风暴式重试。
@@ -327,6 +329,56 @@ fn run_cutter(st: &mut DriveState, now: Instant) {
     }
 }
 
+/// 校准切尾（一次性）：第一个稳态窗落定时派发器还没有 ECT 参考数据（首轮是并列轮转盲派），
+/// 按公式切这一次：C = (R − P·V_slow) × V_fast/(V_fast+V_slow)，P=最快通道爬坡秒。
+/// 只比一次，之后慢不切，刀只认故障；速度并列全无差距就不切。
+fn calibrate(st: &mut DriveState, _now: Instant) {
+    let views = st.mb.cut_views();
+    // 基准 = 已交卷通道的最快稳态速度（含提前下完的），爬坡取它的。
+    let mut fastest = 0.0f64;
+    let mut fastest_ramp = 0u64;
+    for v in &views {
+        let cst = pool::load_of(&v.owner);
+        let r = cst.steady_rate_bps.load(Ordering::Relaxed) as f64;
+        if r > fastest {
+            fastest = r;
+            fastest_ramp = cst.ramp_ms.load(Ordering::Relaxed);
+        }
+    }
+    if fastest <= 0.0 {
+        return;
+    }
+    let p_sec = fastest_ramp as f64 / 1000.0;
+    for v in &views {
+        if v.done || v.cut {
+            continue;
+        }
+        let cst = pool::load_of(&v.owner);
+        let v_slow = cst.steady_rate_bps.load(Ordering::Relaxed) as f64;
+        if v_slow <= 0.0 || v_slow >= fastest {
+            continue; // 未交卷 / 并列最快：不动
+        }
+        let Some(cut_bytes) =
+            cutter::calibration_cut(v.end.saturating_sub(v.pos), v_slow, fastest, p_sec)
+        else {
+            continue;
+        };
+        if cut_bytes == 0 {
+            continue;
+        }
+        if st.mb.cut(v.start, v.end - cut_bytes).is_some() {
+            (st.log)(&format!(
+                "[切尾器] 校准切尾 [{start}..{end}) 刀口 {at}, 尾 [{at}..{tail}) 回握持 (留 {kept}KB 原地跑)",
+                start = v.start,
+                end = v.end,
+                at = v.end - cut_bytes,
+                tail = v.end,
+                kept = (v.end - cut_bytes - v.pos) / 1024
+            ));
+        }
+    }
+}
+
 /// 驱动循环：先收结果 → 稳态落定 → 切尾 → n/m 派发（ECT 排序）→ 泵数据/体检。
 fn drive(st: DriveState) -> BoxBody {
     let stream = unfold(st, move |mut st| {
@@ -350,8 +402,14 @@ fn drive(st: DriveState) -> BoxBody {
                 while let Ok(msg) = st.rx.try_recv() {
                     apply_fed(&mut st, msg, now);
                 }
-                for (owner, rate) in st.mb.take_steady_events() {
-                    pool::note_steady(&owner, rate);
+                let steady = st.mb.take_steady_events();
+                for (owner, rate) in &steady {
+                    pool::note_steady(owner, *rate);
+                }
+                // 第一个 500ms 窗落定 → 按公式校准切这一次（首轮派发没有 ECT 参考数据）。
+                // 切过即锁死，之后慢不切，刀只认故障。
+                if !st.calibrated && !steady.is_empty() {
+                    calibrate(&mut st, now);
                 }
                 // 切尾器：三规则动刀，切下的尾本拍就回握持队列。
                 run_cutter(&mut st, now);
@@ -503,6 +561,7 @@ pub(crate) async fn dispatch_no_range(
         log: log.clone(),
         sent_at: HashMap::new(),
         last_cut_eval: Instant::now(),
+        calibrated: false,
         cooldown: HashMap::new(),
         retry_at: HashMap::new(),
         fails: HashMap::new(),
@@ -624,6 +683,7 @@ pub(crate) async fn dispatch_range(
         log: log.clone(),
         sent_at: HashMap::new(),
         last_cut_eval: Instant::now(),
+        calibrated: false,
         cooldown: HashMap::new(),
         retry_at: HashMap::new(),
         fails: HashMap::new(),

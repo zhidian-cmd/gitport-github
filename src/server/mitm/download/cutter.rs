@@ -74,3 +74,13 @@ pub(crate) fn decide(v: &CutView, now: Instant, p: &Policy) -> Option<Cut> {
     }
     None
 }
+
+/// 校准切尾量（一次性校准用）：C = (R − P·V_slow) × V_fast/(V_fast+V_slow)。
+/// 留下的和切走的同时传完；C ≤ 0 = 留尾自己跑完不比快通道爬坡久，切 0。
+pub(crate) fn calibration_cut(remaining: u64, v_slow: f64, v_fast: f64, p_sec: f64) -> Option<u64> {
+    let c = (remaining as f64 - p_sec * v_slow) * v_fast / (v_fast + v_slow);
+    if c <= 0.0 {
+        return None;
+    }
+    Some((c as u64).min(remaining))
+}
