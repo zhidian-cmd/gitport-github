@@ -227,6 +227,7 @@ fn cutter_preempts_no_first_frame_and_stalled() {
         end: 4_000_000,
         begin: now - Duration::from_secs(3),
         first_at,
+        rate: None,
         stalled,
         done: false,
         cut: false,
@@ -265,6 +266,7 @@ fn cutter_never_cuts_for_slowness() {
         end: 5_000_000,
         begin: now - Duration::from_secs(4),
         first_at: Some(now - Duration::from_secs(3)),
+        rate: Some(1_000_000.0),
         stalled: None,
         done: false,
         cut: false,
@@ -276,13 +278,38 @@ fn cutter_never_cuts_for_slowness() {
 /// 校准切尾公式手算例题：V_slow=1MB/s、V_fast=10MB/s、爬坡 1s、R=100MB → 切走 90MB 留 10MB。
 #[test]
 fn calibration_cut_matches_hand_example() {
-    use super::cutter::calibration_cut;
-    // 爬坡占大头：留尾自己跑完不比快通道爬坡久 → 切 0。
+    use super::cutter::{calibration_cut, calibration_cuts};
+    use super::merge::CutView;
+    use std::time::{Duration, Instant};
     assert_eq!(
         calibration_cut(100_000_000, 1_000_000.0, 10_000_000.0, 1.0),
         Some(90_000_000)
     );
+    // 爬坡占大头：留尾自己跑完不比快通道爬坡久 → 切 0。
     assert_eq!(calibration_cut(900_000, 100_000.0, 100_000.0, 20.0), None);
+
+    // 第一刀只切已交卷且慢于最快的活段；未交卷/并列最快/已 done 的不动。
+    let now = Instant::now();
+    let mk = |start: u64, rate: Option<f64>, done: bool| CutView {
+        start,
+        pos: start,
+        end: start + 100_000_000,
+        begin: now - Duration::from_millis(600),
+        first_at: Some(now - Duration::from_millis(500)),
+        rate,
+        stalled: None,
+        done,
+        cut: false,
+        owner: format!("seg{start}.test"),
+    };
+    let fast = mk(0, Some(10_000_000.0), false);
+    let slow = mk(100_000_000, Some(1_000_000.0), false);
+    let unrated = mk(200_000_000, None, false);
+    let finished = mk(300_000_000, Some(10_000_000.0), true);
+    let cuts = calibration_cuts(&[fast, slow, unrated, finished], 10_000_000.0, 1.0);
+    assert_eq!(cuts.len(), 1, "只有慢的活段动刀");
+    assert_eq!(cuts[0].start, 100_000_000);
+    assert_eq!(cuts[0].at, 100_000_000 + 10_000_000, "切 90MB 交回派发器");
 }
 
 #[test]

@@ -75,7 +75,7 @@ pub(crate) fn decide(v: &CutView, now: Instant, p: &Policy) -> Option<Cut> {
     None
 }
 
-/// 校准切尾量（一次性校准用）：C = (R − P·V_slow) × V_fast/(V_fast+V_slow)。
+/// 校准切尾量：C = (R − P·V_slow) × V_fast/(V_fast+V_slow)。
 /// 留下的和切走的同时传完；C ≤ 0 = 留尾自己跑完不比快通道爬坡久，切 0。
 pub(crate) fn calibration_cut(remaining: u64, v_slow: f64, v_fast: f64, p_sec: f64) -> Option<u64> {
     let c = (remaining as f64 - p_sec * v_slow) * v_fast / (v_fast + v_slow);
@@ -83,4 +83,36 @@ pub(crate) fn calibration_cut(remaining: u64, v_slow: f64, v_fast: f64, p_sec: f
         return None;
     }
     Some((c as u64).min(remaining))
+}
+
+/// 校准切尾（切尾器的第一刀，一次性）：第一个 500ms 窗落定时派发器还是并列盲派
+/// （没有 ECT 参考数据），对已交卷且慢于最快的段按公式切尾，尾交回派发器时
+/// ECT 数据已落定、正常工作。只切已结算且慢于最快的活段；无差距返回空。
+pub(crate) fn calibration_cuts(views: &[CutView], fastest: f64, p_sec: f64) -> Vec<Cut> {
+    let mut out = Vec::new();
+    if fastest <= 0.0 {
+        return out;
+    }
+    for v in views {
+        if v.done || v.cut {
+            continue;
+        }
+        let Some(rate) = v.rate.filter(|&r| r > 0.0) else {
+            continue; // 未交卷：没有它的速度数据，刀不动
+        };
+        if rate >= fastest {
+            continue; // 并列最快：不动
+        }
+        let Some(cut_bytes) = calibration_cut(v.end.saturating_sub(v.pos), rate, fastest, p_sec)
+        else {
+            continue;
+        };
+        if cut_bytes > 0 {
+            out.push(Cut {
+                start: v.start,
+                at: v.end - cut_bytes,
+            });
+        }
+    }
+    out
 }

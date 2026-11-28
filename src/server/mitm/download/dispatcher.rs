@@ -280,9 +280,10 @@ fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
     }
 }
 
-/// 切尾器评估（每 500ms 一拍，切一次即待机到下一拍；慢不切，慢归 ECT 管）：
-/// 看门狗逐通道查 1s 停包叫 crew 重拨；故障段（2s 没首帧/没字节）至多切一个，
-/// 统一走 `merge::cut`，切下的尾由 merge 排进 fill，驱动循环 take_fill 回握持队列重派。
+/// 切尾器评估（每 500ms 一拍）：
+/// 第一刀 = 校准切：首个稳态窗落定后按公式切这一次（派发器首轮是并列盲派），
+/// 尾交回派发器时 ECT 数据已落定、正常工作；切过即待机，之后只认故障切尾（慢不切）。
+/// 看门狗每拍照常：通道 1s 停包叫 crew 重拨。
 fn run_cutter(st: &mut DriveState, now: Instant) {
     if now.saturating_duration_since(st.last_cut_eval) < CUT_EVAL_EVERY {
         return;
@@ -312,6 +313,37 @@ fn run_cutter(st: &mut DriveState, now: Instant) {
             let _ = tx.send(Fed::Redialed { base, up }).await;
         });
     }
+    // 第一刀（校准）：基准 = 已交卷通道的最快稳态速度，爬坡取它的；
+    // 切到了才锁死（首个有差距的窗落定即切），没差距下一拍再比，切完待机只认故障。
+    if !st.calibrated {
+        let mut fastest = 0.0f64;
+        let mut fastest_ramp = 0u64;
+        for v in &views {
+            if let Some(r) = v.rate {
+                if r > fastest {
+                    fastest = r;
+                    fastest_ramp = pool::load_of(&v.owner).ramp_ms.load(Ordering::Relaxed);
+                }
+            }
+        }
+        let cuts = cutter::calibration_cuts(&views, fastest, fastest_ramp as f64 / 1000.0);
+        let mut moved = false;
+        for c in cuts {
+            if let Some((at, old_end)) = st.mb.cut(c.start, c.at) {
+                moved = true;
+                (st.log)(&format!(
+                    "[切尾器] 校准切尾 [{start}..{end}) 刀口 {at}, 尾 [{at}..{tail}) 回握持",
+                    start = c.start,
+                    end = old_end,
+                    tail = old_end
+                ));
+            }
+        }
+        if moved {
+            st.calibrated = true;
+        }
+        return; // 校准拍切完即待机，故障切尾从下一拍起
+    }
     // 故障切尾：只认"没首帧/没字节"，至多切一个，切完本拍待机。
     for v in &views {
         let Some(c) = cutter::decide(v, now, &policy) else {
@@ -325,56 +357,6 @@ fn run_cutter(st: &mut DriveState, now: Instant) {
                 tail = old_end
             ));
             break;
-        }
-    }
-}
-
-/// 校准切尾（一次性）：第一个稳态窗落定时派发器还没有 ECT 参考数据（首轮是并列轮转盲派），
-/// 按公式切这一次：C = (R − P·V_slow) × V_fast/(V_fast+V_slow)，P=最快通道爬坡秒。
-/// 只比一次，之后慢不切，刀只认故障；速度并列全无差距就不切。
-fn calibrate(st: &mut DriveState, _now: Instant) {
-    let views = st.mb.cut_views();
-    // 基准 = 已交卷通道的最快稳态速度（含提前下完的），爬坡取它的。
-    let mut fastest = 0.0f64;
-    let mut fastest_ramp = 0u64;
-    for v in &views {
-        let cst = pool::load_of(&v.owner);
-        let r = cst.steady_rate_bps.load(Ordering::Relaxed) as f64;
-        if r > fastest {
-            fastest = r;
-            fastest_ramp = cst.ramp_ms.load(Ordering::Relaxed);
-        }
-    }
-    if fastest <= 0.0 {
-        return;
-    }
-    let p_sec = fastest_ramp as f64 / 1000.0;
-    for v in &views {
-        if v.done || v.cut {
-            continue;
-        }
-        let cst = pool::load_of(&v.owner);
-        let v_slow = cst.steady_rate_bps.load(Ordering::Relaxed) as f64;
-        if v_slow <= 0.0 || v_slow >= fastest {
-            continue; // 未交卷 / 并列最快：不动
-        }
-        let Some(cut_bytes) =
-            cutter::calibration_cut(v.end.saturating_sub(v.pos), v_slow, fastest, p_sec)
-        else {
-            continue;
-        };
-        if cut_bytes == 0 {
-            continue;
-        }
-        if st.mb.cut(v.start, v.end - cut_bytes).is_some() {
-            (st.log)(&format!(
-                "[切尾器] 校准切尾 [{start}..{end}) 刀口 {at}, 尾 [{at}..{tail}) 回握持 (留 {kept}KB 原地跑)",
-                start = v.start,
-                end = v.end,
-                at = v.end - cut_bytes,
-                tail = v.end,
-                kept = (v.end - cut_bytes - v.pos) / 1024
-            ));
         }
     }
 }
@@ -402,14 +384,8 @@ fn drive(st: DriveState) -> BoxBody {
                 while let Ok(msg) = st.rx.try_recv() {
                     apply_fed(&mut st, msg, now);
                 }
-                let steady = st.mb.take_steady_events();
-                for (owner, rate) in &steady {
-                    pool::note_steady(owner, *rate);
-                }
-                // 第一个 500ms 窗落定 → 按公式校准切这一次（首轮派发没有 ECT 参考数据）。
-                // 切过即锁死，之后慢不切，刀只认故障。
-                if !st.calibrated && !steady.is_empty() {
-                    calibrate(&mut st, now);
+                for (owner, rate) in st.mb.take_steady_events() {
+                    pool::note_steady(&owner, rate);
                 }
                 // 切尾器：三规则动刀，切下的尾本拍就回握持队列。
                 run_cutter(&mut st, now);
