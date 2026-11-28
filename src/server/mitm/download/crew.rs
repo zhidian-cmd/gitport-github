@@ -100,16 +100,6 @@ fn append_direct_if_missed(
     order.push(direct_idx);
 }
 
-/// ECT 派发：score=(在途+新增)÷(稳态速度×在途流数)+本家爬坡毫秒，最小者胜无容差；分母=N×单流速度估计；ttfb 只进探针排序。
-fn pick_mirror(chain: &[String], new_bytes: u64) -> usize {
-    super::ect::pick(chain, new_bytes)
-}
-
-/// bytes=a-b → b-a+1；开放区间/无头/畸形按假设值。派发记账与直连腿共用。
-fn range_bytes(range: Option<&str>) -> u64 {
-    super::gate::range_bytes(range)
-}
-
 /// 非 3xx、非 HTML；带 Range 必须 206，304 放行；`allow_full` 仅总长探测放行 200 全量。
 fn validate_mirror_response(
     had_range: bool,
@@ -266,13 +256,13 @@ pub(in crate::server::mitm) async fn chain_fetch(
     let limit = mirror_chain_cap(&chain_host)
         .unwrap_or(candidates.len())
         .min(candidates.len());
-    let new_bytes = range_bytes(out.headers().get("range").and_then(|v| v.to_str().ok()));
+    let new_bytes = super::gate::range_bytes(out.headers().get("range").and_then(|v| v.to_str().ok()));
     // 单字节探片不切分/不记账；大文件域直连第一棒，镜像兜底。
     let big = crate::pool::route::is_big_file_host(&chain_host) && !super::merge::is_probe_range(range);
     // 探片直连先行：起轮点换到直连腿(候选末位)，镜像随后兜底；单流路由读同一张 5ms 账(含本家爬坡)。
     let probe = super::merge::is_probe_range(range) && crate::pool::route::is_big_file_host(&chain_host);
     let start = if big {
-        pick_mirror(&candidates, new_bytes)
+        super::ect::pick(&candidates, new_bytes)
     } else if probe {
         candidates.len() - 1
     } else {

@@ -149,7 +149,7 @@ struct FetchOk {
 enum Fed {
     Ok { idx: usize, got: FetchOk },
     Err { idx: usize, from: u64, to: u64, err: String },
-    /// 看门狗重拨的回执：成功新通道进面板，失败只记日志（只拨一次）。
+    /// 重拨回执：成功新通道进面板，失败只记日志（只拨一次）。
     Redialed { base: String, up: Result<upstream::H2Upstream, String> },
 }
 
@@ -166,7 +166,7 @@ struct DriveState {
     base: u64,
     log: LogFn,
     sent_at: HashMap<usize, Instant>,
-    /// 切尾器机器人：节奏/校准/重拨冷却/摘出名册都是它自己的账。
+    /// 一拍评估器：产出一单动作（摘出/刀口/重拨），节奏与名册的账自理。
     cutter: cutter::Cutter,
     /// 通道 idx → 冷却到期时刻：限流/404 后本拍不再派它。
     cooldown: HashMap<usize, Instant>,
@@ -264,18 +264,17 @@ fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
                 });
                 st.idle.push(st.panel.channels.len() - 1);
                 (st.log)(&format!(
-                    "[看门狗] {base} 曾停滞 1s, 重拨新通道 {key} 进面板"
+                    "[重拨] {base} 曾停滞 1s, 新通道 {key} 进面板"
                 ));
             }
             Err(e) => {
-                (st.log)(&format!("[看门狗] {base} 重拨失败({e}), 只拨一次不再重试"));
+                (st.log)(&format!("[重拨] {base} 失败({e}), 只拨一次不再重试"));
             }
         },
     }
 }
 
-/// 驱动循环：先收结果 → 稳态落定 → 切尾 → n/m 派发（ECT 排序）→ 泵数据/体检。
-/// 驱动循环：先收结果 → 稳态落定 → 切尾 → n/m 派发（ECT 排序）→ 泵数据/体检。
+/// 驱动循环：收结果 → 结算 → 派发（ECT 排序）→ 泵数据。
 fn drive(st: DriveState) -> BoxBody {
     let stream = unfold(st, move |mut st| {
         async move {
@@ -301,14 +300,14 @@ fn drive(st: DriveState) -> BoxBody {
                 for (owner, rate) in st.mb.take_steady_events() {
                     pool::note_steady(&owner, rate);
                 }
-                // 切尾器一拍（决策全在 cutter.rs）：摘出/刀口/重拨照单执行。
+                // 一拍动作照单执行（决策在评估器自己的账上）。
                 let views = st.mb.cut_views();
                 let actions = st.cutter.evaluate(&views, now);
                 for key in &actions.drop_channels {
                     for v in views.iter().filter(|v| &v.owner == key) {
                         if let Some((at, old_end)) = st.mb.cut(v.start, v.pos) {
                             (st.log)(&format!(
-                                "[切尾器] 摘出 {key} (首帧没到), 尾 [{at}..{old_end}) 转补发"
+                                "[摘出] {key} (首帧没到), 尾 [{at}..{old_end}) 转补发"
                             ));
                         }
                     }
@@ -316,7 +315,7 @@ fn drive(st: DriveState) -> BoxBody {
                 for c in &actions.cuts {
                     if let Some((at, old_end)) = st.mb.cut(c.start, c.at) {
                         (st.log)(&format!(
-                            "[切尾器] 切尾 [{start}..{old_end}) 刀口 {at}, 尾 [{at}..{old_end}) 回握持",
+                            "[切尾] [{start}..{old_end}) 刀口 {at}, 尾 [{at}..{old_end}) 回握持",
                             start = c.start
                         ));
                     }
@@ -334,7 +333,7 @@ fn drive(st: DriveState) -> BoxBody {
                     st.held.push_back(seg);
                 }
                 // 通道选择只靠 ECT：卡住的通道在途字节/爬坡高、得分大，自然排后面。
-                // 切尾器摘出的（测速没产出）不再候选。
+                // 测速没产出的通道不再候选。
                 let mut candidates: Vec<usize> = st
                     .idle
                     .iter()
@@ -411,8 +410,8 @@ fn drive(st: DriveState) -> BoxBody {
                         st.held.push_back(piece);
                     }
                 }
-                // 不设"无进展就放弃"的兜底：有洞必有坑在队列/在途/活段（queue_fill 五条
-                // 产生源全审计过），卡流的恢复归切尾器抢占与看门狗重拨，误伤健康流的事不再干。
+                // 不设"无进展就放弃"的兜底：有洞必有坑在队列/在途/活段（queue_fill
+                // 产生源全审计过），洞不会丢。
                 let wake = tokio::select! {
                     Some(msg) = st.rx.recv() => Wake::Fed(msg),
                     r = tokio::time::timeout(TICK, std::future::poll_fn(|cx| {
@@ -525,7 +524,7 @@ pub(super) async fn probe_total(
 
 /// 带 Range：大小已知，先确保面板就绪；切分器 m/n 二次切分——
 /// 切得动（每通道分摊 ≥16KB）→ 子片打上自家切片标记进合并管线，多通道并行、
-/// MergeBody 按字节序合并回一个 206（切尾器/看门狗片内值班）；
+/// MergeBody 按字节序合并回一个 206；
 /// 切不动 → 无标记整片放过，单流直回（保留上游自己的响应头，下载器续传的 etag 靠它）。
 pub(crate) async fn dispatch_range(
     log: &LogFn,

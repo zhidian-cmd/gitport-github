@@ -6,7 +6,7 @@ use super::plan::{segments_for, ECT_THRESHOLD};
 use super::{
     crew,
     direct::{self, Tpl},
-    merge::{self, MergeBody},
+    merge::{self, MergeBody, MAX_DEAD_FILLS, TICK_MS},
 };
 use super::super::{path_of, UpstreamInfo};
 use crate::server::{
@@ -18,6 +18,7 @@ use crate::pool;
 use bytes::Bytes;
 use futures_util::future::join_all;
 use http::{HeaderMap, StatusCode};
+use hyper::body::Frame;
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
@@ -474,7 +475,7 @@ pub(super) async fn acquire_small(
     }
 
     // 缺口补发仍骑直连：补发器由驱动循环按需叫起，不建面板、不经派发器。
-    let fetch: merge::Fetch = {
+    let fetch: Fetch = {
         let tpl = Arc::new(tpl);
         let host = host.to_string();
         let log = log.clone();
@@ -485,16 +486,16 @@ pub(super) async fn acquire_small(
             Box::pin(async move {
                 let (up, _) = crate::pool::get_or_build(&host, &log).await?;
                 let (body, _) = direct::fetch_segment(&up, &tpl, from, to, &log).await?;
-                Ok(merge::FilledSeg {
+                Ok(FilledSeg {
                     body,
                     owner: format!("pool/{host}"),
                 })
             })
         })
     };
-    let body = merge::drive_split(
+    let body = drive_split(
         MergeBody::new(entries, total).with_log(log.clone()),
-        merge::SplitCtx {
+        SplitCtx {
             fetch,
             host: host.to_string(),
             log: log.clone(),
@@ -522,6 +523,202 @@ fn into_200(
         .header(http::header::ACCEPT_RANGES, "bytes")
         .body(body)
         .ok()
+}
+
+// ---- 补发驱动：缺口/重分配尾巴从这里要新流，旁路起流不挡泵 ----
+
+/// 起流结果：[from,to) 流 + 来源。
+pub(super) struct FilledSeg {
+    pub(super) body: BoxBody,
+    pub(super) owner: String,
+}
+
+/// 起流函数签名类型：FetchFuture / Fetch。
+pub(super) type FetchFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<FilledSeg, String>> + Send + Sync>>;
+pub(super) type Fetch = Arc<dyn Fn(u64, u64) -> FetchFuture + Send + Sync>;
+
+/// 补发调度上下文：缺口从这里要新流。
+pub(super) struct SplitCtx {
+    pub(super) fetch: Fetch,
+    pub(super) host: String,
+    pub(super) log: LogFn,
+}
+
+/// 补发响应头预算 5s。
+const FILL_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 旁路起流的结果：成功就接上这条流，失败就排队重发。
+enum Filled {
+    Ok {
+        from: u64,
+        to: u64,
+        body: BoxBody,
+        owner: String,
+    },
+    /// ms = 起流自身耗时（不含排队）。
+    Err {
+        from: u64,
+        to: u64,
+        err: String,
+        ms: u128,
+    },
+}
+
+/// 驱动循环被谁叫醒。
+enum Wake {
+    Filled(Filled),
+    Frame(Option<Result<Frame<Bytes>, std::io::Error>>),
+    Tick,
+}
+
+fn apply_filled(mb: &mut MergeBody, ctx: &SplitCtx, msg: Filled) {
+    match msg {
+        Filled::Ok {
+            from,
+            to,
+            body,
+            owner,
+        } => {
+            (ctx.log)(&format!(
+                "[切片] {} [{from}..{to}) 起新流 ({}KB)",
+                ctx.host,
+                (to - from) / 1024
+            ));
+            mb.feed(from, to, Instant::now(), body, owner);
+        }
+        Filled::Err { from, to, err, ms } => {
+            (ctx.log)(&format!(
+                "[切片] {} [{from}..{to}) 起流失败({err}, {ms}ms)",
+                ctx.host
+            ));
+            mb.retry_fill(from, to);
+        }
+    }
+}
+
+/// 补发驱动：发缺口/收停滞，其余泵数据；起流走旁路任务不挡泵。
+pub(super) fn drive_split(mb: MergeBody, ctx: SplitCtx) -> BoxBody {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Filled>(8);
+    // tx 每实例克隆一份：unfold 闭包是 FnMut，不能移出 tx。
+    let stream = futures_util::stream::unfold(
+        (mb, ctx, rx, Instant::now(), false),
+        move |(mut mb, ctx, mut rx, t0, mut first)| {
+            let tx = tx.clone();
+            async move {
+                loop {
+                    if mb.exhausted() {
+                        (ctx.log)(&format!(
+                            "[切片] {} 连续 {} 次补发一个字节都没下到, 放弃",
+                            ctx.host,
+                            MAX_DEAD_FILLS
+                        ));
+                        return Some((
+                            Err(std::io::Error::other("补发连续失败")),
+                            (mb, ctx, rx, t0, first),
+                        ));
+                    }
+                    // 先收旁路回来的流。
+                    while let Ok(msg) = rx.try_recv() {
+                        apply_filled(&mut mb, &ctx, msg);
+                    }
+                    // 有缺口立刻派出，不等。
+                    while let Some((from, to)) = mb.take_fill() {
+                        let fetch = ctx.fetch.clone();
+                        let tx = tx.clone();
+                        (ctx.log)(&format!(
+                            "[切片] {} 派发补发 [{from}..{to}) ({}KB)",
+                            ctx.host,
+                            (to - from) / 1024
+                        ));
+                        tokio::spawn(async move {
+                            let t = Instant::now();
+                            let msg =
+                                match tokio::time::timeout(FILL_HEAD_TIMEOUT, fetch(from, to))
+                                    .await
+                                {
+                                    Ok(Ok(FilledSeg { body, owner })) => Filled::Ok {
+                                        from,
+                                        to,
+                                        body,
+                                        owner,
+                                    },
+                                    Ok(Err(e)) => Filled::Err {
+                                        from,
+                                        to,
+                                        err: e,
+                                        ms: t.elapsed().as_millis(),
+                                    },
+                                    Err(_) => Filled::Err {
+                                        from,
+                                        to,
+                                        err: "起流超时".to_string(),
+                                        ms: t.elapsed().as_millis(),
+                                    },
+                                };
+                                let _ = tx.send(msg).await;
+                            });
+                    }
+                    // 段级稳态速度落定(500ms 窗/提前收尾) → 喂通道字典。
+                    for (owner, rate) in mb.take_steady_events() {
+                        super::pool::note_steady(&owner, rate);
+                    }
+                    // 体检：停滞收尸；速度落定立即体检一次。
+                    let done_event = mb.take_done_probe();
+                    if done_event || mb.tick_due(Instant::now()) {
+                        let now = Instant::now();
+                        if mb.reap_stalled(now) {
+                            (ctx.log)(&format!("[切片] {} 有段停滞, 尾巴转补发", ctx.host));
+                            continue;
+                        }
+                    }
+                    // 盯数据，顺带定时醒来收旁路结果、做体检。
+                    let wake = tokio::select! {
+                        Some(msg) = rx.recv() => Wake::Filled(msg),
+                        r = tokio::time::timeout(Duration::from_millis(TICK_MS), std::future::poll_fn(|cx| {
+                            hyper::body::Body::poll_frame(std::pin::Pin::new(&mut mb), cx)
+                        })) => match r {
+                            Ok(polled) => Wake::Frame(polled),
+                            Err(_) => Wake::Tick,
+                        },
+                    };
+                    match wake {
+                        Wake::Filled(msg) => {
+                            apply_filled(&mut mb, &ctx, msg);
+                        }
+                        Wake::Frame(Some(Ok(f))) => {
+                            if !first && mb.sent() > 0 {
+                                first = true;
+                                (ctx.log)(&format!(
+                                    "[切片] {} 首字节 {}ms (已交付 {}/{})",
+                                    ctx.host,
+                                    t0.elapsed().as_millis(),
+                                    mb.sent(),
+                                    mb.total()
+                                ));
+                            }
+                            return Some((Ok(f), (mb, ctx, rx, t0, first)));
+                        }
+                        Wake::Frame(Some(Err(e))) => {
+                            return Some((Err(e), (mb, ctx, rx, t0, first)))
+                        }
+                        Wake::Frame(None) => {
+                            if mb.sent() >= mb.total() {
+                                (ctx.log)(&format!(
+                                    "[切片] {} 交付完成 {}ms",
+                                    ctx.host,
+                                    t0.elapsed().as_millis()
+                                ));
+                                return None;
+                            }
+                        }
+                        Wake::Tick => {}
+                    }
+                }
+            }
+        },
+    );
+    BoxBody::new(http_body_util::StreamBody::new(stream))
 }
 
 #[cfg(test)]
