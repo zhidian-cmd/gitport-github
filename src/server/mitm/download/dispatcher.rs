@@ -18,7 +18,7 @@ use crate::pool::gather_channels;
 use crate::util::LogFn;
 use bytes::Bytes;
 use futures_util::stream::unfold;
-use http::{HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{atomic::Ordering, Arc},
@@ -96,7 +96,7 @@ async fn fetch_one(
     let (s, e) = (base + from, base + to);
     let load = pool::load_of(&ch.key);
     let mut guard = ChannelGuard::charge(load.clone(), to - from, true);
-    let body = match ch.kind {
+    let (body, headers) = match ch.kind {
         ChannelKind::Mirror { base: mirror, up } => {
             let mut req = crew::mirror_request(&out, &mirror, &orig_url)?;
             let hv = HeaderValue::from_str(&format!("bytes={s}-{}", e - 1))
@@ -117,12 +117,12 @@ async fn fetch_one(
                     .and_then(|v| v.to_str().ok()),
                 s,
             )?;
-            let body = resp.into_body();
-            body
+            let (parts, body) = resp.into_parts();
+            (body, parts.headers)
         }
         ChannelKind::Direct(up) => {
-            let (body, _hs) = direct::fetch_segment(&up, &tpl, s, e, log).await?;
-            body
+            let (body, hs) = direct::fetch_segment(&up, &tpl, s, e, log).await?;
+            (body, hs)
         }
     };
     guard = guard.segment_from(Instant::now());
@@ -146,6 +146,7 @@ async fn fetch_one(
         to,
         body,
         owner: ch.key,
+        headers,
     })
 }
 
@@ -154,6 +155,7 @@ struct FetchOk {
     to: u64,
     body: BoxBody,
     owner: String,
+    headers: HeaderMap,
 }
 
 enum Fed {
@@ -589,8 +591,10 @@ pub(super) async fn probe_total(
     }
 }
 
-/// 带 Range：大小已知，先确保面板就绪；整段交给 n/m 二次切分，多通道并行、
-/// MergeBody 按字节序合并回一个 206（内部代理与外部下载器同一管线，切尾器/看门狗片内值班）。
+/// 带 Range：大小已知，先确保面板就绪；切分器 m/n 二次切分——
+/// 切得动（每通道分摊 ≥16KB）→ 子片打上自家切片标记进合并管线，多通道并行、
+/// MergeBody 按字节序合并回一个 206（切尾器/看门狗片内值班）；
+/// 切不动 → 无标记整片放过，单流直回（保留上游自己的响应头，下载器续传的 etag 靠它）。
 pub(crate) async fn dispatch_range(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,
@@ -608,8 +612,47 @@ pub(crate) async fn dispatch_range(
     }
     let orig_url = Arc::new(format!("https://{host}{}", path_of(out.uri())));
     let tpl = Tpl::of(out);
-    // MergeBody 按字节序把整段合并成一个 206：整段交给 n/m 二次切分。
-    let segs = vec![(0, len)];
+    // 切分器：m/n 二次切分。子片的"自家切片标记"就是这片出自切分器这件事本身，
+    // 有标记进合并管线，整片没标记直接放过——派发器不分支，切不切是 m/n 机械判断。
+    let pieces = schedule(vec![(0, len)], panel.channels.len());
+    if pieces.len() <= 1 {
+        // 无标记整片放过：单流直回，按 ECT 挑一条通道，上游自己的头原样带回。
+        let mut order: Vec<usize> = (0..panel.channels.len()).collect();
+        order.sort_by_key(|&i| {
+            ect::ect_score(&pool::load_of(&panel.channels[i].key), len)
+        });
+        let idx = order[0];
+        let got = tokio::time::timeout(
+            FETCH_TIMEOUT,
+            fetch_one(
+                panel.channels[idx].clone(),
+                Arc::new(owned_request(out)),
+                orig_url,
+                tpl,
+                base,
+                0,
+                len,
+                log,
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let builder = direct::copy_response_headers(
+            hyper::Response::builder().status(StatusCode::PARTIAL_CONTENT),
+            &got.headers,
+        );
+        return builder
+            .header(
+                "content-range",
+                format!("bytes {}-{}/*", base, base + len - 1),
+            )
+            .header(http::header::CONTENT_LENGTH, len)
+            .body(got.body)
+            .ok();
+    }
+    // 有标记的子片进合并管线：MergeBody 按字节序合并成一个 206。
+    let segs = pieces;
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     let st = DriveState {
         mb: MergeBody::new(Vec::new(), len).with_log(log.clone()),
