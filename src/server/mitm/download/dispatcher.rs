@@ -39,8 +39,6 @@ const RETRY_BASE: Duration = Duration::from_millis(300);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 /// 有在途流但 1s 没帧 = 体流装死，结算样本记 0。
 const STALL_SAMPLE_US: u64 = 1_000_000;
-/// 切尾器评估节奏：500ms 一拍，切一次即待机。
-const CUT_EVAL_EVERY: Duration = Duration::from_millis(500);
 
 /// n/m 调度（方案文档派发器③）：n=静止通道数，m=手中未派片数。
 /// - m≥n：取字节最大的前 n 片整片派出，其余继续握持。
@@ -168,17 +166,13 @@ struct DriveState {
     base: u64,
     log: LogFn,
     sent_at: HashMap<usize, Instant>,
-    /// 上次切尾器评估时刻：500ms 一拍，切一次即待机。
-    last_cut_eval: Instant,
-    /// 校准切尾已做过：第一个稳态窗按公式切这一次，之后慢不切。
-    calibrated: bool,
+    /// 切尾器机器人：节奏/校准/重拨冷却/摘出名册都是它自己的账。
+    cutter: cutter::Cutter,
     /// 通道 idx → 冷却到期时刻：限流/404 后本拍不再派它。
     cooldown: HashMap<usize, Instant>,
     /// 段 → 下次允许重派时刻与连续失败次数，防同一段风暴式重试。
     retry_at: HashMap<(u64, u64), Instant>,
     fails: HashMap<(u64, u64), u32>,
-    /// 通道 key → 上次看门狗重拨时刻：一条停滞期只拨一次，防风暴。
-    redialed: HashMap<String, Instant>,
     pending: usize,
 }
 
@@ -280,87 +274,7 @@ fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
     }
 }
 
-/// 切尾器评估（每 500ms 一拍）：
-/// 第一刀 = 校准切：首个稳态窗落定后按公式切这一次（派发器首轮是并列盲派），
-/// 尾交回派发器时 ECT 数据已落定、正常工作；切过即待机，之后只认故障切尾（慢不切）。
-/// 看门狗每拍照常：通道 1s 停包叫 crew 重拨。
-fn run_cutter(st: &mut DriveState, now: Instant) {
-    if now.saturating_duration_since(st.last_cut_eval) < CUT_EVAL_EVERY {
-        return;
-    }
-    st.last_cut_eval = now;
-    let views = st.mb.cut_views();
-    let policy = cutter::Policy::default();
-    // 看门狗：通道 1s 没收到包 → 通知 crew 重拨该镜像一次（冷却期内不重拨）。
-    for v in &views {
-        if v.done {
-            continue;
-        }
-        let last = st.redialed.get(&v.owner).copied();
-        if !cutter::watchdog_due(v.stalled, last, now, &policy) {
-            continue;
-        }
-        // 直连通道由池自管，不重拨；镜像 key 可能带 #id，剥回 base。
-        if v.owner.starts_with("direct/") {
-            continue;
-        }
-        let base = v.owner.split('#').next().unwrap_or(&v.owner).to_string();
-        st.redialed.insert(v.owner.clone(), now);
-        let tx = st.tx.clone();
-        let log = st.log.clone();
-        tokio::spawn(async move {
-            let up = crew::connect(&base, &log).await;
-            let _ = tx.send(Fed::Redialed { base, up }).await;
-        });
-    }
-    // 第一刀（校准）：基准 = 已交卷通道的最快稳态速度，爬坡取它的；
-    // 切到了才锁死（首个有差距的窗落定即切），没差距下一拍再比，切完待机只认故障。
-    if !st.calibrated {
-        let mut fastest = 0.0f64;
-        let mut fastest_ramp = 0u64;
-        for v in &views {
-            if let Some(r) = v.rate {
-                if r > fastest {
-                    fastest = r;
-                    fastest_ramp = pool::load_of(&v.owner).ramp_ms.load(Ordering::Relaxed);
-                }
-            }
-        }
-        let cuts = cutter::calibration_cuts(&views, fastest, fastest_ramp as f64 / 1000.0);
-        let mut moved = false;
-        for c in cuts {
-            if let Some((at, old_end)) = st.mb.cut(c.start, c.at) {
-                moved = true;
-                (st.log)(&format!(
-                    "[切尾器] 校准切尾 [{start}..{end}) 刀口 {at}, 尾 [{at}..{tail}) 回握持",
-                    start = c.start,
-                    end = old_end,
-                    tail = old_end
-                ));
-            }
-        }
-        if moved {
-            st.calibrated = true;
-        }
-        return; // 校准拍切完即待机，故障切尾从下一拍起
-    }
-    // 故障切尾：只认"没首帧/没字节"，至多切一个，切完本拍待机。
-    for v in &views {
-        let Some(c) = cutter::decide(v, now, &policy) else {
-            continue;
-        };
-        if let Some((at, old_end)) = st.mb.cut(v.start, c.at) {
-            (st.log)(&format!(
-                "[切尾器] 故障切尾 [{start}..{end}) 刀口 {at}, 尾 [{at}..{tail}) 回握持",
-                start = v.start,
-                end = v.end,
-                tail = old_end
-            ));
-            break;
-        }
-    }
-}
-
+/// 驱动循环：先收结果 → 稳态落定 → 切尾 → n/m 派发（ECT 排序）→ 泵数据/体检。
 /// 驱动循环：先收结果 → 稳态落定 → 切尾 → n/m 派发（ECT 排序）→ 泵数据/体检。
 fn drive(st: DriveState) -> BoxBody {
     let stream = unfold(st, move |mut st| {
@@ -387,13 +301,40 @@ fn drive(st: DriveState) -> BoxBody {
                 for (owner, rate) in st.mb.take_steady_events() {
                     pool::note_steady(&owner, rate);
                 }
-                // 切尾器：三规则动刀，切下的尾本拍就回握持队列。
-                run_cutter(&mut st, now);
+                // 切尾器一拍（决策全在 cutter.rs）：摘出/刀口/重拨照单执行。
+                let views = st.mb.cut_views();
+                let actions = st.cutter.evaluate(&views, now);
+                for key in &actions.drop_channels {
+                    for v in views.iter().filter(|v| &v.owner == key) {
+                        if let Some((at, old_end)) = st.mb.cut(v.start, v.pos) {
+                            (st.log)(&format!(
+                                "[切尾器] 摘出 {key} (首帧没到), 尾 [{at}..{old_end}) 转补发"
+                            ));
+                        }
+                    }
+                }
+                for c in &actions.cuts {
+                    if let Some((at, old_end)) = st.mb.cut(c.start, c.at) {
+                        (st.log)(&format!(
+                            "[切尾器] 切尾 [{start}..{old_end}) 刀口 {at}, 尾 [{at}..{old_end}) 回握持",
+                            start = c.start
+                        ));
+                    }
+                }
+                for base in &actions.redials {
+                    let tx = st.tx.clone();
+                    let log = st.log.clone();
+                    let base = base.clone();
+                    tokio::spawn(async move {
+                        let up = crew::connect(&base, &log).await;
+                        let _ = tx.send(Fed::Redialed { base, up }).await;
+                    });
+                }
                 while let Some(seg) = st.mb.take_fill() {
                     st.held.push_back(seg);
                 }
                 // 通道选择只靠 ECT：卡住的通道在途字节/爬坡高、得分大，自然排后面。
-                // 不再单独判"冻结跳过"——切尾器另看段级停滞，两者职责不重叠。
+                // 切尾器摘出的（测速没产出）不再候选。
                 let mut candidates: Vec<usize> = st
                     .idle
                     .iter()
@@ -403,6 +344,7 @@ fn drive(st: DriveState) -> BoxBody {
                     .filter(|i| !pool::active(&pool::load_of(
                         &st.panel.channels[*i].key,
                     )))
+                    .filter(|i| !st.cutter.is_dropped(&st.panel.channels[*i].key))
                     .collect();
                 // 失败过的段按退避时间放行，没到点的继续等。
                 let ready: Vec<(u64, u64)> = st
@@ -536,12 +478,10 @@ pub(crate) async fn dispatch_no_range(
         base: 0,
         log: log.clone(),
         sent_at: HashMap::new(),
-        last_cut_eval: Instant::now(),
-        calibrated: false,
+        cutter: cutter::Cutter::new(),
         cooldown: HashMap::new(),
         retry_at: HashMap::new(),
         fails: HashMap::new(),
-        redialed: HashMap::new(),
         pending: 0,
         panel,
     };
@@ -658,12 +598,10 @@ pub(crate) async fn dispatch_range(
         base,
         log: log.clone(),
         sent_at: HashMap::new(),
-        last_cut_eval: Instant::now(),
-        calibrated: false,
+        cutter: cutter::Cutter::new(),
         cooldown: HashMap::new(),
         retry_at: HashMap::new(),
         fails: HashMap::new(),
-        redialed: HashMap::new(),
         pending: 0,
         panel,
     };

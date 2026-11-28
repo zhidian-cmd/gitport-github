@@ -222,6 +222,8 @@ pub(super) struct CutView {
     pub(super) first_at: Option<Instant>,
     /// 段级稳态速度 B/s；首帧不足/无样本为 None。
     pub(super) rate: Option<f64>,
+    /// 所属通道的爬坡毫秒 EMA（校准切尾公式的 P）。
+    pub(super) ramp: u64,
     /// 推了但没收到字节的持续时间。
     pub(super) stalled: Option<Duration>,
     pub(super) done: bool,
@@ -316,22 +318,26 @@ impl MergeBody {
         std::mem::take(&mut self.steady_events)
     }
 
-    /// 切尾器只读快照：段级首帧/停滞/速度/归属，不把可变段借出去。
+    /// 切尾器只读快照：段级首帧/停滞/速度/归属/爬坡，不把可变段借出去。
     pub(super) fn cut_views(&self) -> Vec<CutView> {
         let now = Instant::now();
         self.segs
             .values()
-            .map(|s| CutView {
-                start: s.start,
-                pos: s.pos(),
-                end: s.end,
-                begin: s.begin,
-                first_at: s.first_at,
-                rate: s.steady_rate,
-                stalled: s.stalled_since.map(|t| now.saturating_duration_since(t)),
-                done: s.done,
-                cut: s.cut,
-                owner: s.owner.clone(),
+            .map(|s| {
+                let st = super::pool::load_of(&s.owner);
+                CutView {
+                    start: s.start,
+                    pos: s.pos(),
+                    end: s.end,
+                    begin: s.begin,
+                    first_at: s.first_at,
+                    rate: s.steady_rate,
+                    ramp: st.ramp_ms.load(std::sync::atomic::Ordering::Relaxed),
+                    stalled: s.stalled_since.map(|t| now.saturating_duration_since(t)),
+                    done: s.done,
+                    cut: s.cut,
+                    owner: s.owner.clone(),
+                }
             })
             .collect()
     }

@@ -228,6 +228,7 @@ fn cutter_preempts_no_first_frame_and_stalled() {
         begin: now - Duration::from_secs(3),
         first_at,
         rate: None,
+        ramp: 0,
         stalled,
         done: false,
         cut: false,
@@ -267,6 +268,7 @@ fn cutter_never_cuts_for_slowness() {
         begin: now - Duration::from_secs(4),
         first_at: Some(now - Duration::from_secs(3)),
         rate: Some(1_000_000.0),
+        ramp: 0,
         stalled: None,
         done: false,
         cut: false,
@@ -297,6 +299,7 @@ fn calibration_cut_matches_hand_example() {
         begin: now - Duration::from_millis(600),
         first_at: Some(now - Duration::from_millis(500)),
         rate,
+        ramp: 1000,
         stalled: None,
         done,
         cut: false,
@@ -310,6 +313,52 @@ fn calibration_cut_matches_hand_example() {
     assert_eq!(cuts.len(), 1, "只有慢的活段动刀");
     assert_eq!(cuts[0].start, 100_000_000);
     assert_eq!(cuts[0].at, 100_000_000 + 10_000_000, "切 90MB 交回派发器");
+}
+
+/// 切尾器机器人一拍全流程：首拍摘出没产出的 + 校准切，第二拍起锁死待机只认故障。
+#[test]
+fn cutter_first_shot_drops_unmeasured_then_calibrates() {
+    use super::cutter::Cutter;
+    use super::merge::CutView;
+    use std::time::{Duration, Instant};
+    let mut c = Cutter::new();
+    let t0 = Instant::now();
+    let mk = |start: u64, owner: &str, first: bool, rate: Option<f64>| CutView {
+        start,
+        pos: start,
+        end: start + 100_000_000,
+        begin: t0,
+        first_at: first.then_some(t0),
+        rate,
+        ramp: if owner == "fast.test" { 1000 } else { 0 },
+        stalled: None,
+        done: false,
+        cut: false,
+        owner: owner.to_string(),
+    };
+    // 首拍（+500ms）：快通道窗已落定 = 测速出结果——
+    // 无首帧的 ghost 摘出；慢的 slow 按公式切 90MB；有帧无窗的留（还在测，这里没有）。
+    let t1 = t0 + Duration::from_millis(500);
+    let views = vec![
+        mk(0, "fast.test", true, Some(10_000_000.0)),
+        mk(50_000_000, "slow.test", true, Some(1_000_000.0)),
+        mk(100_000_000, "ghost.test", false, None),
+    ];
+    let a = c.evaluate(&views, t1);
+    assert_eq!(a.drop_channels, vec!["ghost.test".to_string()], "首帧没到的摘出");
+    assert_eq!(a.cuts.len(), 1, "慢段按公式切");
+    assert_eq!(a.cuts[0].at, 60_000_000, "slow 段 [50M..150M) 切 90MB");
+    assert!(a.redials.is_empty(), "都没停滞不重拨");
+    assert!(c.is_dropped("ghost.test"), "摘出名册生效");
+    // 第二拍（+1000ms）：校准已锁死待机——慢不再切，摘出过的不再看。
+    let views2 = vec![
+        mk(0, "fast.test", true, Some(10_000_000.0)),
+        mk(50_000_000, "slow.test", true, Some(1_000_000.0)),
+        mk(100_000_000, "ghost.test", false, None),
+    ];
+    let a2 = c.evaluate(&views2, t1 + Duration::from_millis(500));
+    assert!(a2.cuts.is_empty(), "校准已锁死，慢不切");
+    assert!(a2.drop_channels.is_empty(), "摘出只做一次");
 }
 
 #[test]
