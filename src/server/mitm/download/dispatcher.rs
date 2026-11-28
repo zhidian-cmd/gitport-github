@@ -30,8 +30,6 @@ const LARGE_SEGS: usize = 32;
 /// 起流头预算与驱动刷新间隔。
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(100);
-/// 同一段两次动刀的最小间隔，避免每拍重复切同一条慢腿。
-const CUT_COOLDOWN: Duration = Duration::from_secs(1);
 /// 通道冷却：限流类错误短暂停，404 这类明确不可用停久一点。
 const CD_LIMIT: Duration = Duration::from_secs(5);
 const CD_NOT_FOUND: Duration = Duration::from_secs(30);
@@ -41,6 +39,8 @@ const RETRY_BASE: Duration = Duration::from_millis(300);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 /// 有在途流但 1s 没帧 = 体流装死，结算样本记 0。
 const STALL_SAMPLE_US: u64 = 1_000_000;
+/// 切尾器评估节奏：500ms 一拍，切一次即待机。
+const CUT_EVAL_EVERY: Duration = Duration::from_millis(500);
 
 /// n/m 调度（方案文档派发器③）：n=静止通道数，m=手中未派片数。
 /// - m≥n：取字节最大的前 n 片整片派出，其余继续握持。
@@ -168,8 +168,8 @@ struct DriveState {
     base: u64,
     log: LogFn,
     sent_at: HashMap<usize, Instant>,
-    /// 段起点 → 上次动刀时刻，切尾防抖。
-    cut_last: HashMap<u64, Instant>,
+    /// 上次切尾器评估时刻：500ms 一拍，切一次即待机。
+    last_cut_eval: Instant,
     /// 通道 idx → 冷却到期时刻：限流/404 后本拍不再派它。
     cooldown: HashMap<usize, Instant>,
     /// 段 → 下次允许重派时刻与连续失败次数，防同一段风暴式重试。
@@ -278,9 +278,14 @@ fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
     }
 }
 
-/// 切尾器一拍：读段级面板 → 看门狗重拨 → 抢占/shed/公式切 → 统一走 `merge::cut`。
-/// 切下的尾由 merge 排进 fill，驱动循环 take_fill 回握持队列，走 n/m 重派。
+/// 切尾器评估（每 500ms 一拍，切一次即待机到下一拍；慢不切，慢归 ECT 管）：
+/// 看门狗逐通道查 1s 停包叫 crew 重拨；故障段（2s 没首帧/没字节）至多切一个，
+/// 统一走 `merge::cut`，切下的尾由 merge 排进 fill，驱动循环 take_fill 回握持队列重派。
 fn run_cutter(st: &mut DriveState, now: Instant) {
+    if now.saturating_duration_since(st.last_cut_eval) < CUT_EVAL_EVERY {
+        return;
+    }
+    st.last_cut_eval = now;
     let views = st.mb.cut_views();
     let policy = cutter::Policy::default();
     // 看门狗：通道 1s 没收到包 → 通知 crew 重拨该镜像一次（冷却期内不重拨）。
@@ -305,47 +310,19 @@ fn run_cutter(st: &mut DriveState, now: Instant) {
             let _ = tx.send(Fed::Redialed { base, up }).await;
         });
     }
-    // 最优取活段/已完成段的最快"有效速度"（按各自振荡惩罚折算）；没有样本时只有抢占规则能动刀。
-    let mut best_eff = 0.0f64;
-    let mut best_ramp = 0u64;
+    // 故障切尾：只认"没首帧/没字节"，至多切一个，切完本拍待机。
     for v in &views {
-        if !v.done {
-            if let Some(r) = v.rate {
-                let eff = r / v.pen.max(f64::EPSILON);
-                if eff > best_eff {
-                    best_eff = eff;
-                    best_ramp = pool::load_of(&v.owner).ramp_ms.load(Ordering::Relaxed);
-                }
-            }
-        }
-    }
-    // 最大未完成段优先：大段拖尾最重，先处理它。
-    let mut ordered = views;
-    ordered.sort_by_key(|v| std::cmp::Reverse(v.end.saturating_sub(v.pos)));
-    for v in ordered {
-        if st
-            .cut_last
-            .get(&v.start)
-            .is_some_and(|t| now.saturating_duration_since(*t) < CUT_COOLDOWN)
-        {
-            continue;
-        }
-        let Some(c) = cutter::decide(&v, best_eff, best_ramp, now, &policy) else {
+        let Some(c) = cutter::decide(v, now, &policy) else {
             continue;
         };
         if let Some((at, old_end)) = st.mb.cut(v.start, c.at) {
-            st.cut_last.insert(v.start, now);
-            let why = match c.reason {
-                cutter::Reason::Preempt => "抢占",
-                cutter::Reason::Shed => "shed 慢腿",
-                cutter::Reason::Trim => "公式切尾",
-            };
             (st.log)(&format!(
-                "[切尾器] {why} [{start}..{end}) 刀口 {at}, 尾 [{at}..{tail}) 回握持",
+                "[切尾器] 故障切尾 [{start}..{end}) 刀口 {at}, 尾 [{at}..{tail}) 回握持",
                 start = v.start,
                 end = v.end,
                 tail = old_end
             ));
+            break;
         }
     }
 }
@@ -525,7 +502,7 @@ pub(crate) async fn dispatch_no_range(
         base: 0,
         log: log.clone(),
         sent_at: HashMap::new(),
-        cut_last: HashMap::new(),
+        last_cut_eval: Instant::now(),
         cooldown: HashMap::new(),
         retry_at: HashMap::new(),
         fails: HashMap::new(),
@@ -646,7 +623,7 @@ pub(crate) async fn dispatch_range(
         base,
         log: log.clone(),
         sent_at: HashMap::new(),
-        cut_last: HashMap::new(),
+        last_cut_eval: Instant::now(),
         cooldown: HashMap::new(),
         retry_at: HashMap::new(),
         fails: HashMap::new(),

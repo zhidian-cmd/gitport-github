@@ -210,7 +210,7 @@ impl Seg {
     }
 }
 
-/// 段级只读快照：供切尾器判抢占 / shed / 公式切，不暴露可变段本身。
+/// 段级只读快照：供切尾器判故障切尾，不暴露可变段本身。
 #[derive(Clone, Debug)]
 pub(super) struct CutView {
     pub(super) start: u64,
@@ -220,17 +220,13 @@ pub(super) struct CutView {
     /// 起跑时刻（首帧前由 begin 起算）。
     pub(super) begin: Instant,
     pub(super) first_at: Option<Instant>,
-    /// 段级稳态速度 B/s；首帧不足/无样本为 None。
-    pub(super) rate: Option<f64>,
     /// 推了但没收到字节的持续时间。
     pub(super) stalled: Option<Duration>,
     pub(super) done: bool,
     /// 已被切过（越过刀口即掐流）。
     pub(super) cut: bool,
-    /// 本段所属通道（看门狗重拨/最快通道爬坡要用）。
+    /// 本段所属通道（看门狗重拨要用）。
     pub(super) owner: String,
-    /// 本通道振荡惩罚（速度折算用）；无样本恒 1。
-    pub(super) pen: f64,
 }
 
 pub(super) struct MergeBody {
@@ -318,26 +314,21 @@ impl MergeBody {
         std::mem::take(&mut self.steady_events)
     }
 
-    /// 切尾器只读快照：段级首帧/停滞/速度/振荡惩罚，不把可变段借出去。
+    /// 切尾器只读快照：段级首帧/停滞/归属，不把可变段借出去。
     pub(super) fn cut_views(&self) -> Vec<CutView> {
         let now = Instant::now();
         self.segs
             .values()
-            .map(|s| {
-                let st = super::pool::load_of(&s.owner);
-                CutView {
-                    start: s.start,
-                    pos: s.pos(),
-                    end: s.end,
-                    begin: s.begin,
-                    first_at: s.first_at,
-                    rate: s.steady_rate,
-                    stalled: s.stalled_since.map(|t| now.saturating_duration_since(t)),
-                    done: s.done,
-                    cut: s.cut,
-                    owner: s.owner.clone(),
-                    pen: super::ect::vol_penalty(&st),
-                }
+            .map(|s| CutView {
+                start: s.start,
+                pos: s.pos(),
+                end: s.end,
+                begin: s.begin,
+                first_at: s.first_at,
+                stalled: s.stalled_since.map(|t| now.saturating_duration_since(t)),
+                done: s.done,
+                cut: s.cut,
+                owner: s.owner.clone(),
             })
             .collect()
     }

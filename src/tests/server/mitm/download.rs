@@ -217,7 +217,7 @@ fn timer_scores_ect_and_quick_done() {
 
 #[test]
 fn cutter_preempts_no_first_frame_and_stalled() {
-    use super::cutter::{decide, Policy, Reason};
+    use super::cutter::{decide, Policy};
     use super::merge::CutView;
     use std::time::{Duration, Instant};
     let now = Instant::now();
@@ -227,42 +227,35 @@ fn cutter_preempts_no_first_frame_and_stalled() {
         end: 4_000_000,
         begin: now - Duration::from_secs(3),
         first_at,
-        rate: None,
         stalled,
         done: false,
         cut: false,
         owner: "test".to_string(),
-        pen: 1.0,
     };
-    // 派出 3s 还没首帧 → 整段让出。
-    let got = decide(&view(0, None, None), 8_000_000.0, 0, now, &Policy::default()).unwrap();
-    assert_eq!(got.reason, Reason::Preempt);
+    // 派出 3s 还没首帧 → 故障，整段让出。
+    let got = decide(&view(0, None, None), now, &Policy::default()).unwrap();
     assert_eq!(got.at, 0);
-    // 有首帧但字节停滞 2s → 同样抢占。
+    // 有首帧但字节停滞 2s → 同样故障切尾。
     let got = decide(
         &view(1_000, Some(now - Duration::from_secs(2)), Some(Duration::from_secs(2))),
-        8_000_000.0,
-        0,
         now,
         &Policy::default(),
     )
     .unwrap();
-    assert_eq!(got.reason, Reason::Preempt);
     assert_eq!(got.at, 1_000);
     // 才停 1s：宽限期内不动刀。
     assert!(decide(
         &view(1_000, Some(now - Duration::from_secs(2)), Some(Duration::from_secs(1))),
-        8_000_000.0,
-        0,
         now,
         &Policy::default(),
     )
     .is_none());
 }
 
+/// 慢不切：只慢但没有"没首帧/没字节"故障的段，刀不动（慢归 ECT 打分管）。
 #[test]
-fn cutter_sheds_slow_tail_but_spares_fast() {
-    use super::cutter::{decide, Policy, Reason};
+fn cutter_never_cuts_for_slowness() {
+    use super::cutter::{decide, Policy};
     use super::merge::CutView;
     use std::time::{Duration, Instant};
     let now = Instant::now();
@@ -272,81 +265,12 @@ fn cutter_sheds_slow_tail_but_spares_fast() {
         end: 5_000_000,
         begin: now - Duration::from_secs(4),
         first_at: Some(now - Duration::from_secs(3)),
-        rate: Some(1_000_000.0), // 最优的 1/8
         stalled: None,
         done: false,
         cut: false,
         owner: "test".to_string(),
-        pen: 1.0,
     };
-    let got = decide(&slow, 8_000_000.0, 0, now, &Policy::default()).unwrap();
-    assert_eq!(got.reason, Reason::Shed);
-    assert_eq!(got.at, slow.pos, "shed 从当前进度切，已缓冲字节不重下");
-    // 最快段/已完成段不动刀。
-    let mut fast = slow;
-    fast.rate = Some(8_000_000.0);
-    assert!(decide(&fast, 8_000_000.0, 0, now, &Policy::default()).is_none());
-    fast.done = true;
-    fast.rate = Some(1_000_000.0);
-    assert!(decide(&fast, 8_000_000.0, 0, now, &Policy::default()).is_none());
-}
-
-/// 公式切：最佳切尾量让留下与切走同时跑完；快通道有效速度打折切量随之缩小。
-#[test]
-fn cutter_trims_by_optimal_cut_formula() {
-    use super::cutter::{decide, Policy, Reason};
-    use super::merge::CutView;
-    use std::time::{Duration, Instant};
-    let now = Instant::now();
-    let mk = |remaining: u64, pen: f64| CutView {
-        start: 0,
-        pos: 500,
-        end: 500 + remaining,
-        begin: now - Duration::from_millis(300),
-        first_at: Some(now - Duration::from_millis(200)),
-        rate: Some(3_000_000.0), // 慢于最优但 8/3 高于 1/4 → 不到 shed
-        stalled: None,
-        done: false,
-        cut: false,
-        owner: "test".to_string(),
-        pen,
-    };
-    // P=0：C = R × V_fast/(V_fast+V_slow) = 2M × 8/11 = 1_454_545；留 545_455 原地跑。
-    let got = decide(&mk(2_000_000, 1.0), 8_000_000.0, 0, now, &Policy::default()).unwrap();
-    assert_eq!(got.reason, Reason::Trim);
-    assert_eq!(got.at, 500 + 545_455, "切走 1454545，两边同时跑完");
-    // 快通道自己也在抖（有效速度被惩罚折算到 4M）：切量缩小到 2M×4/7。
-    let got2 = decide(&mk(2_000_000, 1.0), 4_000_000.0, 0, now, &Policy::default()).unwrap();
-    assert_eq!(got2.at, 500 + 857_143, "快通道打折后切量 1142857，留 857143");
-    // 爬坡占大头：留尾自己跑完不比快通道爬坡久 → 切 0 不动刀。
-    assert!(decide(&mk(2_000_000, 1.0), 8_000_000.0, 20_000, now, &Policy::default()).is_none());
-    // 小于 2×min_split：切碎无意义，不动刀。
-    assert!(decide(&mk(20_000, 1.0), 8_000_000.0, 0, now, &Policy::default()).is_none());
-}
-
-/// 手算例题对表：V_slow=1MB/s、V_fast=10MB/s、爬坡 1s、R=100MB → 切走 90MB 留 10MB。
-#[test]
-fn cutter_optimal_cut_matches_hand_example() {
-    use super::cutter::{decide, Policy, Reason};
-    use super::merge::CutView;
-    use std::time::{Duration, Instant};
-    let now = Instant::now();
-    let v = CutView {
-        start: 0,
-        pos: 0,
-        end: 100_000_000,
-        begin: now - Duration::from_millis(100),
-        first_at: Some(now - Duration::from_millis(100)),
-        rate: Some(1_000_000.0),
-        stalled: None,
-        done: false,
-        cut: false,
-        owner: "slow.test".to_string(),
-        pen: 1.0,
-    };
-    let got = decide(&v, 10_000_000.0, 1_000, now, &Policy::default()).unwrap();
-    assert_eq!(got.reason, Reason::Trim);
-    assert_eq!(got.at, 10_000_000, "切 90MB 交快通道，留 10MB 两边同时到");
+    assert!(decide(&slow, now, &Policy::default()).is_none(), "只慢不故障不动刀");
 }
 
 #[test]
