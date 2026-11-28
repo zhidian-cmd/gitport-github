@@ -209,27 +209,20 @@ impl Seg {
     }
 }
 
-/// 段级只读快照：供切尾器判故障切尾与校准切，不暴露可变段本身。
+/// 段级只读快照：速度/爬坡/进度，不把可变段借出去。
 #[derive(Clone, Debug)]
 pub(super) struct CutView {
     pub(super) start: u64,
     /// 已收到位置（含缓冲）。
     pub(super) pos: u64,
     pub(super) end: u64,
-    /// 起跑时刻（首帧前由 begin 起算）。
-    pub(super) begin: Instant,
-    pub(super) first_at: Option<Instant>,
     /// 段级稳态速度 B/s；首帧不足/无样本为 None。
     pub(super) rate: Option<f64>,
-    /// 所属通道的爬坡毫秒 EMA（校准切尾公式的 P）。
+    /// 所属通道的爬坡毫秒 EMA。
     pub(super) ramp: u64,
-    /// 推了但没收到字节的持续时间。
-    pub(super) stalled: Option<Duration>,
     pub(super) done: bool,
     /// 已被切过（越过刀口即掐流）。
     pub(super) cut: bool,
-    /// 本段所属通道（看门狗重拨要用）。
-    pub(super) owner: String,
 }
 
 pub(super) struct MergeBody {
@@ -317,9 +310,8 @@ impl MergeBody {
         std::mem::take(&mut self.steady_events)
     }
 
-    /// 切尾器只读快照：段级首帧/停滞/速度/归属/爬坡，不把可变段借出去。
+    /// 段级只读快照：速度/爬坡/进度。
     pub(super) fn cut_views(&self) -> Vec<CutView> {
-        let now = Instant::now();
         self.segs
             .values()
             .map(|s| {
@@ -328,14 +320,10 @@ impl MergeBody {
                     start: s.start,
                     pos: s.pos(),
                     end: s.end,
-                    begin: s.begin,
-                    first_at: s.first_at,
                     rate: s.steady_rate,
                     ramp: st.ramp_ms.load(std::sync::atomic::Ordering::Relaxed),
-                    stalled: s.stalled_since.map(|t| now.saturating_duration_since(t)),
                     done: s.done,
                     cut: s.cut,
-                    owner: s.owner.clone(),
                 }
             })
             .collect()

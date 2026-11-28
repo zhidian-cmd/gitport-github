@@ -215,95 +215,11 @@ fn timer_scores_ect_and_quick_done() {
     assert_eq!(quick_done_bps(1000, 10), 100_000);
 }
 
-#[test]
-fn cutter_fault_timeline_per_channel() {
-    use super::cutter::{fault_at, Policy};
-    use super::merge::CutView;
-    use std::time::{Duration, Instant};
-    let now = Instant::now();
-    let p = Policy::default();
-    let view = |begin: Instant, first_at: Option<Instant>, stalled: Option<Duration>| CutView {
-        start: 0,
-        pos: 1_000,
-        end: 4_000_000,
-        begin,
-        first_at,
-        rate: None,
-        ramp: 0,
-        stalled,
-        done: false,
-        cut: false,
-        owner: "test".to_string(),
-    };
-    // 爬坡超时：2.6s 还没首帧 → 整段让出 + 摘出。
-    let got = fault_at(
-        &view(now - Duration::from_millis(2600), None, None),
-        now,
-        &p,
-    )
-    .unwrap();
-    assert_eq!(got, 1_000, "爬坡 2.5s 预算耗尽，整段让出");
-    // 爬坡中还在预算内（1s）：不摘不切，继续等首帧。
-    assert!(fault_at(
-        &view(now - Duration::from_millis(1000), None, None),
-        now,
-        &p,
-    )
-    .is_none());
-    // 首帧后 2s 没字节 → 中途故障，尾巴让出。
-    let got = fault_at(
-        &view(
-            now - Duration::from_secs(4),
-            Some(now - Duration::from_secs(3)),
-            Some(Duration::from_secs(2)),
-        ),
-        now,
-        &p,
-    )
-    .unwrap();
-    assert_eq!(got, 1_000);
-    // 首帧后才停 1s：不到故障线，看门狗的辖区。
-    assert!(fault_at(
-        &view(
-            now - Duration::from_secs(4),
-            Some(now - Duration::from_secs(3)),
-            Some(Duration::from_secs(1)),
-        ),
-        now,
-        &p,
-    )
-    .is_none());
-}
-
-/// 慢不切：只慢但没有"爬坡超时/2s 没字节"故障的段，刀不动（慢归 ECT 打分管）。
-#[test]
-fn cutter_never_cuts_for_slowness() {
-    use super::cutter::{fault_at, Policy};
-    use super::merge::CutView;
-    use std::time::{Duration, Instant};
-    let now = Instant::now();
-    let slow = CutView {
-        start: 0,
-        pos: 1_000_000,
-        end: 5_000_000,
-        begin: now - Duration::from_secs(4),
-        first_at: Some(now - Duration::from_secs(3)),
-        rate: Some(1_000_000.0),
-        ramp: 0,
-        stalled: None,
-        done: false,
-        cut: false,
-        owner: "test".to_string(),
-    };
-    assert!(fault_at(&slow, now, &Policy::default()).is_none(), "只慢不故障不动刀");
-}
-
 /// 校准切尾公式手算例题：V_slow=1MB/s、V_fast=10MB/s、爬坡 1s、R=100MB → 切走 90MB 留 10MB。
 #[test]
 fn calibration_cut_matches_hand_example() {
     use super::cutter::{calibration_cut, calibration_cuts};
     use super::merge::CutView;
-    use std::time::{Duration, Instant};
     assert_eq!(
         calibration_cut(100_000_000, 1_000_000.0, 10_000_000.0, 1.0),
         Some(90_000_000)
@@ -312,19 +228,14 @@ fn calibration_cut_matches_hand_example() {
     assert_eq!(calibration_cut(900_000, 100_000.0, 100_000.0, 20.0), None);
 
     // 第一刀只切已交卷且慢于最快的活段；未交卷/并列最快/已 done 的不动。
-    let now = Instant::now();
     let mk = |start: u64, rate: Option<f64>, done: bool| CutView {
         start,
         pos: start,
         end: start + 100_000_000,
-        begin: now - Duration::from_millis(600),
-        first_at: Some(now - Duration::from_millis(500)),
         rate,
         ramp: 1000,
-        stalled: None,
         done,
         cut: false,
-        owner: format!("seg{start}.test"),
     };
     let fast = mk(0, Some(10_000_000.0), false);
     let slow = mk(100_000_000, Some(1_000_000.0), false);
@@ -336,70 +247,40 @@ fn calibration_cut_matches_hand_example() {
     assert_eq!(cuts[0].at, 100_000_000 + 10_000_000, "切 90MB 交回派发器");
 }
 
-/// 切尾器机器人一拍全流程（每通道独立时间线）：
-/// 首拍摘出爬坡超时者；≥2 通道交卷按公式校准切；锁死后待机只认故障。
+/// 切尾器一次性校准：≥2 通道交卷才切，切完即终不再动刀。
 #[test]
-fn cutter_first_shot_drops_unmeasured_then_calibrates() {
+fn cutter_one_shot_calibration() {
     use super::cutter::Cutter;
     use super::merge::CutView;
     use std::time::{Duration, Instant};
     let mut c = Cutter::new();
     let t0 = Instant::now();
-    let mk =
-        |start: u64, owner: &str, first_at: Option<Instant>, rate: Option<f64>, stalled: Option<Duration>| {
-            CutView {
-                start,
-                pos: start,
-                end: start + 100_000_000,
-                begin: t0,
-                first_at,
-                rate,
-                ramp: if owner == "fast.test" { 1000 } else { 0 },
-                stalled,
-                done: false,
-                cut: false,
-                owner: owner.to_string(),
-            }
-        };
-    // 首拍（+600ms）：快/慢通道交卷（首帧 +100ms，窗 +600ms 落定）——
-    // ghost 首帧没到但还在 2.5s 爬坡预算内：不摘不切（急不得），公式切慢的 slow。
-    let views = vec![
-        mk(0, "fast.test", Some(t0 + Duration::from_millis(100)), Some(10_000_000.0), None),
-        mk(50_000_000, "slow.test", Some(t0 + Duration::from_millis(100)), Some(1_000_000.0), None),
-        mk(100_000_000, "ghost.test", None, None, None),
-    ];
-    let a = c.evaluate(&views, t0 + Duration::from_millis(600));
-    assert!(a.drop_channels.is_empty(), "ghost 还在爬坡预算内");
-    assert_eq!(a.cuts.len(), 1, "两通道交卷有差距，公式切慢的");
-    assert_eq!(a.cuts[0].at, 60_000_000, "slow 段留 10MB 原地跑，切 90MB");
-    // 第二拍（+2.6s）：ghost 爬坡 2.5s 超时 → 摘出 + 整段让出；校准已锁死，slow 不再挨刀。
-    let views2 = vec![
-        mk(0, "fast.test", Some(t0 + Duration::from_millis(100)), Some(10_000_000.0), None),
-        mk(50_000_000, "slow.test", Some(t0 + Duration::from_millis(100)), Some(1_000_000.0), None),
-        mk(100_000_000, "ghost.test", None, None, None),
-    ];
-    let a2 = c.evaluate(&views2, t0 + Duration::from_millis(2600));
-    assert_eq!(a2.drop_channels, vec!["ghost.test".to_string()], "爬坡 2.5s 超时摘出");
-    assert_eq!(a2.cuts.len(), 1, "ghost 整段让出");
-    assert_eq!(a2.cuts[0].start, 100_000_000, "让出的是 ghost 的段");
-    assert!(c.is_dropped("ghost.test"), "摘出名册生效");
-}
-
-#[test]
-fn watchdog_fires_after_1s_stall_with_cooldown() {
-    use super::cutter::{watchdog_due, Policy};
-    use std::time::{Duration, Instant};
-    let now = Instant::now();
-    let p = Policy::default();
-    // 没停滞/刚停 0.5s：不拨。
-    assert!(!watchdog_due(None, None, now, &p));
-    assert!(!watchdog_due(Some(Duration::from_millis(500)), None, now, &p));
-    // 停满 1s：拨。
-    assert!(watchdog_due(Some(Duration::from_secs(1)), None, now, &p));
-    // 冷却期内不再拨（一条停滞期只拨一次）；10s 过后仍堵才允许再拨。
-    let stalled = Some(Duration::from_secs(3));
-    assert!(!watchdog_due(stalled, Some(now - Duration::from_secs(5)), now, &p));
-    assert!(watchdog_due(stalled, Some(now - Duration::from_secs(11)), now, &p));
+    let mk = |start: u64, rate: Option<f64>| CutView {
+        start,
+        pos: start,
+        end: start + 100_000_000,
+        rate,
+        ramp: if start == 0 { 1000 } else { 0 },
+        done: false,
+        cut: false,
+    };
+    // 首拍：只有 1 通道交卷，比不出差距，不切。
+    let a = c.evaluate(&[mk(0, Some(10_000_000.0))], t0 + Duration::from_millis(500));
+    assert!(a.is_empty(), "单通道交卷比不出差距");
+    // 第二拍：2 通道交卷有差距 → 公式切慢的这一次。
+    let b = c.evaluate(
+        &[mk(0, Some(10_000_000.0)), mk(50_000_000, Some(1_000_000.0))],
+        t0 + Duration::from_millis(1000),
+    );
+    assert_eq!(b.len(), 1, "慢段按公式切");
+    assert_eq!(b[0].start, 50_000_000);
+    assert_eq!(b[0].at, 60_000_000, "留 10MB 原地跑，切 90MB");
+    // 第三拍：校准已锁死，无论数据怎样不再动刀。
+    let d = c.evaluate(
+        &[mk(0, Some(10_000_000.0)), mk(50_000_000, Some(1_000_000.0))],
+        t0 + Duration::from_millis(1500),
+    );
+    assert!(d.is_empty(), "一次性校准，切完即终");
 }
 
 #[test]
