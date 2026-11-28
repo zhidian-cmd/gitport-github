@@ -4,6 +4,7 @@ use super::super::protocol::{self, BoxBody};
 use bytes::Bytes;
 use hyper::body::{Body as _, Frame};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use crate::util::LogFn;
 
@@ -119,8 +120,6 @@ struct Seg {
     begin: Instant,
     /// 本段所属上游（切尾判据/日志用）。
     owner: String,
-    /// 建段时快照的本家爬坡毫秒 EMA——切尾判据与它比。
-    ramp: u64,
     /// 最近一次被轮询的时刻。
     last_poll: Instant,
     /// 开始"推了没数据"的时刻；None = 有数据或没在看。
@@ -134,7 +133,7 @@ struct Seg {
 }
 
 impl Seg {
-    fn new(start: u64, end: u64, at: Instant, body: BoxBody, owner: String, ramp: u64) -> Self {
+    fn new(start: u64, end: u64, at: Instant, body: BoxBody, owner: String) -> Self {
         Seg {
             start,
             end,
@@ -148,7 +147,6 @@ impl Seg {
             steady_rate: None,
             begin: at,
             owner,
-            ramp,
             last_poll: at,
             stalled_since: None,
             cut: false,
@@ -217,8 +215,8 @@ impl Seg {
     }
 }
 
-/// 段级只读快照：供 download/cutter 判抢占 / shed / 对半切，不暴露可变段本身。
-#[derive(Clone, Copy, Debug)]
+/// 段级只读快照：供切尾器判抢占 / shed / 公式切，不暴露可变段本身。
+#[derive(Clone, Debug)]
 pub(super) struct CutView {
     pub(super) start: u64,
     /// 已收到位置（含缓冲）。
@@ -234,6 +232,10 @@ pub(super) struct CutView {
     pub(super) done: bool,
     /// 已被切过（越过刀口即掐流）。
     pub(super) cut: bool,
+    /// 本段所属通道（看门狗重拨/最快通道爬坡要用）。
+    pub(super) owner: String,
+    /// 本通道振荡惩罚（速度折算用）；无样本恒 1。
+    pub(super) pen: f64,
 }
 
 pub(super) struct MergeBody {
@@ -243,62 +245,40 @@ pub(super) struct MergeBody {
     sent: u64,
     /// 本区间总长。
     total: u64,
-    /// 待发请求的区间：缺口、被重分配切掉的尾巴。
+    /// 待发请求的区间：缺口、被切掉的尾巴。
     fill: VecDeque<(u64, u64)>,
-    /// 握持的缺口：15% 首块先不发，测速落定+切尾后才释放进 fill 交派发器。
-    held: VecDeque<(u64, u64)>,
-    /// 握持兜底到期：测速一直没落定时也放行，避免首块饿死。
-    held_until: Option<Instant>,
     /// 区间去重含在途（不只查 fill 队列）。
     inflight: HashSet<(u64, u64)>,
     /// 连续"补发一个字节都没下到"的次数，有进展清零。
     dead_fills: u32,
     /// 上次体检时刻。
     last_tick: Instant,
-    /// 重分配开关：直连单通道时关掉。
-    pub(super) allow_yield: bool,
-    /// 校准期重分配只做一次，之后交 5ms ECT。
-    rebalanced: bool,
-    /// 新段落定稳态速度后置位，触发提前 rebalance。
-    /// 只作触发信号，要不要切由 rebalance 自己算；取走即清。
+    /// 新段落定稳态速度后置位，触发提前体检。
+    /// 只作触发信号，取走即清。
     done_probe: bool,
     /// 本拍新落定的段级速度 (owner, B/s)。
     steady_events: Vec<(String, f64)>,
-    /// 本轮切尾的段来自哪家（供上层日志显示）。
-    pub(super) last_cut_owner: Option<String>,
-    /// 留切明细：(留字节, 留毫秒, 切字节, 切毫秒)。
-    /// 两端应当同时完成——日志打出来，实测可直接核对拖尾来源。
-    pub(super) last_cut: Option<(u64, u64, u64, u64)>,
     /// 诊断日志（仅生产构造点设置；测试构造保持 None）。
     log: Option<LogFn>,
     finished: bool,
 }
 
 impl MergeBody {
-    /// segs: (start, end, 起跑时刻, 响应体, 上游, 爬坡毫秒)，连续覆盖 [0, total)。
-    pub(super) fn new(
-        segs: Vec<(u64, u64, Instant, BoxBody, String, u64)>,
-        total: u64,
-    ) -> Self {
+    /// segs: (start, end, 起跑时刻, 响应体, 上游)，连续覆盖 [0, total)。
+    pub(super) fn new(segs: Vec<(u64, u64, Instant, BoxBody, String)>, total: u64) -> Self {
         MergeBody {
             segs: segs
                 .into_iter()
-                .map(|(s, e, at, b, owner, ramp)| (s, Seg::new(s, e, at, b, owner, ramp)))
+                .map(|(s, e, at, b, owner)| (s, Seg::new(s, e, at, b, owner)))
                 .collect(),
             sent: 0,
             total,
             fill: VecDeque::new(),
-            held: VecDeque::new(),
-            held_until: None,
             inflight: HashSet::new(),
             dead_fills: 0,
             last_tick: Instant::now(),
-            allow_yield: true,
-            rebalanced: false,
             done_probe: false,
             steady_events: Vec::new(),
-            last_cut_owner: None,
-            last_cut: None,
             log: None,
             finished: false,
         }
@@ -307,12 +287,6 @@ impl MergeBody {
     /// 挂诊断日志（生产构造点用；测试构造不挂）。
     pub(super) fn with_log(mut self, log: LogFn) -> Self {
         self.log = Some(log);
-        self
-    }
-
-    /// 关掉重分配（直连腿）：只走停滞补发。
-    pub(super) fn without_yield(mut self) -> Self {
-        self.allow_yield = false;
         self
     }
 
@@ -349,54 +323,28 @@ impl MergeBody {
         std::mem::take(&mut self.steady_events)
     }
 
-    /// 切尾器只读快照：段级首帧/停滞/速度，不把可变段借出去。
+    /// 切尾器只读快照：段级首帧/停滞/速度/振荡惩罚，不把可变段借出去。
     pub(super) fn cut_views(&self) -> Vec<CutView> {
         let now = Instant::now();
         self.segs
             .values()
-            .map(|s| CutView {
-                start: s.start,
-                pos: s.pos(),
-                end: s.end,
-                begin: s.begin,
-                first_at: s.first_at,
-                rate: s.steady_rate,
-                stalled: s.stalled_since.map(|t| now.saturating_duration_since(t)),
-                done: s.done,
-                cut: s.cut,
+            .map(|s| {
+                let st = super::pool::load_of(&s.owner);
+                CutView {
+                    start: s.start,
+                    pos: s.pos(),
+                    end: s.end,
+                    begin: s.begin,
+                    first_at: s.first_at,
+                    rate: s.steady_rate,
+                    stalled: s.stalled_since.map(|t| now.saturating_duration_since(t)),
+                    done: s.done,
+                    cut: s.cut,
+                    owner: s.owner.clone(),
+                    pen: super::ect::vol_penalty(&st),
+                }
             })
             .collect()
-    }
-
-    /// 握持首块：记进 held，测速落定前不进 fill、不发起。
-    /// 同时起兜底时钟：测速迟迟不落定，到点也放行，避免开头饿死。
-    pub(super) fn hold_head(&mut self, from: u64, to: u64) {
-        if to > from {
-            self.held.push_back((from, to));
-            self.held_until = Some(Instant::now() + Duration::from_secs(2));
-        }
-    }
-
-    /// 是否还有握持未放行的首块。
-    pub(super) fn has_held(&self) -> bool {
-        !self.held.is_empty()
-    }
-
-    /// 兜底到期：测速一直没落定也该放行。
-    pub(super) fn held_timed_out(&self, now: Instant) -> bool {
-        self.held_until.is_some_and(|t| now >= t)
-    }
-
-    /// 测速落定后解锁：把握持的区间转进待发队列，交给派发器逐片起流。
-    /// 返回解锁的字节数（供日志核对）。
-    pub(super) fn release_held(&mut self) -> u64 {
-        self.held_until = None;
-        let mut bytes = 0;
-        while let Some(iv) = self.held.pop_front() {
-            bytes += iv.1.saturating_sub(iv.0);
-            self.queue_fill(iv.0, iv.1);
-        }
-        bytes
     }
 
     /// 取待发区间；派出登记在途，回来才清。
@@ -413,19 +361,10 @@ impl MergeBody {
         self.queue_fill(from, to);
     }
 
-    /// 接管流：[start, end)，owner/ramp 来自派发。
-    pub(super) fn feed(
-        &mut self,
-        start: u64,
-        end: u64,
-        at: Instant,
-        body: BoxBody,
-        owner: String,
-        ramp: u64,
-    ) {
+    /// 接管流：[start, end)，owner 来自派发。
+    pub(super) fn feed(&mut self, start: u64, end: u64, at: Instant, body: BoxBody, owner: String) {
         self.inflight.remove(&(start, end));
-        self.segs
-            .insert(start, Seg::new(start, end, at, body, owner, ramp));
+        self.segs.insert(start, Seg::new(start, end, at, body, owner));
     }
 
     pub(super) fn queue_fill(&mut self, from: u64, to: u64) {
@@ -550,92 +489,8 @@ impl MergeBody {
         any
     }
 
-    /// 校准期重分配：最快段不切；基准取活段/已收尾段的最快速率。
-    /// 切量 C = (R − P·V) × V_fast / (V_fast + V)，让留下与切走同时传完；C ≤ 0 不切，只切尾部。
-    /// 一次切完即锁死；之后派发全交给 5ms 市场。停滞收尸是独立路径。
-    pub(super) fn rebalance(&mut self, now: Instant) -> u64 {
-        if !self.allow_yield || self.rebalanced || !self.fill.is_empty() {
-            return 0;
-        }
-        // 收集已落定速度的活段快照与最快速率；无样本不动刀；收尾段速度参与比较但不进 cands。
-        // 出错/停滞收尾的段不算基准，避免把假快速度喂给判据。
-        let mut cands: Vec<(u64, u64, u64, String, f64, u64)> = Vec::new();
-        let mut fastest = 0.0f64;
-        let mut fastest_ramp = 0u64;
-        for s in self.segs.values() {
-            if s.done {
-                if s.err.is_none() {
-                    if let Some(v) = s.steady_rate {
-                        if v > fastest {
-                            fastest = v;
-                            fastest_ramp = s.ramp;
-                        }
-                    }
-                }
-                continue;
-            }
-            // 速度未落定不动刀。
-            let Some(v) = s.steady_rate else {
-                continue;
-            };
-            if now.saturating_duration_since(s.last_poll) > POLL_GAP
-                || s.buffered >= SEG_BUFFER_MAX
-            {
-                continue;
-            }
-            let pos = s.pos();
-            let remaining = s.end.saturating_sub(pos);
-            if remaining == 0 {
-                continue;
-            }
-            if v <= 0.0 {
-                continue;
-            }
-            if v > fastest {
-                fastest = v;
-                fastest_ramp = s.ramp;
-            }
-            cands.push((s.start, pos, s.end, s.owner.clone(), v, s.ramp));
-        }
-        // 第二遍：最快段（含并列）保留；其余按公式算切量。
-        // V/V_fast 为 B/s，P 由 ramp 毫秒换秒。
-        let p_sec = fastest_ramp as f64 / 1000.0;
-        let mut tails: Vec<(u64, u64, u64, u64, String, u64, u64, u64)> = Vec::new();
-        // (start, cut_at, kept, cut_bytes, owner, kept_ms, cut_ms, _end)
-        for (start, pos, end, owner, v, _ramp) in cands {
-            if v >= fastest {
-                continue;
-            }
-            let remaining = end - pos;
-            let c_f = (remaining as f64 - p_sec * v) * fastest / (fastest + v);
-            if c_f <= 0.0 {
-                continue; // 本段预计传完不比爬坡久 → 切 0
-            }
-            let cut_bytes = (c_f as u64).min(remaining);
-            if cut_bytes == 0 {
-                continue;
-            }
-            let kept = remaining - cut_bytes;
-            let kept_ms = (kept as f64 / v * 1000.0) as u64;
-            let cut_ms = (fastest_ramp as f64 + cut_bytes as f64 / fastest * 1000.0) as u64;
-            tails.push((start, end - cut_bytes, kept, cut_bytes, owner, kept_ms, cut_ms, end));
-        }
-        let mut moved = 0u64;
-        for (start, cut_at, kept, cut_bytes, owner, kept_ms, cut_ms, _old_end) in tails {
-            if self.cut(start, cut_at).is_some() {
-                moved += cut_bytes;
-                self.last_cut_owner = Some(owner);
-                self.last_cut = Some((kept, kept_ms, cut_bytes, cut_ms));
-            }
-        }
-        if moved > 0 {
-            self.rebalanced = true;
-        }
-        moved
-    }
-
     /// 边界缩到 cut，[cut, old_end) 排补发；cut == pos 整段让出，到新边界掐流。
-    /// 切尾器与 rebalance 共用这一个执行口，不让两套切口逻辑打架。
+    /// 切尾器统一走这一个执行口。
     pub(super) fn cut(&mut self, start: u64, cut: u64) -> Option<(u64, u64)> {
         let seg = self.segs.get_mut(&start)?;
         let old_end = seg.end;
@@ -732,6 +587,207 @@ impl hyper::body::Body for MergeBody {
             return std::task::Poll::Pending;
         }
     }
+}
+
+// ---- 补发驱动：缺口/重分配尾巴从这里要新流，旁路起流不挡泵 ----
+
+/// 起流结果：[from,to) 流 + 来源。
+pub(super) struct FilledSeg {
+    pub(super) body: BoxBody,
+    pub(super) owner: String,
+}
+
+/// 起流函数签名类型：FetchFuture / Fetch。
+pub(super) type FetchFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<FilledSeg, String>> + Send + Sync>>;
+pub(super) type Fetch = Arc<dyn Fn(u64, u64) -> FetchFuture + Send + Sync>;
+
+/// 补发调度上下文：缺口从这里要新流。
+pub(super) struct SplitCtx {
+    pub(super) fetch: Fetch,
+    pub(super) host: String,
+    pub(super) log: LogFn,
+}
+
+/// 补发响应头预算 5s。
+const FILL_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// 起流失败重试间隔 250ms。
+const FILL_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+/// 旁路起流的结果：成功就接上这条流，失败就排队重发。
+enum Filled {
+    Ok {
+        from: u64,
+        to: u64,
+        body: BoxBody,
+        owner: String,
+    },
+    /// ms = 起流自身耗时（不含排队）。
+    Err {
+        from: u64,
+        to: u64,
+        err: String,
+        ms: u128,
+    },
+}
+
+/// 驱动循环被谁叫醒。
+enum Wake {
+    Filled(Filled),
+    Frame(Option<Result<Frame<Bytes>, std::io::Error>>),
+    Tick,
+}
+
+fn apply_filled(mb: &mut MergeBody, ctx: &SplitCtx, msg: Filled) {
+    match msg {
+        Filled::Ok {
+            from,
+            to,
+            body,
+            owner,
+        } => {
+            (ctx.log)(&format!(
+                "[切片] {} [{from}..{to}) 起新流 ({}KB)",
+                ctx.host,
+                (to - from) / 1024
+            ));
+            mb.feed(from, to, Instant::now(), body, owner);
+        }
+        Filled::Err { from, to, err, ms } => {
+            (ctx.log)(&format!(
+                "[切片] {} [{from}..{to}) 起流失败({err}, {ms}ms)",
+                ctx.host
+            ));
+            mb.retry_fill(from, to);
+        }
+    }
+}
+
+/// 补发驱动：发缺口/收停滞，其余泵数据；起流走旁路任务不挡泵。
+pub(super) fn drive_split(mb: MergeBody, ctx: SplitCtx) -> BoxBody {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Filled>(8);
+    // tx 每实例克隆一份：unfold 闭包是 FnMut，不能移出 tx。
+    let stream = futures_util::stream::unfold(
+        (mb, ctx, rx, Instant::now(), false),
+        move |(mut mb, ctx, mut rx, t0, mut first)| {
+            let tx = tx.clone();
+            async move {
+                loop {
+                    if mb.exhausted() {
+                        (ctx.log)(&format!(
+                            "[切片] {} 连续 {} 次补发一个字节都没下到, 放弃",
+                            ctx.host,
+                            MAX_DEAD_FILLS
+                        ));
+                        return Some((
+                            Err(std::io::Error::other("补发连续失败")),
+                            (mb, ctx, rx, t0, first),
+                        ));
+                    }
+                    // 先收旁路回来的流。
+                    while let Ok(msg) = rx.try_recv() {
+                        apply_filled(&mut mb, &ctx, msg);
+                    }
+                    // 有缺口立刻派出，不等。
+                    while let Some((from, to)) = mb.take_fill() {
+                        let fetch = ctx.fetch.clone();
+                        let tx = tx.clone();
+                        (ctx.log)(&format!(
+                            "[切片] {} 派发补发 [{from}..{to}) ({}KB)",
+                            ctx.host,
+                            (to - from) / 1024
+                        ));
+                        tokio::spawn(async move {
+                            let t = Instant::now();
+                            let msg =
+                                match tokio::time::timeout(FILL_HEAD_TIMEOUT, fetch(from, to))
+                                    .await
+                                {
+                                    Ok(Ok(FilledSeg { body, owner })) => Filled::Ok {
+                                        from,
+                                        to,
+                                        body,
+                                        owner,
+                                    },
+                                    Ok(Err(e)) => Filled::Err {
+                                        from,
+                                        to,
+                                        err: e,
+                                        ms: t.elapsed().as_millis(),
+                                    },
+                                    Err(_) => Filled::Err {
+                                        from,
+                                        to,
+                                        err: "起流超时".to_string(),
+                                        ms: t.elapsed().as_millis(),
+                                    },
+                                };
+                            if matches!(msg, Filled::Err { .. }) {
+                                tokio::time::sleep(FILL_RETRY_BACKOFF).await;
+                            }
+                            let _ = tx.send(msg).await;
+                        });
+                    }
+                    // 段级稳态速度落定(500ms 窗/提前收尾) → 喂通道字典。
+                    for (owner, rate) in mb.take_steady_events() {
+                        super::pool::note_steady(&owner, rate);
+                    }
+                    // 体检：停滞收尸；速度落定立即体检一次。
+                    let done_event = mb.take_done_probe();
+                    if done_event || mb.tick_due(Instant::now()) {
+                        let now = Instant::now();
+                        if mb.reap_stalled(now) {
+                            (ctx.log)(&format!("[切片] {} 有段停滞, 尾巴转补发", ctx.host));
+                            continue;
+                        }
+                    }
+                    // 盯数据，顺带定时醒来收旁路结果、做体检。
+                    let wake = tokio::select! {
+                        Some(msg) = rx.recv() => Wake::Filled(msg),
+                        r = tokio::time::timeout(Duration::from_millis(TICK_MS), std::future::poll_fn(|cx| {
+                            hyper::body::Body::poll_frame(std::pin::Pin::new(&mut mb), cx)
+                        })) => match r {
+                            Ok(polled) => Wake::Frame(polled),
+                            Err(_) => Wake::Tick,
+                        },
+                    };
+                    match wake {
+                        Wake::Filled(msg) => {
+                            apply_filled(&mut mb, &ctx, msg);
+                        }
+                        Wake::Frame(Some(Ok(f))) => {
+                            if !first && mb.sent() > 0 {
+                                first = true;
+                                (ctx.log)(&format!(
+                                    "[切片] {} 首字节 {}ms (已交付 {}/{})",
+                                    ctx.host,
+                                    t0.elapsed().as_millis(),
+                                    mb.sent(),
+                                    mb.total()
+                                ));
+                            }
+                            return Some((Ok(f), (mb, ctx, rx, t0, first)));
+                        }
+                        Wake::Frame(Some(Err(e))) => {
+                            return Some((Err(e), (mb, ctx, rx, t0, first)))
+                        }
+                        Wake::Frame(None) => {
+                            if mb.sent() >= mb.total() {
+                                (ctx.log)(&format!(
+                                    "[切片] {} 交付完成 {}ms",
+                                    ctx.host,
+                                    t0.elapsed().as_millis()
+                                ));
+                                return None;
+                            }
+                        }
+                        Wake::Tick => {}
+                    }
+                }
+            }
+        },
+    );
+    BoxBody::new(http_body_util::StreamBody::new(stream))
 }
 
 #[cfg(test)]

@@ -5,11 +5,29 @@ use crate::pool;
 use crate::server::protocol::BoxBody;
 use crate::util::LogFn;
 
+/// 开放区间/无 Range 的体积假设，仅影响派发记账权重。
+const ASSUMED_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
+
+/// bytes=a-b → b-a+1；开放区间/无头/畸形按假设值。派发记账与直连腿共用。
+pub(in crate::server::mitm) fn range_bytes(range: Option<&str>) -> u64 {
+    let Some(spec) = range.and_then(|r| r.trim().strip_prefix("bytes=")) else {
+        return ASSUMED_REQUEST_BYTES;
+    };
+    let first = spec.split(',').next().unwrap_or("").trim();
+    match first.split_once('-') {
+        Some((a, b)) => match (a.trim().parse::<u64>(), b.trim().parse::<u64>()) {
+            (Ok(lo), Ok(hi)) if hi >= lo => hi - lo + 1,
+            _ => ASSUMED_REQUEST_BYTES,
+        },
+        None => ASSUMED_REQUEST_BYTES,
+    }
+}
+
 /// 四类进门判定（与总机判据对齐，做防御性复核）。
 ///
 /// - release：`is_big_file_host`（objects/release-assets）或 `/releases/download` 路径（`route.rs:527,532`）
 /// - codeload：`codeload.github.com`
-/// - 视频 / 图片：媒体 CDN（content-type 由 pool 探大小时复核，`direct_split.rs:47` 的媒体判据）
+/// - 视频 / 图片：媒体 CDN（content-type 由 pool 探大小时复核，`direct.rs` 的媒体判据）
 pub(crate) fn is_download_class(host: &str, path: &str) -> bool {
     let h = host.to_ascii_lowercase();
     // release：大文件域 + release 下载路径

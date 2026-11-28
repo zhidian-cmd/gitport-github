@@ -1,6 +1,6 @@
 //! 总机：URL 级分诊单点；镜像回落域→镜像加速，切片资格域→直连切片，其余→直连；mitm_http 只管缓冲与善后。
 use super::{
-    dns_direct_fetch, download, gh_defuse, get_direct, mirror, mirror_or_direct, mitm_unavailable,
+    dns_direct_fetch, download, gh_defuse, get_direct, mirror_or_direct, mitm_unavailable,
     UpstreamInfo,
 };
 use super::super::protocol::BoxBody;
@@ -40,7 +40,7 @@ pub(super) async fn dispatch(
     {
         let chain_host = pool::route::mirror_chain_host(host, path);
         let new_bytes =
-            mirror::range_bytes(req.headers().get("range").and_then(|v| v.to_str().ok()));
+            download::range_bytes(req.headers().get("range").and_then(|v| v.to_str().ok()));
         match mirror_or_direct(log, out_body, host, &chain_host, new_bytes, info, replay).await {
             Ok((resp, route)) => return Ok((resp, route)),
             // 失败原因落日志（熔断/链全灭）。
@@ -59,7 +59,7 @@ pub(super) async fn dispatch(
                 pool::route::Fallback::MirrorDns if is_simple => {
                     let chain_host = pool::route::mirror_chain_host(host, path);
                     let new_bytes =
-                        mirror::range_bytes(req.headers().get("range").and_then(|v| v.to_str().ok()));
+                        download::range_bytes(req.headers().get("range").and_then(|v| v.to_str().ok()));
                     // 直连失败带降权（硬错 45s / 超时 15s），兜底最后一次机会。
                     match mirror_or_direct(log, out_body, host, &chain_host, new_bytes, info, replay)
                         .await

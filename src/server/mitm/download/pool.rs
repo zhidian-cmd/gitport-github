@@ -1,12 +1,12 @@
-//! 通道池（阶段①）：唯一通道供给方 + <4MB 自闭环。
+//! 下载通道池（②）：通道字典（每通道一条状态账）、唯一通道供给方、<4MB 自闭环。
 //! 首连接即探针：206 拉 [0,10KB) 作首段，body 不丢弃；小文件直接转 200，中等文件同通道多 stream
 //! 分片，经 MergeBody 按字节序交付。≥4MB / 探测异常 / 任一段失败 → 回原链路，不进派发器、不产面板。
-//! builder/detector/timer/dispatcher/cutter 属阶段②，当前不在这里。
+//! 拨号听 crew 调令（镜像清单读取只归 crew）；数据中枢（hub）由池喂帧。
 use super::plan::{segments_for, ECT_THRESHOLD};
 use super::{
-    direct_split::{self, Tpl},
+    crew,
+    direct::{self, Tpl},
     merge::{self, MergeBody},
-    mirror::{self, Fetch, FilledSeg, SplitCtx},
 };
 use super::super::{path_of, UpstreamInfo};
 use crate::server::{
@@ -24,21 +24,205 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 探针长度（与 direct_split 一致）：既是探大小的请求，也是交付首段前缀。
+/// 探针长度（与 direct 一致）：既是探大小的请求，也是交付首段前缀。
 const PROBE_BYTES: u64 = 10 * 1024;
 /// 段响应头预算：防上游装死。
 const SEG_HEAD_BUDGET: Duration = Duration::from_secs(8);
 /// 段级重试次数（同通道重拉整段，头未发出前不交半截）。
 const SEG_ATTEMPTS: u8 = 3;
-/// 单家镜像最多建几条通道。
-const MIRROR_CAP: usize = 5;
-/// 面板缓存有效期：命中直接复用通道连接，读数仍每次实时读 mirror_load。
+/// 面板缓存有效期：命中直接复用通道连接，读数仍每次实时读字典。
 const PANEL_TTL: Duration = Duration::from_secs(5);
 /// 按 chain_host 缓存已建面板 + 建好时刻；TTL 到期或面板空则重建。
 static PANEL_CACHE: LazyLock<Mutex<HashMap<String, (ChannelPanel, Instant)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 面板里的通道：镜像和直连都带 h2 句柄；key 是 MirrorLoad 记账键（ECT 读它）。
+/// 硬错误降权窗；全体都在窗内则放开过滤。
+const MIRROR_FAIL_WINDOW_MS: u64 = 45_000;
+/// 超时类失败降权窗。
+const TIMEOUT_FAIL_WINDOW_MS: u64 = 15_000;
+
+/// 每条通道一条状态账（数据字典）：在途字节/流数、单流稳态速度、失败降权窗、
+/// 建连首包 ttfb、爬坡 EMA，外加数据中枢 hub（平滑速度/间隔/停滞/振荡率）。
+#[derive(Default)]
+pub(in crate::server::mitm) struct ChannelState {
+    pub(in crate::server::mitm) in_flight_bytes: std::sync::atomic::AtomicU64,
+    pub(in crate::server::mitm) in_flight_streams: std::sync::atomic::AtomicU64,
+    /// 单流稳态速度 B/s EMA(α=1/4)，取切片段 350-500ms 窗；ECT 分母=速度×在途流数，0=无历史垫底。
+    pub(in crate::server::mitm) steady_rate_bps: std::sync::atomic::AtomicU64,
+    /// 失败降权到期时刻(纪元 ms)，0=健康；超时短窗、硬错长窗。
+    pub(in crate::server::mitm) fail_until: std::sync::atomic::AtomicU64,
+    /// 请求→响应头毫秒 EMA(α=1/4)，镜像腿建连+首包估计；直连腿不写恒 0。
+    pub(in crate::server::mitm) ttfb_ms: std::sync::atomic::AtomicU64,
+    /// 爬坡毫秒 EMA(α=1/4)=响应头→首帧；切尾判据与 ECT 派发读它；镜像首切/补发、直连段写，单流不写(0=无先验)。
+    pub(in crate::server::mitm) ramp_ms: std::sync::atomic::AtomicU64,
+    /// 最近一次片下完耗时毫秒 [首字节,归零]，不含爬坡；面板读数。
+    pub(in crate::server::mitm) done_ms: std::sync::atomic::AtomicU64,
+    /// 最近一次下完是否落在 350ms 窗口内（拿不到稳态速度、用下完耗时补 ECT）；面板读数。
+    pub(in crate::server::mitm) quick_done: std::sync::atomic::AtomicBool,
+    /// 数据中枢：逐帧平滑速度/间隔/停滞 + 500ms 结算振荡率（全原子，听池调令）。
+    pub(in crate::server::mitm) hub: super::hub::HubLedger,
+}
+
+static CHANNEL_STATE: LazyLock<Mutex<HashMap<String, Arc<ChannelState>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 通道字典取账：按 key（镜像 URL 或 direct/{host}）拿/建状态条。
+pub(in crate::server::mitm) fn load_of(key: &str) -> Arc<ChannelState> {
+    let mut g = CHANNEL_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    g.entry(key.to_string())
+        .or_insert_with(|| Arc::new(ChannelState::default()))
+        .clone()
+}
+
+/// 直连候选的记账键(mod.rs 组装直连腿前后共用)。
+pub(in crate::server::mitm) fn direct_load_key(chain_host: &str) -> String {
+    format!("direct/{chain_host}")
+}
+
+/// 硬错误降权 45s；超时类(拨号/首包/起流超时)降权 15s。
+pub(in crate::server::mitm) fn mark_fail(st: &ChannelState, timeout_only: bool) {
+    let win = if timeout_only {
+        TIMEOUT_FAIL_WINDOW_MS
+    } else {
+        MIRROR_FAIL_WINDOW_MS
+    };
+    // 取更晚的截止：避免短窗覆盖长窗。
+    st.fail_until
+        .fetch_max(crate::util::now_ms().saturating_add(win), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(in crate::server::mitm) fn fail_window_active(st: &ChannelState, now: u64) -> bool {
+    let until = st.fail_until.load(std::sync::atomic::Ordering::Relaxed);
+    until != 0 && now < until
+}
+
+/// 镜像腿"请求→响应头"毫秒入账（EMA α=1/4，首次直入）；只镜像腿写，直连键恒 0。
+pub(in crate::server::mitm) fn note_ttfb(key: &str, ms: u64) {
+    let st = load_of(key);
+    let old = st.ttfb_ms.load(std::sync::atomic::Ordering::Relaxed);
+    let ema = if old == 0 { ms } else { old * 3 / 4 + ms / 4 };
+    st.ttfb_ms.store(ema, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 爬坡毫秒入账（EMA α=1/4，响应头→首帧），ChannelGuard 首帧时调；切尾判据与 ECT 派发读它。
+pub(in crate::server::mitm) fn note_ramp(st: &ChannelState, ms: u64) {
+    let old = st.ramp_ms.load(std::sync::atomic::Ordering::Relaxed);
+    let ema = if old == 0 { ms } else { old * 3 / 4 + ms / 4 };
+    st.ramp_ms.store(ema, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 段级稳态速度入账（EMA α=1/4），MergeBody 于 500ms 窗/提前收尾时交；0(空窗)不写。
+pub(in crate::server::mitm) fn note_steady(key: &str, bps: f64) {
+    if !bps.is_finite() || bps <= 0.0 {
+        return;
+    }
+    let st = load_of(key);
+    let sample = bps as u64;
+    let old = st.steady_rate_bps.load(std::sync::atomic::Ordering::Relaxed);
+    let ema = if old == 0 { sample } else { old * 3 / 4 + sample / 4 };
+    st.steady_rate_bps.store(ema, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 通道当前有流在跑（在途流数 > 0）。归零=片下完，通道转闲，可派新片。
+pub(crate) fn active(st: &ChannelState) -> bool {
+    st.in_flight_streams
+        .load(std::sync::atomic::Ordering::Relaxed)
+        > 0
+}
+
+/// 记账守卫：派发记在途、逐帧归还、Drop 清残余；归还封顶于记账额，采样走原始字节。
+pub(in crate::server::mitm) struct ChannelGuard {
+    st: Arc<ChannelState>,
+    /// 大文件标记：false=小文件流，与速度/在途/失败窗无关。
+    big: bool,
+    charged: u64,
+    delivered: u64,
+    raw_delivered: u64,
+    /// 体流起点(响应头到达)：建连打点与段速率分母的起算点。
+    head_at: Instant,
+    /// 切片段传输起点（收到 206 的时刻，不含建连）：段结束时据此打实测吞吐。
+    seg_start: Option<Instant>,
+    /// 首包时刻：用于区分握手慢/传输慢。
+    seg_first: Option<Instant>,
+}
+
+impl ChannelGuard {
+    /// big=false=小文件流：零充值/归还/采样，与大文件机器解耦。
+    pub(in crate::server::mitm) fn charge(st: Arc<ChannelState>, new_bytes: u64, big: bool) -> Self {
+        let charged = if big { new_bytes } else { 0 };
+        if big {
+            st.in_flight_bytes
+                .fetch_add(charged, std::sync::atomic::Ordering::Relaxed);
+            st.in_flight_streams
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        ChannelGuard {
+            st,
+            big,
+            charged,
+            delivered: 0,
+            raw_delivered: 0,
+            head_at: Instant::now(),
+            seg_start: None,
+            seg_first: None,
+        }
+    }
+
+    /// 切片段：记下传输起点(响应头到达)，段结束据此打吞吐。
+    pub(in crate::server::mitm) fn segment_from(mut self, t: Instant) -> Self {
+        self.seg_start = Some(t);
+        self
+    }
+
+    /// 交付一帧：按记账额归还(封顶)、原始字节累计；速度走 MergeBody 500ms 稳态窗。
+    pub(in crate::server::mitm) fn on_frame(&mut self, n: u64) {
+        if n > 0 {
+            // 数据中枢逐帧记账：平滑速度/间隔/停滞（听池调令，喂帧入口收敛在这里）。
+            self.st.hub.record_frame(n);
+        }
+        if n > 0 && self.seg_first.is_none() {
+            let at = Instant::now();
+            self.seg_first = Some(at);
+            // 首帧记爬坡：仅 seg_start 有值时(切片段/补发/直连段)。
+            if let Some(start) = self.seg_start {
+                note_ramp(&self.st, at.saturating_duration_since(start).as_millis() as u64);
+            }
+        }
+        let credit = n.min(self.charged.saturating_sub(self.delivered));
+        self.delivered += credit;
+        self.raw_delivered += n;
+        if credit > 0 {
+            self.st
+                .in_flight_bytes
+                .fetch_sub(credit, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// 响应头到达时重置测速时钟：建连等待不进速度样本。
+    pub(in crate::server::mitm) fn restart_mark(&mut self) {
+        self.head_at = Instant::now();
+    }
+}
+
+impl Drop for ChannelGuard {
+    fn drop(&mut self) {
+        if !self.big {
+            return; // 小文件流零充值/归还。
+        }
+        let residual = self.charged.saturating_sub(self.delivered);
+        if residual > 0 {
+            self.st
+                .in_flight_bytes
+                .fetch_sub(residual, std::sync::atomic::Ordering::Relaxed);
+        }
+        // 流数随流终结归位；稳态速度沿用旧值，不随流闲重置。
+        self.st
+            .in_flight_streams
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 面板里的通道：镜像和直连都带 h2 句柄；key 是通道字典记账键（ECT 读它）。
 #[derive(Clone)]
 pub(super) enum ChannelKind {
     Mirror { base: String, up: upstream::H2Upstream },
@@ -57,8 +241,8 @@ pub(super) struct ChannelPanel {
     pub(super) channels: Vec<Channel>,
 }
 
-/// 建齐面板（镜像按 settings 注册表链 + 直连池）：唯一通道供给口。
-/// 命中 TTL 内缓存直接复用通道连接；读数不缓存，仍由派发器实时读 mirror_load。
+/// 建齐面板（镜像按 crew 拨号 + 直连池）：唯一通道供给口。
+/// 命中 TTL 内缓存直接复用通道连接；读数不缓存，仍由派发器实时读字典。
 /// 镜像建连失败跳过，不交半就绪面板。
 pub(super) async fn ensure_channels(host: &str, chain_host: &str, log: &LogFn) -> ChannelPanel {
     if let Some((panel, at)) = PANEL_CACHE.lock().unwrap().get(chain_host) {
@@ -67,17 +251,8 @@ pub(super) async fn ensure_channels(host: &str, chain_host: &str, log: &LogFn) -
         }
     }
     let mut channels = Vec::new();
-    let connects = futures_util::future::join_all(
-        pool::mirror_chain(chain_host)
-            .into_iter()
-            .take(MIRROR_CAP)
-            .map(|mirror| async move {
-                let result = super::builder::connect(&mirror, log).await;
-                (mirror, result)
-            }),
-    )
-    .await;
-    for (mirror, result) in connects {
+    // 拨号听 crew 调令：镜像清单读取只归 crew，每家只拨一次，失败不重拨。
+    for (mirror, result) in crew::dial_crew(chain_host, log).await {
         match result {
             Ok(up) => channels.push(Channel {
                 key: mirror.clone(),
@@ -87,7 +262,7 @@ pub(super) async fn ensure_channels(host: &str, chain_host: &str, log: &LogFn) -
         }
     }
     // 直连只要一条：h2 多流复用，不按 host 分档、不多 IP 补建。
-    let key = mirror::direct_load_key(chain_host);
+    let key = direct_load_key(chain_host);
     for up in pool::gather_channels(host, 1, log).await {
         channels.push(Channel {
             key: key.clone(),
@@ -165,7 +340,7 @@ pub(super) async fn probe_direct(
     }
 }
 
-/// 阶段①真实入口：池内闭环拉 <4MB 文件；返回 None 交回原链路。
+/// 池真实入口：池内闭环拉 <4MB 文件；返回 None 交回原链路。
 ///
 /// 流程：借池子取一条直连 h2 → `[0,10KB)` 探针 → 总长判定 → 小文件直接交付 /
 /// 中等文件剩余段同通道并发 → MergeBody 按字节序交付。所有失败都在头发出前回退。
@@ -211,7 +386,7 @@ pub(super) async fn acquire_small(
             return Ok(None);
         }
     };
-    // ≥4MB 属阶段②派发器；10KB~128K 按档是单流，不在池内切片。两者都回原链路，
+    // ≥4MB 属派发器；10KB~128K 按档是单流，不在池内切片。两者都回原链路，
     // 这里不建镜像通道、不切 32 片、不碰面板。
     if total > PROBE_BYTES && !is_pool_closed(total) {
         drop(probe.into_body());
@@ -261,7 +436,7 @@ pub(super) async fn acquire_small(
             for _ in 0..SEG_ATTEMPTS {
                 let res = tokio::time::timeout(
                     SEG_HEAD_BUDGET,
-                    direct_split::fetch_segment(&up, &tpl, s, e, &log),
+                    direct::fetch_segment(&up, &tpl, s, e, &log),
                 )
                 .await;
                 match res {
@@ -287,7 +462,7 @@ pub(super) async fn acquire_small(
     }
 
     let owner = format!("pool/{host}");
-    let mut entries: Vec<(u64, u64, std::time::Instant, BoxBody, String, u64)> =
+    let mut entries: Vec<(u64, u64, std::time::Instant, BoxBody, String)> =
         Vec::with_capacity(segs.len() + 1);
     entries.push((
         0,
@@ -295,7 +470,6 @@ pub(super) async fn acquire_small(
         std::time::Instant::now(),
         protocol::full_body(prefix),
         owner.clone(),
-        0,
     ));
     for (i, r) in results.into_iter().enumerate() {
         let Ok((body, _hs)) = r else {
@@ -307,12 +481,11 @@ pub(super) async fn acquire_small(
             std::time::Instant::now(),
             body,
             owner.clone(),
-            0,
         ));
     }
 
     // 缺口补发仍骑直连：补发器由驱动循环按需叫起，不建面板、不经派发器。
-    let fetch: Fetch = {
+    let fetch: merge::Fetch = {
         let tpl = Arc::new(tpl);
         let host = host.to_string();
         let log = log.clone();
@@ -322,18 +495,17 @@ pub(super) async fn acquire_small(
             let log = log.clone();
             Box::pin(async move {
                 let (up, _) = crate::pool::get_or_build(&host, &log).await?;
-                let (body, _) = direct_split::fetch_segment(&up, &tpl, from, to, &log).await?;
-                Ok(FilledSeg {
+                let (body, _) = direct::fetch_segment(&up, &tpl, from, to, &log).await?;
+                Ok(merge::FilledSeg {
                     body,
                     owner: format!("pool/{host}"),
-                    ramp: 0,
                 })
             })
         })
     };
-    let body = mirror::drive_split(
-        MergeBody::new(entries, total).without_yield().with_log(log.clone()),
-        SplitCtx {
+    let body = merge::drive_split(
+        MergeBody::new(entries, total).with_log(log.clone()),
+        merge::SplitCtx {
             fetch,
             host: host.to_string(),
             log: log.clone(),
@@ -352,7 +524,7 @@ fn into_200(
     total: u64,
     body: BoxBody,
 ) -> Option<hyper::Response<BoxBody>> {
-    let builder = direct_split::copy_response_headers(
+    let builder = direct::copy_response_headers(
         hyper::Response::builder().status(StatusCode::OK),
         headers,
     );
@@ -362,3 +534,7 @@ fn into_200(
         .body(body)
         .ok()
 }
+
+#[cfg(test)]
+#[path = "../../../tests/server/mitm/pool.rs"]
+mod tests;

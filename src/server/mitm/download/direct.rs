@@ -1,6 +1,4 @@
-﻿//! 段请求模板与直连段拉取：download 内部的公共底座。
-//! 旧的多段直连切片入口已删除——四类媒体统一走 gate/pool/dispatcher，失败由总机单流兜底，
-//! 不再单独探一次大小、切多段。
+﻿//! 工具：段请求模板与直连段拉取。四类媒体统一走 gate/pool/dispatcher，失败由总机单流兜底。
 use super::super::super::{
     protocol::{self, BoxBody},
     upstream,

@@ -1,9 +1,9 @@
 use super::*;
 use std::time::Duration;
 
-/// 测试段：四元组补成生产六元组（owner/ramp 默认 0）。
-fn t(s: u64, e: u64, at: Instant, b: BoxBody) -> (u64, u64, Instant, BoxBody, String, u64) {
-    (s, e, at, b, "test".to_string(), 0)
+/// 测试段：四元组补成生产五元组（owner 默认 test）。
+fn t(s: u64, e: u64, at: Instant, b: BoxBody) -> (u64, u64, Instant, BoxBody, String) {
+    (s, e, at, b, "test".to_string())
 }
 
 /// 平均切必须零缝覆盖整个区间，相邻段共享边界。
@@ -157,7 +157,7 @@ fn merge_pumps_and_rescues() {
     assert!(!drain(&mut m, &mut out), "缺口在，交付不可能结束");
     assert_eq!(out, b"AA");
     assert_eq!(m.take_fill(), Some((2, 6)), "缺口 [2..6) 排进补发");
-    m.feed(2, 6, now, seg(b"CCCC"), "test".into(), 0);
+    m.feed(2, 6, now, seg(b"CCCC"), "test".into());
     assert!(drain(&mut m, &mut out), "补上后应走完");
     assert_eq!(out, b"AACCCCBBBB");
     assert_eq!(m.sent(), 10);
@@ -270,7 +270,7 @@ fn cut_shrinks_boundary_and_hands_off_tail() {
     assert!(!drain(&mut m, &mut out), "尾巴还没人接");
     assert_eq!(out.len(), 40, "父流交到新边界就停");
     assert!(out.iter().all(|&b| b == b'A'));
-    m.feed(40, 100, now, seg(&[b'C'; 60]), "test".into(), 0);
+    m.feed(40, 100, now, seg(&[b'C'; 60]), "test".into());
     assert!(drain(&mut m, &mut out));
     assert_eq!(out.len(), 100);
     assert!(out[40..].iter().all(|&b| b == b'C'), "尾部必须来自接手的流");
@@ -304,183 +304,9 @@ fn reap_keeps_received_bytes() {
     assert_eq!(m.take_fill(), Some((4, 10)), "只补没收到的那截");
     assert!(!drain(&mut m, &mut out));
     assert_eq!(out, b"AAAA");
-    m.feed(4, 10, now, seg(b"BBBBBB"), "test".into(), 0);
+    m.feed(4, 10, now, seg(b"BBBBBB"), "test".into());
     assert!(drain(&mut m, &mut out));
     assert_eq!(out, b"AAAABBBBBB");
-}
-
-/// 两段 fixture：慢段 [0,1M) 100k/s（R=900k）、快段 [1M,2M) 500k/s；P 取最快段 ramp。
-fn rebalance_two_seg_fixture(now: Instant, fast_ramp: u64) -> MergeBody {
-    let mut m = MergeBody::new(
-        vec![
-            t(0, 1_000_000, now, stalled(b"")),
-            t(1_000_000, 2_000_000, now, stalled(b"")),
-        ],
-        2_000_000,
-    );
-    with_rate(&mut m, 0, 100_000, now); // 慢：v=100k/s, R=900k
-    with_rate(&mut m, 1_000_000, 500_000, now); // 快：v=500k/s（最快）
-    m.segs.get_mut(&1_000_000).unwrap().ramp = fast_ramp;
-    m
-}
-
-#[test]
-fn rebalance_cuts_partial_tail_by_formula() {
-    let now = Instant::now();
-    let mut m = rebalance_two_seg_fixture(now, 0); // P=0
-    // C = 900000 × 500000/(500000+100000) = 750000；留 150000 原地跑。
-    let moved = m.rebalance(now);
-    assert_eq!(moved, 750_000, "按公式切部分尾巴，不是整段");
-    assert_eq!(m.segs.get(&0).unwrap().end, 250_000, "只缩到切点，留 150KB 原地跑");
-    assert_eq!(m.segs.get(&1_000_000).unwrap().end, 2_000_000, "最快段保留不切");
-    assert_eq!(m.take_fill(), Some((250_000, 1_000_000)));
-    assert_eq!(m.last_cut_owner.as_deref(), Some("test"));
-}
-
-#[test]
-fn rebalance_kept_and_cut_finish_together() {
-    let now = Instant::now();
-    let mut m = rebalance_two_seg_fixture(now, 0);
-    let moved = m.rebalance(now);
-    let (kept, kept_ms, cut, cut_ms) = m.last_cut.unwrap();
-    assert_eq!(kept, 150_000);
-    assert_eq!(cut, moved);
-    // 留 150k 按 100k/s = 1500ms；切 750k 按 500k/s = 1500ms。
-    assert_eq!(kept_ms, 1_500, "留着原地跑 1.5s");
-    assert_eq!(cut_ms, 1_500, "切走的交快流也 1.5s——同时完成不造拖尾");
-}
-
-#[test]
-fn rebalance_spares_when_keep_not_longer_than_ramp() {
-    let now = Instant::now();
-    // 最快段 ramp=20s ≥ 本段传完 9s → P·V=2,000,000 > R=900,000 → C≤0 不切。
-    let mut m = rebalance_two_seg_fixture(now, 20_000);
-    assert_eq!(m.rebalance(now), 0, "预计完成不比爬坡久，切 0");
-    assert!(m.fill.is_empty());
-}
-
-/// P 取最快段 ramp，不用被切段的。
-#[test]
-fn rebalance_p_uses_fastest_owners_ramp() {
-    let now = Instant::now();
-    let mut m = rebalance_two_seg_fixture(now, 0);
-    m.segs.get_mut(&0).unwrap().ramp = 20_000; // 被切段 ramp 很大
-    // 若误用慢段 ramp 会判 0；用最快段 ramp=0 → 照切 750000。
-    assert_eq!(m.rebalance(now), 750_000, "P 取最快段 ramp=0，不受慢段 ramp 影响");
-}
-
-#[test]
-fn rebalance_ignores_seg_without_first_frame() {
-    let now = Instant::now();
-    // 有 bytes 但没首帧样本 → 没速率，不动刀、也不参与最快比较。
-    let mut m = MergeBody::new(vec![t(0, 1_000_000, now, stalled(b""))], 1_000_000);
-    m.segs.get_mut(&0).unwrap().got = 100_000;
-    m.segs.get_mut(&0).unwrap().last_poll = now;
-    assert_eq!(m.rebalance(now), 0, "没首帧不动刀");
-    assert!(m.fill.is_empty());
-}
-
-#[test]
-fn rebalance_cuts_small_tail_when_slow_enough() {
-    let now = Instant::now();
-    let mut m = MergeBody::new(
-        vec![
-            t(0, 5_000, now, stalled(b"")),
-            t(5_000, 20_000, now, stalled(b"")),
-        ],
-        20_000,
-    );
-    with_rate(&mut m, 0, 1_000, now); // 慢：v=1000B/s, R=4000
-    with_rate(&mut m, 5_000, 10_000, now); // 快陪衬：v=10k/s（最快）
-    // C = 4000 × 10000/11000 = 3636。
-    assert_eq!(m.rebalance(now), 3_636, "小尾巴按公式切，无字节下限");
-}
-
-#[test]
-fn rebalance_only_cuts_once() {
-    let now = Instant::now();
-    let mut m = rebalance_two_seg_fixture(now, 0);
-    assert_eq!(m.rebalance(now), 750_000, "第一轮切");
-    assert_eq!(m.take_fill(), Some((250_000, 1_000_000)), "尾巴排补发");
-    m.feed(2_000_000, 3_000_000, now, stalled(b""), "test".into(), 0);
-    with_rate(&mut m, 2_000_000, 100_000, now);
-    assert_eq!(m.rebalance(now), 0, "只切一次，之后不再动刀");
-    assert!(m.fill.is_empty(), "第二轮没有再排队尾巴");
-}
-
-/// 最快段保留不切，慢段照切。
-#[test]
-fn rebalance_spares_fastest_even_if_worth_cutting() {
-    let now = Instant::now();
-    let mut m = MergeBody::new(
-        vec![
-            t(0, 20_000_000, now, stalled(b"")),
-            t(20_000_000, 30_000_000, now, stalled(b"")),
-        ],
-        30_000_000,
-    );
-    with_rate(&mut m, 0, 10_000_000, now); // A 快：10MB/s（最快）
-    with_rate(&mut m, 20_000_000, 1_000_000, now); // B 慢：1MB/s, R=9M
-    // B: C = 9000000 × 10000000/11000000 = 8181818
-    let moved = m.rebalance(now);
-    assert_eq!(moved, 8_181_818, "只切慢段 B 的部分尾巴");
-    assert_eq!(m.segs.get(&0).unwrap().end, 20_000_000, "最快段 A 保留不切");
-    assert_eq!(m.segs.get(&20_000_000).unwrap().end, 30_000_000 - 8_181_818);
-}
-
-/// 并列最快的两段都不切。
-#[test]
-fn rebalance_spares_all_when_tied_fastest() {
-    let now = Instant::now();
-    let mut m = MergeBody::new(
-        vec![
-            t(0, 2_000_000, now, stalled(b"")),
-            t(2_000_000, 4_000_000, now, stalled(b"")),
-        ],
-        4_000_000,
-    );
-    with_rate(&mut m, 0, 1_000_000, now); // 同速 1MB/s，ramp 0 → 公式都判切
-    with_rate(&mut m, 2_000_000, 1_000_000, now);
-    assert_eq!(m.rebalance(now), 0, "并列最快都保留");
-    assert!(m.fill.is_empty());
-}
-
-/// 单段即全场最快 → 永不切自己。
-#[test]
-fn rebalance_single_seg_never_cuts() {
-    let now = Instant::now();
-    let mut m = MergeBody::new(vec![t(0, 1_000_000, now, stalled(b""))], 1_000_000);
-    with_rate(&mut m, 0, 100_000, now); // ramp 0 → 公式判切
-    assert_eq!(m.rebalance(now), 0, "单段是最快，不切自己");
-    assert!(m.fill.is_empty());
-}
-
-/// 快段提前下完的稳态速度也进基准，done 段不参与被切。
-#[test]
-fn rebalance_done_segment_rate_becomes_baseline() {
-    let now = Instant::now();
-    let mut m = MergeBody::new(
-        vec![
-            t(0, 1_000, now, seg(b"")),
-            t(1_000_000, 2_000_000, now, stalled(b"")),
-        ],
-        2_000_000,
-    );
-    // A 已正常收尾，稳态 500k/s；B 活着 100k/s、R=900k。
-    m.segs.get_mut(&0).unwrap().done = true;
-    m.segs.get_mut(&0).unwrap().steady_rate = Some(500_000.0);
-    with_rate(&mut m, 1_000_000, 100_000, now);
-    // C = 900000 × 500000/(500000+100000) = 750000。
-    assert_eq!(m.rebalance(now), 750_000, "快段稳态速度必须进基准");
-    assert_eq!(m.segs.get(&0).unwrap().end, 1_000, "done 段不参与被切");
-
-    // 对照：没有快段基准时，这段自己就是全场最快，不动刀——证明切量确实来自冻结速率。
-    let mut alone = MergeBody::new(
-        vec![t(1_000_000, 2_000_000, now, stalled(b""))],
-        2_000_000,
-    );
-    with_rate(&mut alone, 1_000_000, 100_000, now);
-    assert_eq!(alone.rebalance(now), 0, "无快段基准时单段不切自己");
 }
 
 /// 段正常收尾置完成标志：驱动循环据此提前体检，取走即清、不会重复触发。
@@ -509,7 +335,7 @@ fn segment_completion_raises_done_probe() {
 #[test]
 fn steady_rate_uses_only_post_first_frame_window() {
     let now = Instant::now();
-    let mut s = Seg::new(0, 1 << 20, now, seg(b""), "test".into(), 0);
+    let mut s = Seg::new(0, 1 << 20, now, seg(b""), "test".into());
     // 没首帧时任何采样都不落定。
     assert!(!s.sample_steady(now), "没首帧不落定");
     let first = now - Duration::from_secs(2);
@@ -545,7 +371,7 @@ fn steady_rate_uses_only_post_first_frame_window() {
 #[test]
 fn early_finish_freeze_uses_known_range() {
     let now = Instant::now();
-    let mut s = Seg::new(0, 1 << 20, now, seg(b""), "test".into(), 0);
+    let mut s = Seg::new(0, 1 << 20, now, seg(b""), "test".into());
     let first = now - Duration::from_millis(200);
     s.on_first_frame(first); // 首帧即整段到齐
     s.got = 1 << 20; // 实测字节也到齐，但 freeze 不看 got
@@ -562,7 +388,7 @@ fn early_finish_freeze_uses_known_range() {
 #[test]
 fn freeze_skips_failed_segments() {
     let now = Instant::now();
-    let mut s = Seg::new(0, 1 << 20, now, seg(b""), "test".into(), 0);
+    let mut s = Seg::new(0, 1 << 20, now, seg(b""), "test".into());
     s.on_first_frame(now - Duration::from_millis(200));
     s.got = 1 << 20;
     assert!(!s.freeze(now, false), "出错段不落速度样本");
@@ -584,57 +410,127 @@ fn dead_fill_counter_resets_on_progress() {
 }
 
 
-/// 握持首块：hold 期间不进 fill、开头洞不交付；release 后按字节序补回派发队列。
-#[test]
-fn hold_then_release_head_block() {
-    let now = Instant::now();
-    // 尾块在 [15, 100)，头块 [0, 15) 握持。
-    let mut m = MergeBody::new(vec![t(15, 100, now, seg(&[b'B'; 85]))], 100);
-    m.hold_head(0, 15);
-    assert!(m.has_held(), "首块应处于握持态");
-    assert!(m.fill.is_empty(), "握持期间不进 fill");
+// ---- 补发驱动：缺口自己续、失败只算空手、绝不提前收尾 ----
 
-    // 开头是洞：泵尾块也不吐字节（交付线卡在 0）。
-    let mut out = Vec::new();
-    drain(&mut m, &mut out);
-    assert!(out.is_empty(), "头块未放行时不交付任何字节");
-
-    // 测速落定 → 放行：头块进 fill，交给派发器取走起流。
-    let n = m.release_held();
-    assert_eq!(n, 15, "放行字节数 = 头块长度");
-    assert!(!m.has_held(), "放行后不再握持");
-    assert_eq!(m.take_fill(), Some((0, 15)), "头块排进派发队列");
-
-    // 起流回来 feed 头块后，交付线贯通，头尾按序吐出。
-    m.feed(0, 15, now, seg(&[b'A'; 15]), "test".to_string(), 0);
-    drain(&mut m, &mut out);
-    assert_eq!(out.len(), 100, "头尾合计 100 字节");
-    assert!(out[..15].iter().all(|&b| b == b'A'), "先头块");
-    assert!(out[15..].iter().all(|&b| b == b'B'), "后尾块");
+/// 假镜像：要 [from, to) 就给 to−from 个同一字节。
+fn fake_fetch(byte: u8) -> Fetch {
+    Arc::new(move |from: u64, to: u64| {
+        Box::pin(async move {
+            let n = (to - from) as usize;
+            let body: BoxBody = BoxBody::new(http_body_util::StreamBody::new(
+                futures_util::stream::iter(vec![Ok::<_, std::io::Error>(
+                    hyper::body::Frame::data(Bytes::from(vec![byte; n])),
+                )]),
+            ));
+            Ok(FilledSeg {
+                body,
+                owner: "fake".to_string(),
+            })
+        })
+    })
 }
 
-/// 兜底到期也放行：测速一直不落定时，靠 held_until 避免头块饿死。
-#[test]
-fn held_head_releases_on_timeout() {
-    let now = Instant::now();
-    let mut m = MergeBody::new(vec![t(15, 100, now, seg(&[b'B'; 85]))], 100);
-    m.hold_head(0, 15);
-    assert!(!m.held_timed_out(now), "刚握持不该到期");
-    // 把兜底时钟拨到过去，模拟测速迟迟不落定。
-    m.held_until = Some(now - Duration::from_millis(1));
-    assert!(m.held_timed_out(now), "到期应放行");
-    m.release_held();
-    assert_eq!(m.take_fill(), Some((0, 15)));
+fn body_of(data: &'static [u8]) -> BoxBody {
+    BoxBody::new(http_body_util::StreamBody::new(futures_util::stream::iter(
+        vec![Ok::<_, std::io::Error>(Frame::data(
+            Bytes::from_static(data),
+        ))],
+    )))
 }
 
-/// 带 Range 无握持：head_len=0 时 hold_head 空操作，行为不变。
-#[test]
-fn hold_head_zero_is_noop() {
+fn ctx_with(fetch: Fetch) -> SplitCtx {
+    SplitCtx {
+        fetch,
+        host: "split.test".into(),
+        log: Arc::new(|_: &str| {}),
+    }
+}
+
+/// 队首段早断：驱动自己起新流补上，整条河走完，绝不提前 EOF。
+#[tokio::test]
+async fn driver_rescues_early_eof_and_finishes() {
     let now = Instant::now();
-    let mut m = MergeBody::new(vec![t(0, 40, now, seg(&[b'A'; 40]))], 40);
-    m.hold_head(0, 0);
-    assert!(!m.has_held(), "零长度不握持");
-    let mut out = Vec::new();
-    drain(&mut m, &mut out);
-    assert_eq!(out.len(), 40, "正常交付");
+    // 段 1 [0,10) 只给 4B 就 EOF；段 2 [10,20) 完整。
+    let mb = MergeBody::new(
+        vec![
+            t(0, 10, now, body_of(b"AAAA")),
+            t(10, 20, now, body_of(b"BBBBBBBBBB")),
+        ],
+        20,
+    );
+    let body = drive_split(mb, ctx_with(fake_fetch(b'C')));
+    let got = http_body_util::BodyExt::collect(body)
+        .await
+        .expect("不该报错")
+        .to_bytes();
+    assert_eq!(got.len(), 20, "缺口必须被补上，不能提前结束");
+    assert_eq!(&got[..4], b"AAAA");
+    assert_eq!(&got[4..10], b"CCCCCC", "缺口 [4,10) 由补发流续上");
+    assert_eq!(&got[10..], b"BBBBBBBBBB");
+}
+
+/// 补发一直起不来：连续空手若干次后报错，而不是无声无息地少传。
+#[tokio::test]
+async fn driver_gives_up_after_repeated_dead_fills() {
+    let now = Instant::now();
+    let dead = body_of(b"");
+    let mb = MergeBody::new(vec![t(0, 10, now, dead)], 10);
+    let fetch: Fetch = Arc::new(|_, _| Box::pin(async { Err("起流失败".to_string()) }));
+    let res = http_body_util::BodyExt::collect(drive_split(mb, ctx_with(fetch))).await;
+    assert!(res.is_err(), "补不起来必须报错，不能假装下完");
+}
+
+/// 供 prefix 字节后永久 Pending（不注册 waker）：模拟静默装死的上游。
+fn silent_body(prefix: &'static [u8]) -> BoxBody {
+    struct Silent {
+        left: Option<Bytes>,
+    }
+    impl hyper::body::Body for Silent {
+        type Data = Bytes;
+        type Error = std::io::Error;
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            let me = self.get_mut();
+            match me.left.take() {
+                Some(b) => std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(b)))),
+                None => std::task::Poll::Pending,
+            }
+        }
+    }
+    BoxBody::new(Silent {
+        left: Some(Bytes::from_static(prefix)),
+    })
+}
+
+/// 静默装死上游不许永久挂死，须停滞收尸、补发后错误上抛。
+#[tokio::test]
+async fn driver_silent_upstream_wakes_and_errors() {
+    let now = Instant::now();
+    let mb = MergeBody::new(vec![t(0, 10, now, silent_body(b"abc"))], 10);
+    let fetch: Fetch = Arc::new(|_, _| Box::pin(async { Err("起流失败".to_string()) }));
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        http_body_util::BodyExt::collect(drive_split(mb, ctx_with(fetch))),
+    )
+    .await;
+    let collected = res.expect("静默停滞不许永久挂死: collect 必须限时收场");
+    assert!(collected.is_err(), "补发连续空手必须错误上抛, 而非无声挂起");
+}
+
+/// 206 起点不符或缺 Content-Range 都不能拼进合并流。
+#[test]
+fn segment_206_must_match_requested_start() {
+    let cr = "bytes 262144-524287/1608296";
+    assert!(check_segment_start(Some(cr), 262_144).is_ok());
+    assert!(
+        check_segment_start(Some(cr), 0).is_err(),
+        "第三方镜像回了错段，起点不符必须当段失败"
+    );
+
+    assert!(
+        check_segment_start(None, 0).is_err(),
+        "206 缺 Content-Range 不能收"
+    );
 }

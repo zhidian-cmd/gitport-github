@@ -205,9 +205,9 @@ fn client_ssl(verify: &str, sni: &str, ca_pem: Option<&str>) -> std::io::Result<
 }
 
 /// 限时 TLS 握手共用尾：label 进错误文案以区分镜像腿/池腿。
-async fn tls_handshake(ssl: Ssl, tcp: TcpStream, label: &str) -> std::io::Result<BoringTls> {
+async fn tls_handshake(ssl: Ssl, tcp: TcpStream, label: &str, tls_ms: u64) -> std::io::Result<BoringTls> {
     tokio::time::timeout(
-        Duration::from_millis(TLS_HANDSHAKE_TIMEOUT_MS),
+        Duration::from_millis(tls_ms),
         tokio_boring::SslStreamBuilder::new(ssl, tcp).connect(),
     )
     .await
@@ -218,7 +218,7 @@ async fn tls_handshake(ssl: Ssl, tcp: TcpStream, label: &str) -> std::io::Result
 async fn tls_connect(sni: &str, verify: &str, tcp: TcpStream) -> std::io::Result<BoringTls> {
     let mut ssl = client_ssl(verify, sni, None)?;
     apply_cached_session(&mut ssl, sni);
-    let tls = tls_handshake(ssl, tcp, "").await?;
+    let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?;
     let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
     if proto != b"h2" {
         return Err(std::io::Error::new(
@@ -315,19 +315,28 @@ pub async fn dial_one_timed(
 }
 
 pub async fn dial_tls_simple(host: &str) -> std::io::Result<BoringTls> {
+    dial_tls_simple_budget(host, TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS).await
+}
+
+/// 拨号预算可调版：镜像 crew 用 tcp 2s / tls 2s；其余调用方走 config 常数的 dial_tls_simple。
+pub async fn dial_tls_simple_budget(
+    host: &str,
+    tcp_ms: u64,
+    tls_ms: u64,
+) -> std::io::Result<BoringTls> {
     let mut ssl = client_ssl(host, host, None)?;
     // 镜像腿报价 h2 + HTTP/1.1：CF 系多协商出 h2，单连接多路复用（探针 mirror_h2_body_probe）。
     ssl.set_alpn_protos(b"\x02h2\x08http/1.1")
         .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
     apply_cached_session(&mut ssl, host);
     let tcp = tokio::time::timeout(
-        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
+        Duration::from_millis(tcp_ms),
         TcpStream::connect((host, 443)),
     )
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "镜像拨号超时"))??;
     let _ = tcp.set_nodelay(true);
-    tls_handshake(ssl, tcp, "镜像 ").await
+    tls_handshake(ssl, tcp, "镜像 ", tls_ms).await
 }
 
 #[cfg(test)]

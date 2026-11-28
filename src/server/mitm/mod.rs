@@ -21,11 +21,10 @@ mod entry;
 pub(crate) mod quiet;
 mod redirect_memo;
 
-// mirror.rs 已归位到 download/；这里保留同路径重导出，旧链路与 WebUI 调用点不用改。
-pub(crate) use download::mirror;
-
+// download 系统平铺导出：enter 是下载四类的唯一接口；旧链路（普通流量镜像链）工具也归 crew，签名不变。
+pub(crate) use download::discover_template;
 use defuse::gh_defuse;
-use mirror::chain_fetch;
+use download::{chain_fetch, ChannelGuard, DirectLeg, direct_load_key, load_of};
 
 const SESSION_REQUEST_BUDGET: Duration = Duration::from_secs(4); // 会话域响应头预算
 pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> bool {
@@ -490,14 +489,14 @@ fn direct_leg<'a>(
     host: &str,
     info: &UpstreamInfo,
     body: &Option<Bytes>,
-) -> mirror::DirectLeg<'a> {
-    let load = mirror::mirror_load(&mirror::direct_load_key(chain_host));
+) -> DirectLeg<'a> {
+    let load = load_of(&direct_load_key(chain_host));
     let log2 = log.clone();
     let host2 = host.to_string();
     let body2 = body.clone();
     let info2 = info.clone();
     let fetch = Box::pin(async move {
-        let mut guard = mirror::LoadGuard::charge(load, new_bytes, big);
+        let mut guard = ChannelGuard::charge(load, new_bytes, big);
         match get_direct(&log2, out, &host2, &info2, &body2).await {
             Ok(resp) => {
                 // 头已到：码表重跑，拨号/等待不进速度样本。
@@ -537,7 +536,7 @@ async fn mirror_or_direct(
         info,
         replay,
     );
-    let resp = chain_fetch(log, out_body, host, fetch, info, replay).await?;
+    let resp = chain_fetch(log, out_body, host, fetch).await?;
     let route = resp
         .extensions()
         .get::<&'static str>()

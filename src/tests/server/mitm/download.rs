@@ -169,9 +169,9 @@ fn plan_small_is_seamless_and_obeys_tiers() {
 
 #[test]
 fn detector_marks_channel_active_by_streams() {
-    use super::super::mirror::MirrorLoad;
+    use super::pool::ChannelState;
     use std::sync::atomic::Ordering;
-    let load = MirrorLoad::default();
+    let load = ChannelState::default();
     // 流数归零 = 片下完，通道转闲，可派新片。
     assert!(!detector_active(&load));
     load.in_flight_streams.store(1, Ordering::Relaxed);
@@ -180,9 +180,9 @@ fn detector_marks_channel_active_by_streams() {
 
 #[test]
 fn timer_scores_ect_and_quick_done() {
-    use super::super::mirror::MirrorLoad;
+    use super::pool::ChannelState;
     use std::sync::atomic::Ordering;
-    let load = MirrorLoad::default();
+    let load = ChannelState::default();
     assert!(
         ect_score(&load, 1000) >= u64::MAX / 2,
         "无速度历史垫底"
@@ -212,15 +212,18 @@ fn cutter_preempts_no_first_frame_and_stalled() {
         stalled,
         done: false,
         cut: false,
+        owner: "test".to_string(),
+        pen: 1.0,
     };
     // 派出 3s 还没首帧 → 整段让出。
-    let got = decide(&view(0, None, None), 8_000_000.0, now, &Policy::default()).unwrap();
+    let got = decide(&view(0, None, None), 8_000_000.0, 0, now, &Policy::default()).unwrap();
     assert_eq!(got.reason, Reason::Preempt);
     assert_eq!(got.at, 0);
     // 有首帧但字节停滞 2s → 同样抢占。
     let got = decide(
         &view(1_000, Some(now - Duration::from_secs(2)), Some(Duration::from_secs(2))),
         8_000_000.0,
+        0,
         now,
         &Policy::default(),
     )
@@ -231,6 +234,7 @@ fn cutter_preempts_no_first_frame_and_stalled() {
     assert!(decide(
         &view(1_000, Some(now - Duration::from_secs(2)), Some(Duration::from_secs(1))),
         8_000_000.0,
+        0,
         now,
         &Policy::default(),
     )
@@ -253,41 +257,94 @@ fn cutter_sheds_slow_tail_but_spares_fast() {
         stalled: None,
         done: false,
         cut: false,
+        owner: "test".to_string(),
+        pen: 1.0,
     };
-    let got = decide(&slow, 8_000_000.0, now, &Policy::default()).unwrap();
+    let got = decide(&slow, 8_000_000.0, 0, now, &Policy::default()).unwrap();
     assert_eq!(got.reason, Reason::Shed);
     assert_eq!(got.at, slow.pos, "shed 从当前进度切，已缓冲字节不重下");
     // 最快段/已完成段不动刀。
     let mut fast = slow;
     fast.rate = Some(8_000_000.0);
-    assert!(decide(&fast, 8_000_000.0, now, &Policy::default()).is_none());
+    assert!(decide(&fast, 8_000_000.0, 0, now, &Policy::default()).is_none());
     fast.done = true;
     fast.rate = Some(1_000_000.0);
-    assert!(decide(&fast, 8_000_000.0, now, &Policy::default()).is_none());
+    assert!(decide(&fast, 8_000_000.0, 0, now, &Policy::default()).is_none());
 }
 
+/// 公式切：最佳切尾量让留下与切走同时跑完；快通道有效速度打折切量随之缩小。
 #[test]
-fn cutter_halves_large_slow_segment_with_floor() {
+fn cutter_trims_by_optimal_cut_formula() {
     use super::cutter::{decide, Policy, Reason};
     use super::merge::CutView;
     use std::time::{Duration, Instant};
     let now = Instant::now();
-    let mk = |remaining: u64| CutView {
+    let mk = |remaining: u64, pen: f64| CutView {
         start: 0,
         pos: 500,
         end: 500 + remaining,
-        begin: now - Duration::from_secs(4),
-        first_at: Some(now - Duration::from_secs(3)),
-        rate: Some(3_000_000.0), // 慢于最优但 4×仍高于最优 → 不到 shed
+        begin: now - Duration::from_millis(300),
+        first_at: Some(now - Duration::from_millis(200)),
+        rate: Some(3_000_000.0), // 慢于最优但 8/3 高于 1/4 → 不到 shed
         stalled: None,
         done: false,
         cut: false,
+        owner: "test".to_string(),
+        pen,
     };
-    let got = decide(&mk(2_000_000), 8_000_000.0, now, &Policy::default()).unwrap();
-    assert_eq!(got.reason, Reason::Halve);
-    assert_eq!(got.at, 500 + 1_000_000, "尾半交快通道");
-    // 小于 2×min_split：不切碎。
-    assert!(decide(&mk(20_000), 8_000_000.0, now, &Policy::default()).is_none());
+    // P=0：C = R × V_fast/(V_fast+V_slow) = 2M × 8/11 = 1_454_545；留 545_455 原地跑。
+    let got = decide(&mk(2_000_000, 1.0), 8_000_000.0, 0, now, &Policy::default()).unwrap();
+    assert_eq!(got.reason, Reason::Trim);
+    assert_eq!(got.at, 500 + 545_455, "切走 1454545，两边同时跑完");
+    // 快通道自己也在抖（有效速度被惩罚折算到 4M）：切量缩小到 2M×4/7。
+    let got2 = decide(&mk(2_000_000, 1.0), 4_000_000.0, 0, now, &Policy::default()).unwrap();
+    assert_eq!(got2.at, 500 + 857_143, "快通道打折后切量 1142857，留 857143");
+    // 爬坡占大头：留尾自己跑完不比快通道爬坡久 → 切 0 不动刀。
+    assert!(decide(&mk(2_000_000, 1.0), 8_000_000.0, 20_000, now, &Policy::default()).is_none());
+    // 小于 2×min_split：切碎无意义，不动刀。
+    assert!(decide(&mk(20_000, 1.0), 8_000_000.0, 0, now, &Policy::default()).is_none());
+}
+
+/// 手算例题对表：V_slow=1MB/s、V_fast=10MB/s、爬坡 1s、R=100MB → 切走 90MB 留 10MB。
+#[test]
+fn cutter_optimal_cut_matches_hand_example() {
+    use super::cutter::{decide, Policy, Reason};
+    use super::merge::CutView;
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let v = CutView {
+        start: 0,
+        pos: 0,
+        end: 100_000_000,
+        begin: now - Duration::from_millis(100),
+        first_at: Some(now - Duration::from_millis(100)),
+        rate: Some(1_000_000.0),
+        stalled: None,
+        done: false,
+        cut: false,
+        owner: "slow.test".to_string(),
+        pen: 1.0,
+    };
+    let got = decide(&v, 10_000_000.0, 1_000, now, &Policy::default()).unwrap();
+    assert_eq!(got.reason, Reason::Trim);
+    assert_eq!(got.at, 10_000_000, "切 90MB 交快通道，留 10MB 两边同时到");
+}
+
+#[test]
+fn watchdog_fires_after_1s_stall_with_cooldown() {
+    use super::cutter::{watchdog_due, Policy};
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let p = Policy::default();
+    // 没停滞/刚停 0.5s：不拨。
+    assert!(!watchdog_due(None, None, now, &p));
+    assert!(!watchdog_due(Some(Duration::from_millis(500)), None, now, &p));
+    // 停满 1s：拨。
+    assert!(watchdog_due(Some(Duration::from_secs(1)), None, now, &p));
+    // 冷却期内不再拨（一条停滞期只拨一次）；10s 过后仍堵才允许再拨。
+    let stalled = Some(Duration::from_secs(3));
+    assert!(!watchdog_due(stalled, Some(now - Duration::from_secs(5)), now, &p));
+    assert!(watchdog_due(stalled, Some(now - Duration::from_secs(11)), now, &p));
 }
 
 #[test]

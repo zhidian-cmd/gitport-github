@@ -352,7 +352,7 @@ async fn api_worker_mirrors(
             for url in added {
                 let log = log.clone();
                 tokio::spawn(async move {
-                    match crate::server::mitm::mirror::discover_template(&url, &log).await {
+                    match crate::server::mitm::discover_template(&url, &log).await {
                         Ok(tpl) => {
                             settings::set_mirror_template(&url, tpl);
                             (log)(&format!("[镜像] {url} 用法已保存, 后续按模板使用"));

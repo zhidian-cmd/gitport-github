@@ -2,17 +2,20 @@
 //! 内部代理来源进 MergeBody 按字节序交付；外部下载器来源单流直回（下载器自己按 Range 拼）。
 //! 不探大小、不建通道：面板由 pool/builder 前置建齐后才进这里。
 use super::{
-    direct_split::{self, Tpl},
+    crew,
+    direct::{self, Tpl},
+    ect,
     merge::{self, MergeBody},
-    mirror::{self, LoadGuard},
+    pool::{self, Channel, ChannelGuard, ChannelKind, ChannelPanel},
 };
 use super::super::path_of;
-use super::{cutter, detector, timer, Source};
+use super::{cutter, Source};
 use crate::server::{
     protocol::{self, BoxBody},
     upstream,
 };
-use crate::{pool, util::LogFn};
+use crate::pool::gather_channels;
+use crate::util::LogFn;
 use bytes::Bytes;
 use futures_util::stream::unfold;
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -37,9 +40,8 @@ const CD_FAIL: Duration = Duration::from_millis(500);
 /// 同一段连续失败后的重派延迟：300ms 起，翻倍，封顶 5s。
 const RETRY_BASE: Duration = Duration::from_millis(300);
 const RETRY_MAX: Duration = Duration::from_secs(5);
-
-/// 面板里的通道：镜像和直连都带 h2 句柄；key 是 MirrorLoad 记账键（ECT 读它）。
-pub(super) use super::pool::{Channel, ChannelKind, ChannelPanel};
+/// 500ms 结算：活跃通道平滑速度进 EWMV，振荡率落字典。
+const SETTLE_EVERY: Duration = Duration::from_millis(500);
 
 /// n/m 调度：n=静止通道数，m=手中未派片数。
 /// - m>n：取字节最大的前 n 片整片派出测速，其余继续握持。
@@ -89,11 +91,11 @@ async fn fetch_one(
     log: &LogFn,
 ) -> Result<FetchOk, String> {
     let (s, e) = (base + from, base + to);
-    let load = mirror::mirror_load(&ch.key);
-    let mut guard = LoadGuard::charge(load.clone(), to - from, true);
+    let load = pool::load_of(&ch.key);
+    let mut guard = ChannelGuard::charge(load.clone(), to - from, true);
     let (body, headers) = match ch.kind {
         ChannelKind::Mirror { base: mirror, up } => {
-            let mut req = mirror::mirror_request(&out, &mirror, &orig_url)?;
+            let mut req = crew::mirror_request(&out, &mirror, &orig_url)?;
             let hv = HeaderValue::from_str(&format!("bytes={s}-{}", e - 1))
                 .map_err(|err| err.to_string())?;
             req.headers_mut().insert(http::header::RANGE, hv);
@@ -116,13 +118,12 @@ async fn fetch_one(
             (body, parts.headers)
         }
         ChannelKind::Direct(up) => {
-            let (body, hs) = direct_split::fetch_segment(&up, &tpl, s, e, log).await?;
+            let (body, hs) = direct::fetch_segment(&up, &tpl, s, e, log).await?;
             (body, hs)
         }
     };
     guard = guard.segment_from(Instant::now());
-    let ramp = load.ramp_ms.load(Ordering::Relaxed);
-    // 逐帧归还记账（LoadGuard 随 body 存活，Drop 清残余）。
+    // 逐帧归还记账（ChannelGuard 随 body 存活，Drop 清残余）。
     let st = (body, guard);
     let body = BoxBody::new(http_body_util::StreamBody::new(
         futures_util::stream::unfold(st, |mut st| async move {
@@ -142,7 +143,6 @@ async fn fetch_one(
         to,
         body,
         owner: ch.key,
-        ramp,
         headers,
     })
 }
@@ -152,13 +152,14 @@ struct FetchOk {
     to: u64,
     body: BoxBody,
     owner: String,
-    ramp: u64,
     headers: HeaderMap,
 }
 
 enum Fed {
     Ok { idx: usize, got: FetchOk },
     Err { idx: usize, from: u64, to: u64, err: String },
+    /// 看门狗重拨的回执：成功新通道进面板，失败只记日志（只拨一次）。
+    Redialed { base: String, up: Result<upstream::H2Upstream, String> },
 }
 
 struct DriveState {
@@ -181,15 +182,19 @@ struct DriveState {
     /// 段 → 下次允许重派时刻与连续失败次数，防同一段风暴式重试。
     retry_at: HashMap<(u64, u64), Instant>,
     fails: HashMap<(u64, u64), u32>,
+    /// 通道 key → 上次看门狗重拨时刻：一条停滞期只拨一次，防风暴。
+    redialed: HashMap<String, Instant>,
+    /// 上次 500ms 结算时刻：活跃通道平滑速度进 EWMV。
+    last_settle: Instant,
     pending: usize,
     dead: u8,
 }
 
 /// 起流结果回执：成功喂 MergeBody，失败把坑交回握持队列，通道转闲。
 fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
-    st.pending = st.pending.saturating_sub(1);
     match msg {
         Fed::Ok { idx, got } => {
+            st.pending = st.pending.saturating_sub(1);
             // 成功即清失败记忆，下次同区间重新计数。
             st.fails.remove(&(got.from, got.to));
             st.retry_at.remove(&(got.from, got.to));
@@ -205,19 +210,20 @@ fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
             // 同一耗时写进面板读数（done_ms / quick_done），口径与速度样本一致。
             if let Some(t0) = st.sent_at.remove(&idx) {
                 let ms = t0.elapsed().as_millis() as u64;
-                let load = mirror::mirror_load(&got.owner);
+                let load = pool::load_of(&got.owner);
                 load.done_ms.store(ms, Ordering::Relaxed);
                 let quick = ms > 0 && ms < 350;
                 load.quick_done.store(quick, Ordering::Relaxed);
                 if quick {
-                    let bps = timer::quick_done_bps(got.to - got.from, ms);
-                    mirror::note_steady(&got.owner, bps as f64);
+                    let bps = ect::quick_done_bps(got.to - got.from, ms);
+                    pool::note_steady(&got.owner, bps as f64);
                 }
             }
-            st.mb.feed(got.from, got.to, now, got.body, got.owner, got.ramp);
+            st.mb.feed(got.from, got.to, now, got.body, got.owner);
             st.idle.push(idx);
         }
         Fed::Err { idx, from, to, err } => {
+            st.pending = st.pending.saturating_sub(1);
             st.sent_at.remove(&idx);
             // 同一段连续失败：延迟重派，300ms 起翻倍，封顶 5s，止住风暴。
             let fails = st.fails.entry((from, to)).or_insert(0);
@@ -252,25 +258,77 @@ fn apply_fed(st: &mut DriveState, msg: Fed, now: Instant) {
             st.mb.retry_fill(from, to);
             st.idle.push(idx);
         }
+        Fed::Redialed { base, up } => match up {
+            Ok(h2) => {
+                // 新通道按 url#id 命名：同镜像第 n+1 条，参与下一拍 ECT 竞速。
+                let n = st
+                    .panel
+                    .channels
+                    .iter()
+                    .filter(|c| c.key == base || c.key.starts_with(&format!("{base}#")))
+                    .count();
+                let key = if n == 0 {
+                    base.clone()
+                } else {
+                    format!("{base}#{}", n + 1)
+                };
+                st.panel.channels.push(Channel {
+                    key: key.clone(),
+                    kind: ChannelKind::Mirror { base: base.clone(), up: h2 },
+                });
+                st.idle.push(st.panel.channels.len() - 1);
+                (st.log)(&format!(
+                    "[看门狗] {base} 曾停滞 1s, 重拨新通道 {key} 进面板"
+                ));
+            }
+            Err(e) => {
+                (st.log)(&format!("[看门狗] {base} 重拨失败({e}), 只拨一次不再重试"));
+            }
+        },
     }
 }
 
-/// 切尾器一拍：读段级面板 → 抢占/shed/对半切 → 统一走 `merge::cut`。
+/// 切尾器一拍：读段级面板 → 看门狗重拨 → 抢占/shed/公式切 → 统一走 `merge::cut`。
 /// 切下的尾由 merge 排进 fill，驱动循环 take_fill 回握持队列，走 n/m 重派。
 fn run_cutter(st: &mut DriveState, now: Instant) {
     let views = st.mb.cut_views();
-    // 最优取活段/已完成段的最快稳态样本；没有样本时只有抢占规则能动刀。
-    let mut best = 0.0f64;
+    let policy = cutter::Policy::default();
+    // 看门狗：通道 1s 没收到包 → 通知 crew 重拨该镜像一次（冷却期内不重拨）。
+    for v in &views {
+        if v.done {
+            continue;
+        }
+        let last = st.redialed.get(&v.owner).copied();
+        if !cutter::watchdog_due(v.stalled, last, now, &policy) {
+            continue;
+        }
+        // 直连通道由池自管，不重拨；镜像 key 可能带 #id，剥回 base。
+        if v.owner.starts_with("direct/") {
+            continue;
+        }
+        let base = v.owner.split('#').next().unwrap_or(&v.owner).to_string();
+        st.redialed.insert(v.owner.clone(), now);
+        let tx = st.tx.clone();
+        let log = st.log.clone();
+        tokio::spawn(async move {
+            let up = crew::connect(&base, &log).await;
+            let _ = tx.send(Fed::Redialed { base, up }).await;
+        });
+    }
+    // 最优取活段/已完成段的最快"有效速度"（按各自振荡惩罚折算）；没有样本时只有抢占规则能动刀。
+    let mut best_eff = 0.0f64;
+    let mut best_ramp = 0u64;
     for v in &views {
         if !v.done {
             if let Some(r) = v.rate {
-                if r > best {
-                    best = r;
+                let eff = r / v.pen.max(f64::EPSILON);
+                if eff > best_eff {
+                    best_eff = eff;
+                    best_ramp = pool::load_of(&v.owner).ramp_ms.load(Ordering::Relaxed);
                 }
             }
         }
     }
-    let policy = cutter::Policy::default();
     // 最大未完成段优先：大段拖尾最重，先处理它。
     let mut ordered = views;
     ordered.sort_by_key(|v| std::cmp::Reverse(v.end.saturating_sub(v.pos)));
@@ -282,7 +340,7 @@ fn run_cutter(st: &mut DriveState, now: Instant) {
         {
             continue;
         }
-        let Some(c) = cutter::decide(&v, best, now, &policy) else {
+        let Some(c) = cutter::decide(&v, best_eff, best_ramp, now, &policy) else {
             continue;
         };
         if let Some((at, old_end)) = st.mb.cut(v.start, c.at) {
@@ -290,7 +348,7 @@ fn run_cutter(st: &mut DriveState, now: Instant) {
             let why = match c.reason {
                 cutter::Reason::Preempt => "抢占",
                 cutter::Reason::Shed => "shed 慢腿",
-                cutter::Reason::Halve => "对半切",
+                cutter::Reason::Trim => "公式切尾",
             };
             (st.log)(&format!(
                 "[切尾器] {why} [{start}..{end}) 刀口 {at}, 尾 [{at}..{tail}) 回握持",
@@ -311,6 +369,13 @@ fn drive(st: DriveState) -> BoxBody {
                 // 冷却/重派延迟到期即清，下一拍自然恢复可用。
                 st.cooldown.retain(|_, t| now < *t);
                 st.retry_at.retain(|_, t| now < *t);
+                // 500ms 结算：活跃通道的平滑速度进 EWMV，振荡率落字典。
+                if now.saturating_duration_since(st.last_settle) >= SETTLE_EVERY {
+                    st.last_settle = now;
+                    for ch in &st.panel.channels {
+                        pool::load_of(&ch.key).hub.settle();
+                    }
+                }
                 // 补发坑回到握持队列，走同一套 n/m 调度，不另开路径。
                 while let Some(seg) = st.mb.take_fill() {
                     st.held.push_back(seg);
@@ -319,7 +384,7 @@ fn drive(st: DriveState) -> BoxBody {
                     apply_fed(&mut st, msg, now);
                 }
                 for (owner, rate) in st.mb.take_steady_events() {
-                    mirror::note_steady(&owner, rate);
+                    pool::note_steady(&owner, rate);
                 }
                 // 切尾器：三规则动刀，切下的尾本拍就回握持队列。
                 run_cutter(&mut st, now);
@@ -334,7 +399,7 @@ fn drive(st: DriveState) -> BoxBody {
                     .copied()
                     .filter(|i| st.cooldown.get(i).map_or(true, |t| now >= *t))
                     // 静止 = 面板读出没流在跑；idle 是收完回执的名单，两者都满足才算可派。
-                    .filter(|i| !detector::active(&mirror::mirror_load(
+                    .filter(|i| !pool::active(&pool::load_of(
                         &st.panel.channels[*i].key,
                     )))
                     .collect();
@@ -353,8 +418,8 @@ fn drive(st: DriveState) -> BoxBody {
                         st.held.retain(|h| h != seg);
                     }
                     candidates.sort_by_key(|&i| {
-                        timer::ect_score(
-                            &mirror::mirror_load(&st.panel.channels[i].key),
+                        ect::ect_score(
+                            &pool::load_of(&st.panel.channels[i].key),
                             batch.first().map(|&(s, e)| e - s).unwrap_or(0),
                         )
                     });
@@ -487,6 +552,8 @@ pub(crate) async fn dispatch_no_range(
         cooldown: HashMap::new(),
         retry_at: HashMap::new(),
         fails: HashMap::new(),
+        redialed: HashMap::new(),
+        last_settle: Instant::now(),
         pending: 0,
         dead: 0,
         panel,
@@ -507,7 +574,7 @@ pub(super) async fn probe_total(
     host: &str,
     base: u64,
 ) -> Option<u64> {
-    let up = pool::gather_channels(host, 1, log).await.into_iter().next()?;
+    let up = gather_channels(host, 1, log).await.into_iter().next()?;
     let req = Tpl::of(out).build(base, base + 1).ok()?;
     let resp = tokio::time::timeout(
         FETCH_TIMEOUT,
@@ -552,7 +619,7 @@ pub(crate) async fn dispatch_range(
         // 下载器一段一请求：按 ECT 挑一条通道整段拉回，不进 merge。
         let mut order: Vec<usize> = (0..panel.channels.len()).collect();
         order.sort_by_key(|&i| {
-            timer::ect_score(&mirror::mirror_load(&panel.channels[i].key), len)
+            ect::ect_score(&pool::load_of(&panel.channels[i].key), len)
         });
         let idx = order[0];
         let got = tokio::time::timeout(
@@ -571,7 +638,7 @@ pub(crate) async fn dispatch_range(
         .await
         .ok()?
         .ok()?;
-        let builder = direct_split::copy_response_headers(
+        let builder = direct::copy_response_headers(
             hyper::Response::builder().status(StatusCode::PARTIAL_CONTENT),
             &got.headers,
         );
@@ -604,6 +671,8 @@ pub(crate) async fn dispatch_range(
         cooldown: HashMap::new(),
         retry_at: HashMap::new(),
         fails: HashMap::new(),
+        redialed: HashMap::new(),
+        last_settle: Instant::now(),
         pending: 0,
         dead: 0,
         panel,
