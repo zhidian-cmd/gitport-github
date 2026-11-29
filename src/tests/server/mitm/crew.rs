@@ -5,36 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[test]
-fn mirror_chain_cap_scope() {
-    // is_big_file_host 走路由表（数据），先装种子表。
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = std::env::temp_dir().join("gitport_mirror_cap_seed");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    crate::pool::serial_load(&dir, Vec::new(), None);
-
-    for h in [
-        "raw.githubusercontent.com",
-        "camo.githubusercontent.com",
-        "avatars.githubusercontent.com",
-        "user-images.githubusercontent.com",
-        "media.githubusercontent.com",
-        "gist.githubusercontent.com",
-        "codeload.github.com",
-    ] {
-        assert_eq!(mirror_chain_cap(h), Some(5), "{h} 应限长 5 家");
-    }
-    for h in [
-        "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com",
-    ] {
-        assert_eq!(mirror_chain_cap(h), None, "{h} 应用全链");
-    }
-}
-
-#[test]
 fn mirror_request_strips_identity_and_hop_by_hop() {
     let out = hyper::Request::builder()
         .method(Method::GET)
@@ -77,60 +47,6 @@ fn mirror_request_strips_identity_and_hop_by_hop() {
         uri.starts_with("https://gh-proxy.com/https://raw.githubusercontent.com/"),
         "拼 URL 形态: {uri}"
     );
-}
-
-/// 测试用直连腿：恒失败(不拨真网)，用于驱动候选循环与失败降权路径。
-fn mirror_test_direct_leg() -> DirectLeg<'static> {
-    Box::pin(async { Err::<hyper::Response<BoxBody>, String>("test: direct unavailable".into()) })
-}
-
-/// 纯直连耗尽不触发镜像链熔断。
-#[tokio::test]
-async fn direct_only_exhaustion_spares_chain_breaker() {
-    let log: LogFn = Arc::new(|_: &str| {});
-    let host = "cred-brk.test";
-    crate::pool::MIRROR_BREAKER.clear(host);
-    let req = hyper::Request::builder()
-        .uri("https://cred-brk.test/f")
-        .body(protocol::empty_body())
-        .unwrap();
-    let err = chain_fetch(
-        &log,
-        &req,
-        host,
-        mirror_test_direct_leg(),
-    )
-    .await
-    .unwrap_err();
-    assert!(err.contains("镜像链全灭"), "零镜像耗尽应报链全灭: {err}");
-    assert!(
-        !crate::pool::MIRROR_BREAKER.open(host),
-        "直连独走耗尽不得触发镜像链熔断"
-    );
-}
-
-/// 熔断只拦有镜像候选的请求，零镜像直连独走不撞熔断。
-#[tokio::test]
-async fn breaker_spares_direct_only_requests() {
-    let log: LogFn = Arc::new(|_: &str| {});
-    let host = "brk-cred.test";
-    crate::pool::MIRROR_BREAKER.clear(host);
-    crate::pool::MIRROR_BREAKER.set(host);
-    let req = hyper::Request::builder()
-        .uri("https://brk-cred.test/f?sig=abc")
-        .body(protocol::empty_body())
-        .unwrap();
-    let err = chain_fetch(
-        &log,
-        &req,
-        host,
-        mirror_test_direct_leg(),
-    )
-    .await
-    .unwrap_err();
-    assert!(!err.contains("熔断"), "直连独走不得撞镜像熔断: {err}");
-    assert!(err.contains("镜像链全灭"), "零镜像应报链全灭: {err}");
-    crate::pool::MIRROR_BREAKER.clear(host);
 }
 
 /// 实网验尸：h2 拉 Range 段，体必须读满 content-length（回归"头正常体 0B EOF"）。
@@ -207,14 +123,6 @@ async fn mirror_h2_body_probe() {
     );
 }
 
-#[test]
-fn rotate_walk_respects_limit() {
-    assert_eq!(walk_order(8, 0, 5), vec![0, 1, 2, 3, 4]);
-    assert_eq!(walk_order(8, 6, 5), vec![6, 7, 0, 1, 2]);
-    assert_eq!(walk_order(3, 0, 8), vec![0, 1, 2], "limit 大于链长：全链");
-    assert_eq!(walk_order(1, 0, 5), vec![0], "单镜像：不切分，行为同旧");
-}
-
 /// {url_enc} 转义口径：字母数字与 . - _ ~ 保留，其余（含中文与 ://）逐字节 %XX。
 #[test]
 fn fill_template_url_enc_keeps_unreserved_only() {
@@ -283,4 +191,83 @@ fn stream_start_rejects_206_without_range() {
         None,
         "带 Range 且起点对齐照旧放行"
     );
+}
+
+/// 链归属：release 下载路径归 release-assets，其余（archive/codeload/裸域）不归属。
+#[test]
+fn mirror_chain_host_dedicated() {
+    assert_eq!(
+        mirror_chain_host("github.com", "/o/r/releases/download/v1/f.exe"),
+        "release-assets.githubusercontent.com"
+    );
+    assert_eq!(
+        mirror_chain_host("github.com", "/o/r/archive/refs/tags/v1.tar.gz"),
+        "github.com",
+        "archive 迁池"
+    );
+    assert_eq!(
+        mirror_chain_host("objects.githubusercontent.com", "/x"),
+        "objects.githubusercontent.com"
+    );
+    assert_eq!(mirror_chain_host("github.com", "/o/r"), "github.com");
+}
+
+/// 熔断按 host 记账：置位/清除/不串域。
+#[test]
+fn mirror_breaker_open_set_clear_by_host() {
+    let camo = "camo.githubusercontent.com";
+    let media = "media.githubusercontent.com";
+    let b = &crate::server::mitm::download::MIRROR_BREAKER;
+    assert!(!b.open(camo));
+    b.set(camo);
+    assert!(b.open(camo));
+    assert!(!b.open(media), "熔断按 host 记账，不得串到其他归属域");
+    b.clear(camo);
+    assert!(!b.open(camo));
+}
+
+/// 开关语义：mirror_chain 只筛显示开启且未标红的镜像，所有归属域同一规则；
+/// 域不在归属列表（如 raw 普通流量）一律空链。
+#[test]
+fn mirror_chain_filters_enabled_and_gates_hosts() {
+    // 注册表是进程级全局态：持池锁防并行测试互刷。
+    let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    crate::settings::save_worker_mirrors(vec![
+        crate::settings::WorkerMirror {
+            url: "https://on.example".into(),
+            on: true,
+            template: String::new(),
+            invalid: false,
+        },
+        crate::settings::WorkerMirror {
+            url: "https://off.example".into(),
+            on: false,
+            template: String::new(),
+            invalid: false,
+        },
+        crate::settings::WorkerMirror {
+            url: "https://bad.example".into(),
+            on: true,
+            template: String::new(),
+            invalid: true,
+        },
+    ]);
+    for h in [
+        "release-assets.githubusercontent.com",
+        "media.githubusercontent.com",
+        "camo.githubusercontent.com",
+        "objects.githubusercontent.com",
+    ] {
+        assert_eq!(
+            mirror_chain(h),
+            vec!["https://on.example".to_string()],
+            "{h} 链只留开启且未标红的镜像: {:?}",
+            mirror_chain(h)
+        );
+    }
+    assert!(
+        mirror_chain("raw.githubusercontent.com").is_empty(),
+        "raw 普通流量无镜像概念, 不在归属列表"
+    );
+    crate::settings::save_worker_mirrors(Vec::new());
 }

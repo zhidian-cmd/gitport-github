@@ -397,7 +397,7 @@ t1  探到首字节 → 计时器记爬坡 = t1 - t0
 ### 收尾清理（2026-11-27）
 
 - **UI 图片链校准整条链删除**：页面卡片、`app.js` 的 `runCal`、`/api/calibrate`、`calibrate_chains` 与报告状态全部移除。镜像好坏交给运行时 ECT 与注册表探测标红，不再手动排序。
-- **routes.json 不再写镜像**：`encode_routes` 只写 `ips` 与 `hosts`（含 `fallback:"mirror"`）；`mirrors_big`/`mirrors_small` 停止落盘，`set_mirror_chain` 删除，`sync_custom_mirrors` 只对齐内存链、不再写盘。
+- **routes.json 不再写镜像**：`encode_routes` 只写 `ips`（hosts 单行数组随节点落盘）；旧 `mirrors*` 段一律停读，镜像唯一来源是 `settings.workerMirrors` 注册表。`set_mirror_chain` 删除，`sync_custom_mirrors` 只对齐内存链、不再写盘。
 - **老配置迁移保留**：routes.json 里已有的 `mirrors_big`/`mirrors_small`（含手改）启动时仍解析并收编进 `settings.workerMirrors`，之后以注册表为准；下一次正常落盘（退出 / IP 测速）会把旧镜像字段清掉。
 
 ---

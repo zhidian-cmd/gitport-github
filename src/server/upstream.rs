@@ -62,11 +62,8 @@ pub(crate) enum HostClass {
     Other,
 }
 
-/// 类别由 hosts 标志决定（数据驱动）：content 竞速短预算；big 单通道+大镜像链；session 单通道单 IP；未标即其他。
+/// 类别由 hosts 标志决定（数据驱动）：content 竞速短预算；session 单通道单 IP；未标即其他。
 pub(crate) fn host_class(host: &str) -> HostClass {
-    if pool::route::is_big_file_host(host) {
-        return HostClass::Other;
-    }
     if pool::route::is_content(host) {
         return HostClass::Content;
     }

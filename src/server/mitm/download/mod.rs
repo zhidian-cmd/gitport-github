@@ -6,18 +6,21 @@
 //! 闲置自焚）。首字节 100ms 容差内到达的算"同时"：带 Range 全部保留轮摊
 //! （IDM 多连接本色），不带 Range 只留一个。直连腿手动跟 3xx（最多 3 跳），
 //! 跳终点通道+URL 随胜者登记，后续分片直打终点。全灭交回总机原链路兜底。
+//!
+//! 冻结救援：每个下载响应体包一层看门狗，爬坡时间（赛马实测首字节时延，
+//! 逐通道各自记录）内无数据即判阻塞——后台拨救援通道（原通道原地等不受
+//! 干扰），爬坡+建连时间后仍哑就从已交付字节发续传 Range 拼接上位，客户
+//! 端响应从头到尾不断。原通道中途复活则救援作废，代价仅一次拨号。
 
-mod crew;
+pub(crate) mod crew;
 
-pub(in crate::server::mitm) use crew::{chain_fetch, DirectLeg};
 pub(crate) use crew::discover_template;
-
 #[cfg(test)]
 #[path = "../../../tests/server/mitm/download.rs"]
 mod tests;
 
 use crate::pool::dial::Dialed;
-use crate::server::protocol::BoxBody;
+use crate::server::protocol::{self, BoxBody};
 use crate::server::upstream::{self, stream_on, H2Upstream};
 use crate::util::LogFn;
 use bytes::Bytes;
@@ -25,7 +28,9 @@ use futures_util::future::select_all;
 use http_body_util::BodyExt;
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use super::quiet;
@@ -39,13 +44,28 @@ const SIMULTANEOUS_TOLERANCE: Duration = Duration::from_millis(100);
 /// 建通道收割窗：2s 到点收割已建成的，全建完提前收。
 const BUILD_WINDOW: Duration = Duration::from_secs(2);
 
+/// 镜像链熔断 60s（下载门全灭置位，门内成功即清）。
+static MIRROR_BREAKER: crate::pool::Breaker = crate::pool::Breaker::new(60);
+/// 救援静默阈值：完全无数据 3s 才判冻结。独立固定值，与首字节爬坡无关——
+/// 爬坡是"请求发出→首字节"的时延，拿去当稳态帧间隔线会把慢速传输误判成
+/// 阻塞（实测 545ms 爬坡对 550ms 帧间隔曾引发全量误判风暴）。
+const RESCUE_QUIET: Duration = Duration::from_secs(3);
+/// 救援尝试上限：连续失败 N 次放弃该流救援，回退客户端断点续传，杜绝拨号风暴。
+const RESCUE_MAX_ATTEMPTS: u32 = 3;
+/// 救援通道拨号窗：并发发车先建先用，窗内全灭按救援失败处理。
+const RESCUE_DIAL_WINDOW: Duration = Duration::from_millis(1500);
+/// 救援续传请求预算：含直连跟跳与响应头（拨号另计）。
+const RESCUE_HEAD_BUDGET: Duration = Duration::from_secs(6);
+
 /// 一条资产通道：镜像名（None = 直连）+ 自管 h2 连接句柄。
 /// 直连腿跟跳后 resolved 记跳终点 URL，后续分片直打终点不再重跳。
+/// ramp = 赛马实测爬坡（请求发出→首字节时延），看门狗静默判阻塞的阈值基准。
 #[derive(Clone)]
 struct Channel {
     name: Option<String>,
     resolved: Option<String>,
     up: H2Upstream,
+    ramp: Duration,
 }
 
 impl Channel {
@@ -108,6 +128,20 @@ fn registry_update(key: &str, old_id: u64, ch: Channel) {
     }
 }
 
+/// 救援通道入组（同连接已在组内则跳过）；无登记则新建。
+fn registry_adopt(key: &str, ch: Channel) {
+    let mut g = registry().lock().unwrap();
+    if g.len() >= 64 {
+        g.clear();
+    }
+    let e = g
+        .entry(key.to_string())
+        .or_insert(Entry { chans: Vec::new(), rr: 0 });
+    if !e.chans.iter().any(|c| c.up.id == ch.up.id) {
+        e.chans.push(ch);
+    }
+}
+
 /// 登记通道组；表满整盘清空（下载资产数量有限，纯防胀）。
 fn registry_put(key: &str, chans: Vec<Channel>) {
     let mut g = registry().lock().unwrap();
@@ -119,13 +153,17 @@ fn registry_put(key: &str, chans: Vec<Channel>) {
 
 /// 四类进门判定（与总机判据对齐，做防御性复核）。
 ///
-/// - release：`is_big_file_host`（objects/release-assets）或 `/releases/download` 路径
+/// - release：release 资产域直击 或 github.com `/releases/download` 路径
 /// - codeload：`codeload.github.com`
 /// - 视频 / 图片：媒体 CDN（content-type 真伪由响应校验兜住：HTML/≥300 换下家）
 pub(crate) fn is_download_class(host: &str, path: &str) -> bool {
     let h = host.to_ascii_lowercase();
-    // release：大文件域 + release 下载路径
-    if crate::pool::route::is_big_file_host(&h) || crate::pool::route::is_release_asset_path(&h, path) {
+    // release：资产域直击（302 落点被客户端直发）+ release 下载路径
+    if matches!(
+        h.as_str(),
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    ) || crew::is_release_asset_path(&h, path)
+    {
         return true;
     }
     // codeload 源码包
@@ -292,18 +330,21 @@ async fn probe_one(
     orig_url: &str,
     log: &LogFn,
 ) -> ProbeOutcome {
+    let t0 = Instant::now();
     let (resp, upd) = channel_fetch_one(&ch, out, orig_url, log)
         .await
         .map_err(|e| (ch.clone(), e))?;
-    let ch = match upd {
+    let mut ch = match upd {
         Some((up, url)) => Channel {
             name: None,
             resolved: Some(url),
             up,
+            ramp: t0.elapsed(),
         },
         None => ch,
     };
     if no_body_expected(&resp) {
+        ch.ramp = t0.elapsed();
         return Ok((ch, resp, Instant::now()));
     }
     let (parts, mut body) = resp.into_parts();
@@ -318,6 +359,7 @@ async fn probe_one(
         Err(_) => return Err((ch, "首帧非数据帧".into())),
     };
     let arrived = Instant::now();
+    ch.ramp = t0.elapsed(); // 爬坡 = 请求发出 → 首字节，看门狗静默阈值的基准
     let resp = hyper::Response::from_parts(parts, upstream::prepend_body(vec![data], body));
     Ok((ch, resp, arrived))
 }
@@ -335,6 +377,7 @@ async fn direct_channel(host: &str, log: &LogFn) -> Result<Channel, String> {
             name: None,
             resolved: None,
             up,
+            ramp: Duration::ZERO,
         });
     }
     if let Ok(up) = upstream::dial_upstream(host, log).await {
@@ -342,6 +385,7 @@ async fn direct_channel(host: &str, log: &LogFn) -> Result<Channel, String> {
             name: None,
             resolved: None,
             up,
+            ramp: Duration::ZERO,
         });
     }
     let tls = crate::pool::dial::dial_tls_simple(host)
@@ -355,6 +399,7 @@ async fn direct_channel(host: &str, log: &LogFn) -> Result<Channel, String> {
         name: None,
         resolved: None,
         up,
+        ramp: Duration::ZERO,
     })
 }
 
@@ -382,6 +427,7 @@ async fn mirror_channel(
             name: Some(m),
             resolved: None,
             up,
+            ramp: Duration::ZERO,
         })
     }
     .await;
@@ -390,11 +436,9 @@ async fn mirror_channel(
 
 /// 并发建全套通道：全链镜像 + 一条直连；2s 收割窗，全建完提前收。
 async fn build_channels(host: &str, chain: &[String], log: &LogFn) -> Vec<Channel> {
-    let cap = crew::mirror_chain_cap(host).unwrap_or(chain.len());
-    let mirrors = &chain[..cap.min(chain.len())];
-    let (tx, mut rx) = tokio::sync::mpsc::channel(mirrors.len() + 1);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(chain.len() + 1);
     let mut total = 0usize;
-    for m in mirrors {
+    for m in chain {
         let m = m.clone();
         let log2 = log.clone();
         let tx2 = tx.clone();
@@ -530,12 +574,12 @@ pub(in crate::server::mitm) async fn enter(
     if !admissible(out.method(), host, &path) {
         return None;
     }
-    let chain_host = crate::pool::route::mirror_chain_host(host, &path);
-    let chain = crate::pool::mirror_chain(&chain_host);
+    let chain_host = crew::mirror_chain_host(host, &path);
+    let chain = crew::mirror_chain(&chain_host);
     if chain.is_empty() {
         return None; // 零镜像：交回原链路（直连兜底）
     }
-    if crate::pool::MIRROR_BREAKER.open(&chain_host) {
+    if MIRROR_BREAKER.open(&chain_host) {
         return None; // 链熔断中：交回原链路按既有兜底走
     }
     // 通道名：剥 Range 的初始 URL。
@@ -567,11 +611,15 @@ pub(in crate::server::mitm) async fn enter(
                         name: None,
                         resolved: Some(url),
                         up,
+                        ramp: ch.ramp,
                     });
                 }
                 if quiet::first_time("dl-reuse", &key) {
                     (log)(&format!("[下载门] {host}{path} 复用通道 {}", ch.label()));
                 }
+                MIRROR_BREAKER.clear(&chain_host);
+                let resp =
+                    wrap_rescuable(resp, ch.clone(), &key, out, &chain_host, log, host, &path);
                 return Some(resp);
             }
             Err(e) => {
@@ -591,7 +639,7 @@ pub(in crate::server::mitm) async fn enter(
     let chans = build_channels(host, &chain, log).await;
     if chans.is_empty() {
         (log)(&format!("[下载门] {host}{path} 建通道全灭(2s 窗), 交回总机兜底"));
-        crate::pool::MIRROR_BREAKER.set(&chain_host);
+        MIRROR_BREAKER.set(&chain_host);
         return None;
     }
     let names: Vec<String> = chans.iter().map(|c| c.label().to_string()).collect();
@@ -608,7 +656,7 @@ pub(in crate::server::mitm) async fn enter(
     let (mut keep, serve) = race_first_byte(chans, out, host, &key, log).await;
     let Some(serve) = serve else {
         (log)(&format!("[下载门] {host}{path} 赛马全灭, 交回总机兜底"));
-        crate::pool::MIRROR_BREAKER.set(&chain_host);
+        MIRROR_BREAKER.set(&chain_host);
         return None;
     };
     // 不带 Range 只留一条（其余通道闲置自焚），带 Range 全留轮摊。
@@ -621,6 +669,518 @@ pub(in crate::server::mitm) async fn enter(
         t1.elapsed().as_millis(),
         keep.len()
     ));
+    let serve = wrap_rescuable(serve, keep[0].clone(), &key, out, &chain_host, log, host, &path);
     registry_put(&key, keep);
+    MIRROR_BREAKER.clear(&chain_host);
     Some(serve)
+}
+
+// ───────────────────────── 冻结救援：看门狗 + 续传拼接 ─────────────────────────
+
+/// 冻结救援上下文：看门狗与救援任务共享的只读参数。
+struct RescueCtx {
+    /// 资产通道名（剥 Range 的初始 URL），同时是续传请求的直连起点 URL。
+    key: String,
+    /// 原请求方法（恒 GET）与头快照，救援请求按原样重放（Range 另行覆盖）。
+    method: http::Method,
+    headers: Vec<(http::header::HeaderName, http::header::HeaderValue)>,
+    /// 原请求 Range 起点；无 Range = 0。
+    range_start: u64,
+    /// 原请求 Range 终点（含）；无 Range = None。
+    range_end: Option<u64>,
+    /// 整对象总长（Content-Range 尾段 / Content-Length），对齐校验用。
+    total: Option<u64>,
+    /// 镜像链键（救援拨号发车用）。
+    chain_host: String,
+    /// 日志前缀 {host}{path}。
+    label: String,
+    log: LogFn,
+}
+
+/// 下载门响应包看门狗：非 200/206 或范围不可解析的原样返回不包。
+#[allow(clippy::too_many_arguments)]
+fn wrap_rescuable(
+    resp: hyper::Response<BoxBody>,
+    src: Channel,
+    key: &str,
+    out: &hyper::Request<BoxBody>,
+    chain_host: &str,
+    log: &LogFn,
+    host: &str,
+    path: &str,
+) -> hyper::Response<BoxBody> {
+    if no_body_expected(&resp) {
+        return resp;
+    }
+    let st = resp.status();
+    if st != http::StatusCode::OK && st != http::StatusCode::PARTIAL_CONTENT {
+        return resp;
+    }
+    // 原请求区间：bytes=A-B / bytes=A-；后缀或多段范围不认识，不包。
+    let Some(req_range) = out.headers().get("range").and_then(|v| v.to_str().ok()) else {
+        return wrap_plain(resp, src, key, out, chain_host, log, host, path);
+    };
+    let Some((range_start, range_end)) = parse_range(req_range) else {
+        return resp;
+    };
+    // 整对象总长：206 取 Content-Range 尾段，200 取 Content-Length。
+    let total = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range)
+        .and_then(|(_, _, t)| t)
+        .or_else(|| {
+            resp.headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok())
+        });
+    let headers: Vec<_> = out
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let ctx = Arc::new(RescueCtx {
+        key: key.to_string(),
+        method: out.method().clone(),
+        headers,
+        range_start,
+        range_end,
+        total,
+        chain_host: chain_host.to_string(),
+        label: format!("{host}{path}"),
+        log: log.clone(),
+    });
+    let (parts, body) = resp.into_parts();
+    let wd = Watchdog {
+        inner: Some(body),
+        rescue: None,
+        triggered_at: None,
+        delivered: 0,
+        last_data: Instant::now(),
+        timer: QuietTimer::new(),
+        rescue_fails: 0,
+        done: false,
+        failed: false,
+        src,
+        ctx,
+    };
+    hyper::Response::from_parts(parts, BoxBody::new(wd))
+}
+
+/// 无 Range 的裸响应同样包看门狗（续传按 bytes=N- 开区间）。
+#[allow(clippy::too_many_arguments)]
+fn wrap_plain(
+    resp: hyper::Response<BoxBody>,
+    src: Channel,
+    key: &str,
+    out: &hyper::Request<BoxBody>,
+    chain_host: &str,
+    log: &LogFn,
+    host: &str,
+    path: &str,
+) -> hyper::Response<BoxBody> {
+    let total = resp
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
+    let headers: Vec<_> = out
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let ctx = Arc::new(RescueCtx {
+        key: key.to_string(),
+        method: out.method().clone(),
+        headers,
+        range_start: 0,
+        range_end: None,
+        total,
+        chain_host: chain_host.to_string(),
+        label: format!("{host}{path}"),
+        log: log.clone(),
+    });
+    let (parts, body) = resp.into_parts();
+    let wd = Watchdog {
+        inner: Some(body),
+        rescue: None,
+        triggered_at: None,
+        delivered: 0,
+        last_data: Instant::now(),
+        timer: QuietTimer::new(),
+        rescue_fails: 0,
+        done: false,
+        failed: false,
+        src,
+        ctx,
+    };
+    hyper::Response::from_parts(parts, BoxBody::new(wd))
+}
+
+/// 静默自唤醒定时器：冻结时底层 body 不会再唤醒 waker，靠它到点主动唤醒
+/// poll_frame 执行判阻塞。deadline 随 last_data 前移：每次数据到达后重新挂表，
+/// 只有真正静默满阈值才会 fired，健康连接（哪怕很慢）不会误触发。
+struct QuietTimer {
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl QuietTimer {
+    fn new() -> Self {
+        Self { sleep: None }
+    }
+
+    /// 注册唤醒并返回静默是否已满阈值。deadline 变化（数据到达/换通道）
+    /// 即重建 Sleep；到期后 Sleep 保持 Ready 直到下次数据前移 deadline。
+    fn poll(&mut self, cx: &mut Context<'_>, last_data: Instant, threshold: Duration) -> bool {
+        let deadline = tokio::time::Instant::from_std(last_data) + threshold;
+        match self.sleep.as_mut() {
+            Some(t) if t.deadline() == deadline => {}
+            _ => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+        }
+        self.sleep.as_mut().unwrap().as_mut().poll(cx).is_ready()
+    }
+}
+
+/// 看门狗响应体：逐帧计数已交付字节；静默超该通道爬坡（下限兜底）判阻塞
+/// → 拨救援通道 → 爬坡+建连后仍哑即从已交付字节续传拼接上位。原通道中途
+/// 出数据则救援作废（仅损失一次拨号）。救援也失败 → 响应截断（客户端断点续传兜底）。
+struct Watchdog {
+    inner: Option<BoxBody>,
+    rescue: Option<tokio::sync::oneshot::Receiver<Result<(Channel, BoxBody), String>>>,
+    /// 触发救援时的 delivered 快照：结果到达时对比判"原通道已复活"。
+    triggered_at: Option<u64>,
+    delivered: u64,
+    last_data: Instant,
+    /// 自唤醒静默定时器：冻结时底层 body 不唤醒 waker，靠它在阈值到点主动
+    /// 唤醒 poll_frame 执行检测。
+    timer: QuietTimer,
+    /// 救援连续失败计数：达到 RESCUE_MAX_ATTEMPTS 后放弃该流救援。
+    rescue_fails: u32,
+    done: bool,
+    failed: bool,
+    src: Channel,
+    ctx: Arc<RescueCtx>,
+}
+
+impl http_body::Body for Watchdog {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        loop {
+            // 1. 救援结果优先结算（在途则顺带注册唤醒）。
+            if let Some(rx) = this.rescue.as_mut() {
+                match Pin::new(rx).poll(cx) {
+                    Poll::Ready(Ok(Ok((rch, new_body)))) => {
+                        this.rescue = None;
+                        if this.triggered_at == Some(this.delivered) {
+                            (this.ctx.log)(&format!(
+                                "[下载门] {} 通道 {} 静默未解, 救援通道 {} 从字节 {} 接管",
+                                this.ctx.label,
+                                this.src.label(),
+                                rch.label(),
+                                this.delivered
+                            ));
+                            registry_drop(&this.ctx.key, this.src.up.id);
+                            registry_adopt(&this.ctx.key, rch.clone());
+                            this.src = rch;
+                            this.inner = Some(new_body);
+                            this.triggered_at = None;
+                        } else {
+                            (this.ctx.log)(&format!(
+                                "[下载门] {} 原通道 {} 已恢复出数据, 救援作废",
+                                this.ctx.label,
+                                this.src.label()
+                            ));
+                            drop(new_body);
+                            if this.inner.is_none() {
+                                this.failed = true;
+                                return Poll::Ready(Some(Err(std::io::Error::other(
+                                    "下载门源中断且救援作废",
+                                ))));
+                            }
+                        }
+                    }
+                    Poll::Ready(Ok(Err(e))) => {
+                        this.rescue = None;
+                        if this.inner.is_none() {
+                            this.failed = true;
+                            (this.ctx.log)(&format!(
+                                "[下载门] {} 救援失败({e}), 响应截断交客户端断点续传",
+                                this.ctx.label
+                            ));
+                            return Poll::Ready(Some(Err(std::io::Error::other(
+                                "下载门救援失败",
+                            ))));
+                        }
+                        // 源还活着（只是慢）：失败计入退避，封顶后放弃救援。
+                        this.rescue_fails += 1;
+                        if this.rescue_fails >= RESCUE_MAX_ATTEMPTS {
+                            (this.ctx.log)(&format!(
+                                "[下载门] {} 救援连续 {} 次失败, 放弃该流救援, 交客户端断点续传",
+                                this.ctx.label, RESCUE_MAX_ATTEMPTS
+                            ));
+                        }
+                    }
+                    Poll::Ready(Err(_)) => {
+                        this.rescue = None;
+                        if this.inner.is_none() {
+                            this.failed = true;
+                            (this.ctx.log)(&format!(
+                                "[下载门] {} 救援任务消失, 响应截断交客户端断点续传",
+                                this.ctx.label
+                            ));
+                            return Poll::Ready(Some(Err(std::io::Error::other(
+                                "下载门救援任务消失",
+                            ))));
+                        }
+                        this.rescue_fails += 1;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            // 2. 无内层（源已断）：等救援结果，没了就截断。
+            let Some(inner) = this.inner.as_mut() else {
+                if this.rescue.is_some() {
+                    return Poll::Pending;
+                }
+                this.failed = true;
+                return Poll::Ready(Some(Err(std::io::Error::other("下载门源中断"))));
+            };
+            match Pin::new(inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(f))) => {
+                    if let Some(d) = f.data_ref() {
+                        this.delivered += d.len() as u64;
+                        this.last_data = Instant::now();
+                    }
+                    return Poll::Ready(Some(Ok(f)));
+                }
+                Poll::Ready(Some(Err(_))) => {
+                    this.inner = None; // 源断了：若救援在途继续等，否则截断
+                    continue;
+                }
+                Poll::Ready(None) => {
+                    this.done = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => {
+                    // 静默判阻塞：阈值 = 独立固定值 RESCUE_QUIET（完全无数据
+                    // 3s 才算冻结）。关键：真冻结时底层 body 不再唤醒 waker，
+                    // 若只在这里读 elapsed() 就永远等不到下一次 poll。必须挂
+                    // 一个 Sleep 到点自唤醒，检测才有机会执行。deadline 随每
+                    // 次数据到达前移。
+                    let fired = this.timer.poll(cx, this.last_data, RESCUE_QUIET);
+                    if !this.done
+                        && this.rescue.is_none()
+                        && this.rescue_fails < RESCUE_MAX_ATTEMPTS
+                        && fired
+                        && this.last_data.elapsed() >= RESCUE_QUIET
+                    {
+                        this.triggered_at = Some(this.delivered);
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        let ctx = this.ctx.clone();
+                        let src = this.src.clone();
+                        let delivered = this.delivered;
+                        tokio::spawn(async move {
+                            let r = rescue_run(&ctx, &src, delivered).await;
+                            let _ = tx.send(r);
+                        });
+                        this.rescue = Some(rx);
+                        (this.ctx.log)(&format!(
+                            "[下载门] {} 通道 {} 静默 {:?}, 判阻塞, 拨救援通道",
+                            this.ctx.label,
+                            this.src.label(),
+                            this.last_data.elapsed()
+                        ));
+                    }
+                    if this.inner.is_none() {
+                        continue;
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match &self.inner {
+            Some(b) => b.size_hint(),
+            None => http_body::SizeHint::default(),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done || self.failed
+    }
+}
+
+/// 救援执行：取/拨救援通道 → 按已交付字节发续传 Range → 校验对齐 → 交回响应体。
+async fn rescue_run(
+    ctx: &RescueCtx,
+    src: &Channel,
+    delivered: u64,
+) -> Result<(Channel, BoxBody), String> {
+    let rc = rescue_channel_for(src, &ctx.chain_host, &ctx.log).await?;
+    let range_val = continuation_range(ctx.range_start, delivered, ctx.range_end)?;
+    let mut b = hyper::Request::builder().method(ctx.method.clone());
+    for (k, v) in &ctx.headers {
+        b = b.header(k, v);
+    }
+    let mut req = b
+        .body(protocol::empty_body())
+        .map_err(|e| e.to_string())?;
+    req.headers_mut().remove("range");
+    let hv = http::HeaderValue::from_str(&range_val).map_err(|e| e.to_string())?;
+    req.headers_mut().insert("range", hv);
+    let fut = channel_fetch_one(&rc, &req, &ctx.key, &ctx.log);
+    let (resp, _) = tokio::time::timeout(RESCUE_HEAD_BUDGET, fut)
+        .await
+        .map_err(|_| "救援续传请求超时".to_string())??;
+    if let Some(e) = content_range_mismatch(resp.headers(), ctx.range_start + delivered, ctx.range_end, ctx.total) {
+        return Err(e);
+    }
+    let (_, body) = resp.into_parts();
+    Ok((rc, body))
+}
+
+/// 救援通道共享池：按源通道 id 记一次拨号结果，同源多流共用一条救援通道。
+fn rescue_pool() -> &'static tokio::sync::Mutex<HashMap<u64, Channel>> {
+    static R: OnceLock<tokio::sync::Mutex<HashMap<u64, Channel>>> = OnceLock::new();
+    R.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+/// 救援通道：同源已有现成的直接用；没有就并发发车先建先用。
+async fn rescue_channel_for(src: &Channel, chain_host: &str, log: &LogFn) -> Result<Channel, String> {
+    if let Some(ch) = rescue_pool().lock().await.get(&src.up.id) {
+        return Ok(ch.clone());
+    }
+    let ch = fast_dial_channel(chain_host, log).await?;
+    let mut g = rescue_pool().lock().await;
+    if g.len() >= 64 {
+        g.clear();
+    }
+    Ok(g.entry(src.up.id).or_insert(ch).clone())
+}
+
+/// 救援拨号：并发发车（全链镜像 + 一条直连），先建先用；窗内全灭算失败。
+/// 晚建成的通道已入镜像池（mirror_channel 先 store 后回报），不浪费。
+async fn fast_dial_channel(chain_host: &str, log: &LogFn) -> Result<Channel, String> {
+    let chain = crew::mirror_chain(chain_host);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(chain.len() + 1);
+    for m in &chain {
+        let m = m.clone();
+        let log2 = log.clone();
+        let tx2 = tx.clone();
+        tokio::spawn(mirror_channel(m, log2, tx2));
+    }
+    {
+        let host = chain_host.to_string();
+        let log2 = log.clone();
+        let tx2 = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx2.send(direct_channel(&host, &log2).await).await;
+        });
+    }
+    drop(tx);
+    let deadline = Instant::now() + RESCUE_DIAL_WINDOW;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, rx.recv()).await {
+            Ok(Some(Ok(ch))) => return Ok(ch),
+            Ok(Some(Err(_))) => continue,
+            _ => break,
+        }
+    }
+    Err(format!("救援通道拨号全灭({chain_host})"))
+}
+
+/// 续传 Range 值：绝对起点 = 原起点 + 已交付；终点沿用原区间（无则开区间）。
+fn continuation_range(
+    range_start: u64,
+    delivered: u64,
+    range_end: Option<u64>,
+) -> Result<String, String> {
+    let start = range_start + delivered;
+    match range_end {
+        Some(e) if e >= start => Ok(format!("bytes={start}-{e}")),
+        Some(_) => Err("续传起点越界".into()),
+        None => Ok(format!("bytes={start}-")),
+    }
+}
+
+/// "bytes=A-B" / "bytes=A-" → (A, Some(B)/None)；后缀或多段范围返回 None。
+fn parse_range(v: &str) -> Option<(u64, Option<u64>)> {
+    let rest = v.trim().strip_prefix("bytes")?.trim_start().strip_prefix('=')?.trim();
+    if rest.contains(',') {
+        return None;
+    }
+    let (a, b) = rest.split_once('-')?;
+    let a = a.trim().parse::<u64>().ok()?;
+    let bt = b.trim();
+    let b = if bt.is_empty() {
+        None
+    } else {
+        Some(bt.parse::<u64>().ok()?)
+    };
+    Some((a, b))
+}
+
+/// Content-Range "bytes S-E/T"（或 "bytes */T"；`=` 与空格分隔都认）解析。
+fn parse_content_range(v: &str) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
+    let rest = v
+        .trim()
+        .strip_prefix("bytes")?
+        .trim_start()
+        .trim_start_matches('=')
+        .trim();
+    let (range, total) = rest.split_once('/')?;
+    let total = total.trim().parse::<u64>().ok();
+    if range.trim() == "*" {
+        return Some((None, None, total));
+    }
+    let (s, e) = range.trim().split_once('-')?;
+    Some((
+        s.trim().parse::<u64>().ok(),
+        e.trim().parse::<u64>().ok(),
+        total,
+    ))
+}
+
+/// 续传响应对齐校验：起点必须等于续传请求起点；终点/总长有据可查时必须一致。
+/// 无 Content-Range 时不在此拦（起点对齐已由刀口校验兜住）。
+fn content_range_mismatch(
+    headers: &http::HeaderMap,
+    want_start: u64,
+    want_end: Option<u64>,
+    want_total: Option<u64>,
+) -> Option<String> {
+    let Some(cr) = headers.get("content-range").and_then(|v| v.to_str().ok()) else {
+        return None;
+    };
+    let Some((s, e, t)) = parse_content_range(cr) else {
+        return Some(format!("Content-Range 无法解析: {cr}"));
+    };
+    if s != Some(want_start) {
+        return Some(format!("Content-Range 起点 {s:?} != 续传起点 {want_start}"));
+    }
+    if let (Some(we), Some(re)) = (want_end, e) {
+        if we != re {
+            return Some(format!("Content-Range 终点 {re} != 原区间终点 {we}"));
+        }
+    }
+    if let (Some(wt), Some(rt)) = (want_total, t) {
+        if wt != rt {
+            return Some(format!("Content-Range 总长 {rt} != 原对象总长 {wt}"));
+        }
+    }
+    None
 }

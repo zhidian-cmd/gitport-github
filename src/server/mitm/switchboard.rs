@@ -1,14 +1,11 @@
-//! 总机：URL 级分诊单点；镜像回落域→镜像加速，切片资格域→直连切片，其余→直连；mitm_http 只管缓冲与善后。
-use super::{
-    dns_direct_fetch, download, gh_defuse, get_direct, mirror_or_direct, mitm_unavailable,
-    UpstreamInfo,
-};
+//! 总机：URL 级分诊单点；下载四类→download 门，其余→直连+DNS 备用；mitm_http 只管缓冲与善后。
+use super::{dns_direct_fetch, download, gh_defuse, get_direct, mitm_unavailable, UpstreamInfo};
 use super::super::protocol::BoxBody;
-use crate::{pool, util::LogFn};
+use crate::util::LogFn;
 use bytes::Bytes;
 use http::Method;
 
-/// 简单请求判定：GET/HEAD 才有切片/镜像/竞速语义。
+/// 简单请求判定：GET/HEAD 才有下载门/缓存语义。
 fn is_simple(method: &Method) -> bool {
     matches!(method, &Method::GET | &Method::HEAD)
 }
@@ -27,44 +24,16 @@ pub(super) async fn dispatch(
     axum::response::Response<BoxBody>,
 > {
     let is_simple = is_simple(out_body.method());
-    // 阶段①下载门：四类无 Range GET 在池内闭环拉 <4MB；不接/失败一律回下方原链路。
-    // 带 Range 不进门（大小已知，属阶段②派发器），行为完全不变。
+    // 下载门：四类 GET 通道池直通；不接/全灭一律回下方原链路。
     if is_simple {
         if let Some(resp) = download::enter(log, out_body, host, info).await {
             return Ok((resp, "download"));
         }
     }
-    // 镜像回落域：镜像链 + 直连竞速，全部耗尽才 502。
-    if is_simple
-        && pool::route::is_mirror_route(host, out_body.method().as_str(), path)
-    {
-        match mirror_or_direct(log, out_body, host, info, replay).await {
-            Ok((resp, route)) => return Ok((resp, route)),
-            // 失败原因落日志（熔断/链全灭）。
-            Err(e) => (log)(&format!("[MITM] {host}{path} 镜像与直连均不可用({e})")),
-        }
-        return Err(mitm_unavailable(
-            req,
-            host,
-            "镜像与直连均不可用, 疑似封锁窗口期, 代理正在按表自动重试。",
-        ));
-    }
     let mut resp = match get_direct(log, out_body, host, info, replay).await {
         Ok(r) => r,
         Err(e) => {
-            match pool::route::fallback_for(host) {
-                pool::route::Fallback::MirrorDns if is_simple => {
-                    // 直连失败带降权（硬错 45s / 超时 15s），兜底最后一次机会。
-                    match mirror_or_direct(log, out_body, host, info, replay).await
-                    {
-                        Ok((r, route)) => return Ok((r, route)),
-                        Err(_) => (log)(&format!("[MITM] {host}{path} 直连和镜像都试不通")),
-                    }
-                }
-                _ => {
-                    (log)(&format!("[MITM] {host}{path} 上游失败: {e}"));
-                }
-            }
+            (log)(&format!("[MITM] {host}{path} 上游失败: {e}"));
             if is_simple {
                 match dns_direct_fetch(log, out_body, host, info, replay).await {
                     Ok(r) => return Ok((r, "dns")),
@@ -76,7 +45,7 @@ pub(super) async fn dispatch(
             return Err(mitm_unavailable(
                 req,
                 host,
-                "直连与镜像链均不可用, 疑似封锁窗口期, 代理正在按表自动重试。",
+                "直连与 DNS 备用均不可用, 疑似封锁窗口期, 代理正在按表自动重试。",
             ));
         }
     };

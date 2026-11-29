@@ -1,4 +1,5 @@
-//! 路由表 v2：二部图，ips 节点 × hosts 行，边 = 节点服务该路由键；routes.json 两块 + 运行时反向索引。
+//! 路由表：二部图，ips 节点 × 路由键行，边 = 节点服务该路由键。
+//! 路由键与分类是架构定死的，硬编码在本文件——routes.json 只存 ips 实测数据。
 
 use super::edges;
 use crate::util::lock;
@@ -7,45 +8,68 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// host 侧开关位；全部来自 routes.json 的 hosts 块。
+/// 路由键分类（内部判定用，不是配置开关）：
+/// - Content：内容域，短响应头预算、竞速拨号、游标不记。
+/// - Session：会话域，跨 IP 是风控特征，own 过滤只认自建通道。
+/// - Plain：其余（串发 + 复用优先；docs 家族等明细行压过 session 通配）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Content,
+    Session,
+    Plain,
+}
+
+/// 全量路由键与分类。裸键含自身+子域，`*.` 仅子域，最长键胜。
+/// 明细行（docs.github.com 家族、渲染族、资产域等）必须排在通配之外独立成行，
+/// 靠最长键胜压过 `*.github.com` / `*.githubusercontent.com` 的通配分类。
+const ROUTE_TABLE: &[(&str, Kind)] = &[
+    // 主站族：会话域（跨 IP 风控）。
+    ("github.com", Kind::Session),
+    ("*.github.com", Kind::Session),
+    ("api.github.com", Kind::Session),
+    // 内容族：竞速。
+    ("*.githubusercontent.com", Kind::Content),
+    ("githubassets.com", Kind::Content),
+    // Fastly 边缘族：压过 *.github.com 的 session 通配。
+    ("docs.github.com", Kind::Plain),
+    ("desktop.github.com", Kind::Plain),
+    ("pages.github.com", Kind::Plain),
+    ("skills.github.com", Kind::Plain),
+    ("archiveprogram.github.com", Kind::Plain),
+    ("socialimpact.github.com", Kind::Plain),
+    ("raw.github.com", Kind::Plain),
+    ("support.github.com", Kind::Plain),
+    ("resources.github.com", Kind::Plain),
+    ("uploads.github.com", Kind::Plain),
+    ("agent.github.com", Kind::Plain),
+    ("api.mcp.github.com", Kind::Plain),
+    // 独立 TLD 域。
+    ("github.io", Kind::Plain),
+    ("githubapp.com", Kind::Plain),
+    // 渲染族：压过 *.githubusercontent.com 的 content 通配（脱离内容竞速池）。
+    ("copilot-proxy.githubusercontent.com", Kind::Plain),
+    ("viewscreen.githubusercontent.com", Kind::Plain),
+    ("notebooks.githubusercontent.com", Kind::Plain),
+    ("render.githubusercontent.com", Kind::Plain),
+    ("cloud-camo.githubusercontent.com", Kind::Plain),
+    ("experiments.githubusercontent.com", Kind::Plain),
+    ("github-production-user-asset-6210df1e.githubusercontent.com", Kind::Plain),
+    ("github.githubusercontent.com", Kind::Plain),
+    // 源码包域：独立串发行，不蹭 github.com 裸键。
+    ("codeload.github.com", Kind::Plain),
+    // release 资产域：下载门管辖，复用优先。
+    ("objects-origin.githubusercontent.com", Kind::Plain),
+    ("objects.githubusercontent.com", Kind::Plain),
+    ("release-assets.githubusercontent.com", Kind::Plain),
+];
+
+/// host 侧分类位（由 Kind 投影；direct 已死，github 族没有直连行）。
 #[derive(Debug, Clone, Default)]
 pub struct Flags {
-    /// 本机直连，不进代理。
-    pub direct: bool,
     /// 内容域：短响应头预算（2s）、竞速拨号、游标不记。
     pub content: bool,
-    /// 会话域：跨 IP 是风控特征，own 过滤只认自建通道；内容型子域写入 ips.hosts 豁免通配。
+    /// 会话域：跨 IP 是风控特征，own 过滤只认自建通道。
     pub session: bool,
-    /// 大文件域：单通道 + 大镜像链；源 mirrors_big 键集。
-    pub big: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Fallback {
-    #[default]
-    Dns,
-    MirrorDns,
-}
-
-/// `hosts` 块一条；域名键在外层，解析时补进 `key`。
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct HostSpec {
-    #[serde(default)]
-    pub key: String,
-    /// 目前只有 "direct"。
-    #[serde(default)]
-    pub action: Option<String>,
-    #[serde(default)]
-    pub content: bool,
-    /// 会话域：own 过滤只认自建通道。
-    #[serde(default)]
-    pub session: bool,
-    /// 大文件域：单通道 + 大镜像链。
-    #[serde(default)]
-    pub big: bool,
-    /// "dns"（默认）或 "mirror"。
-    #[serde(default)]
-    pub fallback: Option<String>,
 }
 
 /// `ips` 块一条：伪装身份 + 支持的路由键。`ip` 末段支持 `a-b` 展开。
@@ -124,7 +148,6 @@ pub struct NodeIp {
 pub struct RouteRow {
     pub key: String,
     pub flags: Flags,
-    pub fallback: Fallback,
     /// 去掉 `*.` 的裸域名，全小写。
     bare: String,
     /// `*.` 前缀：只认子域，裸域不命中。
@@ -134,15 +157,12 @@ pub struct RouteRow {
 }
 
 impl RouteRow {
-    pub fn new(spec: HostSpec) -> Result<Self, String> {
-        let key = spec.key.trim().trim_end_matches('.').to_string();
-        if key.is_empty() {
-            return Err("key 为空".to_string());
-        }
+    pub fn new(key: &str, kind: Kind) -> Result<Self, String> {
+        let key = key.trim().trim_end_matches('.');
         let lower = key.to_ascii_lowercase();
         let (sub_only, bare) = match lower.strip_prefix("*.") {
             Some(rest) => (true, rest.to_string()),
-            None => (false, lower),
+            None => (false, lower.clone()),
         };
         if bare.is_empty() {
             return Err(format!("key {key:?} 缺域名"));
@@ -161,26 +181,21 @@ impl RouteRow {
         if !bare.contains('.') || bare.starts_with('.') {
             return Err(format!("key {key:?} 不像域名（至少一个点）"));
         }
-        let fallback = match spec.fallback.as_deref().unwrap_or("dns") {
-            "dns" => Fallback::Dns,
-            "mirror" => Fallback::MirrorDns,
-            other => return Err(format!("key {key:?} fallback 未知({other})")),
-        };
-        let direct = match spec.action.as_deref().unwrap_or("") {
-            "" => false,
-            "direct" => true,
-            other => return Err(format!("key {key:?} action 未知({other})")),
-        };
+        let _ = lower;
         Ok(Self {
             rank: bare.len(),
-            key,
-            flags: Flags {
-                direct,
-                content: spec.content,
-                session: spec.session,
-                big: spec.big,
+            key: key.to_string(),
+            flags: match kind {
+                Kind::Content => Flags {
+                    content: true,
+                    session: false,
+                },
+                Kind::Session => Flags {
+                    content: false,
+                    session: true,
+                },
+                Kind::Plain => Flags::default(),
             },
-            fallback,
             bare,
             sub_only,
         })
@@ -197,6 +212,14 @@ impl RouteRow {
         }
         !self.sub_only && host_lower == self.bare
     }
+}
+
+/// 硬编码表 → 路由行。
+fn build_rows() -> Vec<RouteRow> {
+    ROUTE_TABLE
+        .iter()
+        .filter_map(|(k, kind)| RouteRow::new(k, *kind).ok())
+        .collect()
 }
 
 /// 表 + 反向索引一体：Arc 持有，脱离锁安全读。
@@ -255,8 +278,16 @@ fn effective_latency(ip: &str, real: u64) -> u64 {
 /// host → 命中下标；装载后不变，缓存无需失效。
 static MEMO: Mutex<Option<HashMap<String, Option<usize>>>> = Mutex::new(None);
 
-/// 装载路由表（启动一次；测试可反复调用）。
-pub fn install(rows: Vec<RouteRow>, nodes: Vec<IpNode>) {
+/// 装载路由表（启动一次；测试可反复调用）。路由行来自硬编码表，节点来自实测数据。
+pub fn install(nodes: Vec<IpNode>) {
+    let topo = Arc::new(Topology::build(build_rows(), nodes));
+    *lock(&TABLE) = Some(topo);
+    *lock(&MEMO) = Some(HashMap::new());
+}
+
+/// 测试专用：装指定路由行（模拟未装载 = 空表，或钉分类行为）。
+#[cfg(test)]
+pub(crate) fn install_test(rows: Vec<RouteRow>, nodes: Vec<IpNode>) {
     let topo = Arc::new(Topology::build(rows, nodes));
     *lock(&TABLE) = Some(topo);
     *lock(&MEMO) = Some(HashMap::new());
@@ -289,7 +320,7 @@ pub fn route_for(host: &str) -> Option<Hit> {
                 if !r.hits(&lower) {
                     continue;
                 }
-                // 同 rank 时更具体的声明胜（避免靠文件顺序）。
+                // 同 rank 时更具体的声明胜（避免靠表内顺序）。
                 let better = match best {
                     None => true,
                     Some(b) => {
@@ -429,72 +460,46 @@ pub(crate) fn latency_of(ip: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// 受管（会进代理）的域名？direct 行不算。
+/// 路由键是否在硬编码表内（节点拨号边的合法目标）。
+pub fn is_route_key(key: &str) -> bool {
+    ROUTE_TABLE.iter().any(|(k, _)| *k == key)
+}
+
+/// 受管（会进代理、有路由行）的域名？
 pub fn is_managed(host: &str) -> bool {
-    route_for(host).is_some_and(|r| !r.flags.direct)
+    route_for(host).is_some()
 }
 
 pub fn is_content(host: &str) -> bool {
     route_for(host).is_some_and(|r| r.flags.content)
 }
 
-pub fn fallback_for(host: &str) -> Fallback {
-    route_for(host).map_or(Fallback::Dns, |r| r.fallback)
-}
-
-/// 游标键只记串发域主键；内容域/直连行不占键；settings.lastIp 键序同此表。
+/// 游标键只记串发域主键；内容域不占键；settings.lastIp 键序同此表。
 pub fn cursor_keys() -> Vec<String> {
-    let g = lock(&TABLE);
-    let Some(t) = g.as_ref() else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(t.rows.len());
-    for r in t.rows.iter() {
-        if r.flags.direct || r.flags.content {
-            continue;
-        }
-        out.push(r.key.clone());
-    }
-    out
-}
-
-/// PAC 用：(走代理的裸域名, 直连的具体 host)。
-pub fn pac_lists() -> (Vec<String>, Vec<String>) {
-    let g = lock(&TABLE);
-    let Some(t) = g.as_ref() else {
-        return (Vec::new(), Vec::new());
-    };
-    let mut proxy = Vec::new();
-    let mut direct = Vec::new();
-    for r in t.rows.iter() {
-        let slot = if r.flags.direct { &mut direct } else { &mut proxy };
-        if !slot.contains(&r.bare) {
-            slot.push(r.bare.clone());
-        }
-    }
-    (proxy, direct)
-}
-
-/// 落盘用 host 侧快照。
-pub struct HostMeta {
-    pub key: String,
-    pub flags: Flags,
-    pub fallback: Fallback,
-}
-
-pub fn hosts_snapshot() -> Vec<HostMeta> {
     let g = lock(&TABLE);
     let Some(t) = g.as_ref() else {
         return Vec::new();
     };
     t.rows
         .iter()
-        .map(|r| HostMeta {
-            key: r.key.clone(),
-            flags: r.flags.clone(),
-            fallback: r.fallback,
-        })
+        .filter(|r| !r.flags.content)
+        .map(|r| r.key.clone())
         .collect()
+}
+
+/// PAC 用：(走代理的裸域名, 直连的具体 host)；github 族全走代理，直连列表恒空。
+pub fn pac_lists() -> (Vec<String>, Vec<String>) {
+    let g = lock(&TABLE);
+    let Some(t) = g.as_ref() else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut proxy = Vec::new();
+    for r in t.rows.iter() {
+        if !proxy.contains(&r.bare) {
+            proxy.push(r.bare.clone());
+        }
+    }
+    (proxy, Vec::new())
 }
 
 /// 落盘用节点侧快照。
@@ -519,51 +524,6 @@ pub fn ip_count() -> usize {
             .collect::<std::collections::HashSet<_>>()
             .len()
     })
-}
-
-// ---- 镜像链归属（与拨号路由正交，仍按 host 形状判定）----
-
-/// 大文件域：附件 302 落点，按 hosts 标志 big:true 判定。
-pub fn is_big_file_host(host: &str) -> bool {
-    route_for(host).is_some_and(|r| r.flags.big)
-}
-
-/// github.com /releases/download/... → 归属 release-assets。
-/// 下载门也直接复用这一份判据，不再另抄。
-pub fn is_release_asset_path(host: &str, path: &str) -> bool {
-    if host != "github.com" {
-        return false;
-    }
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    matches!(
-        (segs.get(2), segs.get(3), segs.get(4)),
-        (Some(&"releases"), Some(&"download"), _)
-            | (Some(&"releases"), Some(&"latest"), Some(&"download"))
-    )
-}
-
-/// 镜像链归属：请求 host → 实际内容 host 的专属链。
-pub fn mirror_chain_host<'a>(host: &'a str, path: &'a str) -> &'a str {
-    if is_big_file_host(host) {
-        return host;
-    }
-    if is_release_asset_path(host, path) {
-        "release-assets.githubusercontent.com"
-    } else {
-        host
-    }
-}
-
-/// 总路由判定：大文件域/附件 GET|HEAD → Mirror；其余走 System/Tunnel/Pool；坍成布尔。
-pub fn is_mirror_route(host: &str, method: &str, path: &str) -> bool {
-    let Some(row) = route_for(host) else {
-        return false;
-    };
-    if row.flags.direct {
-        return false;
-    }
-    matches!(method, "GET" | "HEAD")
-        && (is_big_file_host(host) || is_release_asset_path(host, path))
 }
 
 #[cfg(test)]

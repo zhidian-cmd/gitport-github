@@ -335,19 +335,18 @@ struct OnBody {
 
 #[derive(Deserialize)]
 struct WorkerMirrorsBody {
-    /// 完整镜像注册表清单（按新旧差集对齐链）。
+    /// 完整镜像注册表清单（settings 持久化，download 建链直查）。
     mirrors: Vec<crate::settings::WorkerMirror>,
 }
 
-/// 整表保存镜像：差集对齐链，新增项后台探测并保存模板/标红。
+/// 整表保存镜像：新增项后台探测并保存模板/标红。
 async fn api_worker_mirrors(
     State(st): State<Arc<App>>,
     axum::Json(body): axum::Json<WorkerMirrorsBody>,
 ) -> Response {
     match settings::set_worker_mirrors(body.mirrors) {
-        Ok((_, removed, added)) => {
-            // settings 只存，链对齐由 pool 推一次。
-            pool::sync_custom_mirrors(&removed);
+        Ok(added) => {
+            // settings 只存；download 每次建链直查注册表，无需推送。
             let log = st.log_fn();
             for url in added {
                 let log = log.clone();
@@ -363,7 +362,6 @@ async fn api_worker_mirrors(
                                 "[镜像] {url} {e}, 已标红(不进镜像链, 界面可改或删)"
                             ));
                             settings::set_mirror_invalid(&url, true);
-                            pool::sync_custom_mirrors(&[]);
                         }
                     }
                 });

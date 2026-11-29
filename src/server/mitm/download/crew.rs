@@ -1,48 +1,63 @@
-//! 镜像通道机器人：镜像的一切只归这里——URL 模板/占位符填充、请求构造
+//! 镜像通道机器人：镜像的一切只归这里——链清单、URL 模板/占位符填充、请求构造
 //! （剥身份头、注入镜像 UA）、单镜像取响应（响应头预算 5s、体流式、206 刀口
-//! 校验）、旧链 chain_fetch 链序竞速（普通流量的镜像链 + 直连链尾兜底）、
-//! 用法试探、失败降权与熔断。镜像请求一律经 mirror_client 连接池复用 h2。
-//!
-//! （原住 download/crew.rs；下载系统已推倒为 download.rs 镜像竞速直通，
-//! 通道池账本/ECT 排序/探片特判随引擎一并删除，这里只余普通流量链路。）
-use crate::server::mitm::path_of;
-use crate::server::mitm::quiet;
+//! 校验）、用法试探。镜像唯一使用方是 download 门（通道池扁平名单建连），
+//! 旧链序竞速 chain_fetch 已随推倒删除，普通流量不再有镜像链概念。
 use crate::server::upstream;
 use crate::server::protocol::{self, BoxBody};
 use crate::server::upstream::BROWSER_UA as MIRROR_UA;
 use crate::util::LogFn;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+/// 下载门镜像链归属域：媒体 CDN 四域 + release 资产两域。
+/// release 请求归属 release-assets（302 落点），直击时归属 objects 本身；
+/// 其余域（raw/gist/avatars 等普通流量）无镜像概念，查链一律空。
+const CHAIN_HOSTS: &[&str] = &[
+    "user-images.githubusercontent.com",
+    "private-user-images.githubusercontent.com",
+    "media.githubusercontent.com",
+    "camo.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+];
+
+/// 下载门镜像链：直接查 settings.json 注册表（唯一真源），
+/// 筛出显示开启且未标红的镜像当扁平名单；域不在归属列表 = 空链。
+pub(crate) fn mirror_chain(chain_host: &str) -> Vec<String> {
+    if !CHAIN_HOSTS.contains(&chain_host) {
+        return Vec::new();
+    }
+    crate::settings::worker_mirrors()
+        .iter()
+        .filter(|w| w.on && !w.invalid)
+        .map(|w| w.url.clone())
+        .collect()
+}
+
+/// github.com /releases/download/... → 归属 release-assets（302 落点域）。
+pub(in crate::server::mitm) fn is_release_asset_path(host: &str, path: &str) -> bool {
+    if host != "github.com" {
+        return false;
+    }
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    matches!(
+        (segs.get(2), segs.get(3), segs.get(4)),
+        (Some(&"releases"), Some(&"download"), _)
+            | (Some(&"releases"), Some(&"latest"), Some(&"download"))
+    )
+}
+
+/// 镜像链归属：请求 host → 实际内容 host 的专属链（纯 URL 形状判定）。
+pub(in crate::server::mitm) fn mirror_chain_host<'a>(host: &'a str, path: &'a str) -> &'a str {
+    if is_release_asset_path(host, path) {
+        "release-assets.githubusercontent.com"
+    } else {
+        host
+    }
+}
 
 /// 镜像响应头预算 5s，体流式。
 const MIRROR_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
-/// 硬镜像链限前 5 家（大文件域不限）。
-const MIRROR_CHAIN_CAP: usize = 5;
-
-/// 通道记账键的直连腿类型（mod.rs 组装直连腿注入 chain_fetch）。
-pub(in crate::server::mitm) type DirectLeg<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<hyper::Response<BoxBody>, String>> + Send + 'a>,
->;
-
-/// 直连候选在候选名单里的标识（仅作身份比较与日志）。
-fn direct_key(chain_host: &str) -> String {
-    format!("direct/{chain_host}")
-}
-
-/// 硬镜像链限长：大文件域用全链，其余限 5 家。
-pub(in crate::server::mitm) fn mirror_chain_cap(host: &str) -> Option<usize> {
-    (!crate::pool::route::is_big_file_host(host)).then_some(MIRROR_CHAIN_CAP)
-}
-
-fn walk_order(chain_len: usize, start: usize, limit: usize) -> Vec<usize> {
-    if chain_len == 0 {
-        return Vec::new();
-    }
-    (0..chain_len)
-        .map(|i| (start + i) % chain_len)
-        .take(limit)
-        .collect()
-}
 
 /// 非 3xx、非 HTML；带 Range 必须 206，304 放行。
 pub(in crate::server::mitm) fn validate_mirror_response(
@@ -188,141 +203,6 @@ pub(in crate::server::mitm) async fn mirror_do(
     Ok(hyper::Response::from_parts(parts, body))
 }
 
-/// 镜像链 + 直连链尾兜底的单流链路（普通流量）：链序起轮逐家试，
-/// 直连候选若被限长窗口错过则追加为最后一棒；全部耗尽置链上熔断。
-/// 剥身份头；206 刀口不符按该家失败换下一家。
-pub(in crate::server::mitm) async fn chain_fetch(
-    log: &LogFn,
-    out: &hyper::Request<BoxBody>,
-    host: &str,
-    direct: DirectLeg<'_>,
-) -> Result<hyper::Response<BoxBody>, String> {
-    let orig_url = format!(
-        "https://{host}{}",
-        out.uri()
-            .path_and_query()
-            .map(|p| p.as_str().to_string())
-            .unwrap_or_default()
-    );
-    let path = path_of(out.uri());
-    // release 附件走专属链；URL 仍用原 host。
-    let chain_host = crate::pool::route::mirror_chain_host(host, &path);
-    if chain_host != host && quiet::first_time("chain", host) {
-        (log)(&format!(
-            "[镜像] {host}{path} 归属链 {chain_host}（不用 {host} 自己的链）"
-        ));
-    }
-    let range = out.headers().get("range").and_then(|v| v.to_str().ok());
-    let cond = out
-        .headers()
-        .get("if-none-match")
-        .or_else(|| out.headers().get("if-modified-since"))
-        .and_then(|v| v.to_str().ok());
-    if let Some(r) = range.filter(|_| quiet::first_time("range", host)) {
-        (log)(&format!("[镜像] {host}{path} 客户端 Range: {r}"));
-    }
-    if let Some(c) = cond {
-        (log)(&format!("[镜像] {host}{path} 客户端条件请求: {c}"));
-    }
-    // 下载全走镜像(含带 token/签名 URL)；镜像请求不携带身份头。
-    let chain = crate::pool::mirror_chain(&chain_host);
-    // 熔断只拦有镜像候选的请求：零镜像时直连独走。
-    if !chain.is_empty() && crate::pool::MIRROR_BREAKER.open(&chain_host) {
-        return Err(format!("{host} 镜像链熔断中(60s 内快速失败)"));
-    }
-    let dkey = direct_key(&chain_host);
-    let mut candidates: Vec<String> = chain.clone();
-    candidates.push(dkey.clone());
-    let limit = mirror_chain_cap(&chain_host)
-        .unwrap_or(candidates.len())
-        .min(candidates.len());
-    let mut order = walk_order(candidates.len(), 0, limit);
-    // 限长窗口没轮到直连时追加为最后一棒。
-    let direct_idx = candidates.len() - 1;
-    if !order.contains(&direct_idx) {
-        order.push(direct_idx);
-    }
-    let mut direct = direct;
-    for i in order {
-        let m = candidates[i].as_str();
-        // 直连候选：拨号/游标/连接池包装在 fetch future 内(mod.rs 组装)。
-        if m == dkey {
-            let t0 = Instant::now();
-            match direct.as_mut().await {
-                Ok(mut resp) => {
-                    resp.extensions_mut().insert("direct");
-                    (log)(&format!(
-                        "[直连] {host}{path} 链尾兜底({}ms)",
-                        t0.elapsed().as_millis()
-                    ));
-                    crate::pool::MIRROR_BREAKER.clear(&chain_host);
-                    return Ok(resp);
-                }
-                Err(e) => {
-                    (log)(&format!(
-                        "[直连] {host}{path} 失败({e}, {}ms), 链内下一个",
-                        t0.elapsed().as_millis()
-                    ));
-                    continue;
-                }
-            }
-        }
-        let req = match mirror_request(out, m, &orig_url) {
-            Ok(r) => r,
-            Err(e) => {
-                (log)(&format!("[镜像] {host} {m} 请求构造失败({e}), 链内下一个"));
-                continue;
-            }
-        };
-        let t0 = Instant::now();
-        // 请求的 Range 先抽出（mirror_do 会拿走 req）供 206 刀口校验。
-        let req_range = req
-            .headers()
-            .get("range")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        match mirror_do(req, m, log).await {
-            Ok(resp) => {
-                // 单流 206 刀口校验：错位回包按该家失败处理。
-                if let Some(e) = stream_start_mismatch(req_range.as_deref(), &resp) {
-                    (log)(&format!(
-                        "[镜像] {host}{path} {m} 刀口不符({e}), 链内下一个"
-                    ));
-                    continue;
-                }
-                // 仅首次用这家/换链/头过慢(>800ms)时记日志。
-                let first = quiet::first_time("mirror", m);
-                let rotated = quiet::mirror_rotated(&chain_host, m);
-                let ms = t0.elapsed().as_millis();
-                if first || rotated || ms > 800 {
-                    (log)(&format!(
-                        "[镜像] {host}{path} via {m} (链位 {}/{len}, 头 {ms}ms)",
-                        i + 1,
-                        len = chain.len(),
-                    ));
-                }
-                crate::pool::MIRROR_BREAKER.clear(&chain_host);
-                let (mut parts, body) = resp.into_parts();
-                parts.extensions.insert("mirror");
-                return Ok(hyper::Response::from_parts(
-                    parts,
-                    body,
-                ));
-            }
-            Err(e) => {
-                (log)(&format!(
-                    "[镜像] {host} {m} 失败({e}, {}ms), 链内下一个",
-                    t0.elapsed().as_millis()
-                ));
-            }
-        }
-    }
-    // 纯直连耗尽(零镜像)不给链上熔断。
-    if !chain.is_empty() {
-        crate::pool::MIRROR_BREAKER.set(&chain_host);
-    }
-    Err(format!("{host} 镜像链全灭({chain_host} 候选 {limit} 个)"))
-}
 
 /// 镜像 URL：剥身份头、注入镜像 UA；占位符 {mirror}/{url}/{url_enc}/{owner}/{repo}/{ref}/{path}，无模板走前缀拼接。
 fn mirror_url(mirror: &str, orig_url: &str) -> String {

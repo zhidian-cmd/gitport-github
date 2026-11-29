@@ -54,3 +54,101 @@ fn release_download_path_shape_not_too_loose() {
     assert!(!is_download_class("github.com", "/o/r/releases/tag/v1"));
     assert!(!is_download_class("api.github.com", "/repos/o/r/releases/assets/1"));
 }
+
+/// 续传 Range 值：绝对起点 = 原起点 + 已交付；终点沿用原区间（无则开区间）。
+#[test]
+fn continuation_range_math() {
+    assert_eq!(
+        continuation_range(1000, 500, Some(9999)).unwrap(),
+        "bytes=1500-9999"
+    );
+    assert_eq!(continuation_range(0, 65536, None).unwrap(), "bytes=65536-");
+    assert_eq!(continuation_range(0, 0, Some(9)).unwrap(), "bytes=0-9");
+    assert!(continuation_range(0, 100, Some(99)).is_err(), "已交付越界必须拒绝");
+}
+
+/// Range 请求头解析：闭区间/开区间收，后缀与多段范围拒收（不包看门狗）。
+#[test]
+fn request_range_parse() {
+    assert_eq!(parse_range("bytes=0-99"), Some((0, Some(99))));
+    assert_eq!(parse_range("bytes=100-"), Some((100, None)));
+    assert_eq!(parse_range("bytes=0-"), Some((0, None)));
+    assert_eq!(parse_range("bytes=-500"), None, "后缀范围不认识");
+    assert_eq!(parse_range("bytes=0-9,20-29"), None, "多段范围不认识");
+    assert_eq!(parse_range("items=0-9"), None);
+}
+
+/// Content-Range 解析：常规/星号总长/未知终点。
+#[test]
+fn content_range_parse() {
+    assert_eq!(
+        parse_content_range("bytes 100-999/8000"),
+        Some((Some(100), Some(999), Some(8000)))
+    );
+    assert_eq!(
+        parse_content_range("bytes 0-9/*"),
+        Some((Some(0), Some(9), None))
+    );
+    assert_eq!(
+        parse_content_range("bytes */8000"),
+        Some((None, None, Some(8000)))
+    );
+    assert_eq!(parse_content_range("nope"), None);
+}
+
+/// 续传响应对齐校验：起点错/终点错/总长错各拦一处，全对放行。
+#[test]
+fn content_range_alignment() {
+    let mut hm = http::HeaderMap::new();
+    hm.insert(
+        "content-range",
+        http::HeaderValue::from_static("bytes 1500-9999/10000"),
+    );
+    assert!(content_range_mismatch(&hm, 1500, Some(9999), Some(10000)).is_none());
+    assert!(content_range_mismatch(&hm, 1600, Some(9999), Some(10000)).is_some(), "起点不符必须拦");
+    assert!(
+        content_range_mismatch(&hm, 1500, Some(8888), Some(10000)).is_some(),
+        "终点不符必须拦"
+    );
+    assert!(
+        content_range_mismatch(&hm, 1500, Some(9999), Some(9999)).is_some(),
+        "总长不符必须拦"
+    );
+    // 无 Content-Range：不在此拦（起点对齐由刀口校验兜住）。
+    let empty = http::HeaderMap::new();
+    assert!(content_range_mismatch(&empty, 1500, None, None).is_none());
+}
+
+/// 静默定时器自唤醒：冻结到点 fired；数据到达前移 deadline 后重新计时不误触发。
+/// 这是救援在真冻结（底层 body 不再唤醒 waker）时仍能触发的关键保证。
+#[tokio::test]
+async fn quiet_timer_fires_on_freeze_and_resets_on_data() {
+    use std::task::Context;
+    let waker = futures_util::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let threshold = Duration::from_millis(60);
+
+    let mut timer = QuietTimer::new();
+    let mut last_data = Instant::now();
+
+    // 刚挂表 / 短暂静默：都未到点
+    assert!(!timer.poll(&mut cx, last_data, threshold));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(!timer.poll(&mut cx, last_data, threshold));
+
+    // 静默满阈值：到点自唤醒 fired（无需外部事件）
+    tokio::time::sleep(threshold).await;
+    assert!(
+        timer.poll(&mut cx, last_data, threshold),
+        "静默满阈值必须 fired"
+    );
+
+    // 数据到达：last_data 前移 → deadline 重建 → 重新计时，健康流不误触发
+    last_data = Instant::now();
+    assert!(
+        !timer.poll(&mut cx, last_data, threshold),
+        "数据到达后必须重置静默计时"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(!timer.poll(&mut cx, last_data, threshold));
+}

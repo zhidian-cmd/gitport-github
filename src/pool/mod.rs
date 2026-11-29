@@ -13,30 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// 路由表文件名：ips 节点 + hosts 行 + 镜像链，手改入口。
+/// 路由表文件名：ips 节点实测数据，手改入口。
 const ROUTES_FILE: &str = "routes.json";
 
 const SEEDS_JSON: &str = include_str!("seeds.json");
-
-pub const CONTENT_HOSTS: &[&str] = &[
-    "raw.githubusercontent.com",
-    "gist.githubusercontent.com",
-    "avatars.githubusercontent.com",
-    "user-images.githubusercontent.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-    "media.githubusercontent.com",
-];
-
-/// 媒体救援链为保留键（图片/视频各一链）：直连切片 5s 未完换镜像续传，加载/落盘单独处理。
-pub const MEDIA_IMAGE_CHAIN: &str = "图片";
-pub const MEDIA_VIDEO_CHAIN: &str = "视频";
-pub const MEDIA_CHAINS: &[&str] = &[MEDIA_IMAGE_CHAIN, MEDIA_VIDEO_CHAIN];
-
-/// 镜像链键白名单 = 内容域 host + 媒体救援保留键。
-fn is_chain_key(key: &str) -> bool {
-    CONTENT_HOSTS.contains(&key) || MEDIA_CHAINS.contains(&key)
-}
 
 /// 种子用途：全新安装引导、给已有表补节点/边（不新建 hosts 行）。
 fn seed_db() -> TopoDoc {
@@ -51,10 +31,6 @@ const SERIAL_MAX_IPS: usize = 512;
 struct SerialTab {
     /// TCP 死亡退避 60→300→1800s，拨号成功清除。
     dead: HashMap<String, (Instant, u32)>,
-    /// 小文件/媒体链：1 host 1 条（含保留键）。
-    mirrors: HashMap<String, Vec<String>>,
-    /// 大文件域单链：所有 big host 共用一条。
-    big_mirrors: Vec<String>,
     /// 串发路由（会话域+其他低频域）各一个游标；内容域不记；表序冻结不随游标重排。
     cursor: HashMap<String, String>,
 }
@@ -70,14 +46,10 @@ static SERIAL: Mutex<Option<SerialTab>> = Mutex::new(None);
 static SERIAL_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SERIAL_LOG: Mutex<Option<LogFn>> = Mutex::new(None);
 
-/// 路由表文档 v2：ips + hosts，测速值在 ips 节点条目内。
+/// 路由表文档：ips 实测数据；路由键与分类硬编码在 route.rs，镜像链在注册表。
 #[derive(Default)]
 struct TopoDoc {
-    hosts: Vec<route::HostSpec>,
     ips: Vec<route::IpSpec>,
-    chains: HashMap<String, Vec<String>>,
-    /// 大文件域单链（所有 big host 共用一条）。
-    big: Vec<String>,
 }
 
 /// 容错解析：坏段只丢该段；salvaged = 有段被丢弃，调用方备份原文件。
@@ -85,10 +57,9 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
     let root: serde_json::Value = serde_json::from_str(raw).ok()?;
     let obj = root.as_object()?;
     let mut doc = TopoDoc::default();
-    let mut small = HashMap::new();
     let mut salvaged = false;
 
-    // v2 格式：ips + hosts。
+    // v2 格式：ips（hosts 段已死：路由键硬编码，旧段忽略）。
     if let Some(ips) = obj.get("ips") {
         match serde_json::from_value::<Vec<route::IpSpec>>(ips.clone()) {
             Ok(v) => doc.ips = v,
@@ -100,125 +71,16 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
             }
         }
     }
-    if let Some(serde_json::Value::Object(map)) = obj.get("hosts") {
-        for (key, body) in map {
-            let mut v = body.clone();
-            match v.as_object_mut() {
-                Some(o) => {
-                    o.insert(
-                        "key".to_string(),
-                        serde_json::Value::String(key.to_string()),
-                    );
-                }
-                None => {
-                    salvaged = true;
-                    if let Some(l) = log {
-                        l(&format!("[串发] routes.json hosts[{key}] 写坏, 该行丢弃"));
-                    }
-                    continue;
-                }
-            }
-            match serde_json::from_value::<route::HostSpec>(v) {
-                Ok(s) => doc.hosts.push(s),
-                Err(e) => {
-                    salvaged = true;
-                    if let Some(l) = log {
-                        l(&format!(
-                            "[串发] routes.json hosts[{key}] 写坏({e}), 该行丢弃"
-                        ));
-                    }
-                }
-            }
-        }
-    }
 
-    for (k, v) in obj {
-        if !k.starts_with("mirrors") {
-            continue;
-        }
-        // 大文件单链：列表；旧 per-host map 原地合并。
-        if k == "mirrors_big" {
-            match v {
-                serde_json::Value::Array(list) => {
-                    for u in list {
-                        if let Ok(s) = serde_json::from_value::<String>(u.clone()) {
-                            if s.starts_with("https://")
-                                && !s.contains(' ')
-                                && !doc.big.contains(&s)
-                            {
-                                doc.big.push(s);
-                            }
-                        }
-                    }
-                }
-                serde_json::Value::Object(m) => {
-                    // 旧 per-host map 按域名序去重合并成一条链。
-                    let mut keys: Vec<String> = m.keys().cloned().collect();
-                    keys.sort();
-                    for h in keys {
-                        let Some(chain) = m.get(&h) else { continue };
-                        if let Ok(c) = serde_json::from_value::<Vec<String>>(chain.clone()) {
-                            for s in c {
-                                if s.starts_with("https://")
-                                    && !s.contains(' ')
-                                    && !doc.big.contains(&s)
-                                {
-                                    doc.big.push(s);
-                                }
-                            }
-                        }
-                    }
-                    if !m.is_empty() {
-                        if let Some(l) = log {
-                            l("[串发] routes.json mirrors_big 是旧 per-host 字典, 已按域名序合并为单链");
-                        }
-                    }
-                }
-                _ => {
-                    salvaged = true;
-                    if let Some(l) = log {
-                        l("[串发] routes.json mirrors_big 写坏, 该段丢弃");
-                    }
-                }
-            }
-            continue;
-        }
-        let Some(m) = v.as_object() else {
-            salvaged = true;
+    // mirrors*（含裸 mirrors/mirrors_big/mirrors_small）全是旧格式残留：
+    // 镜像唯一真源是 settings.workerMirrors 注册表，一律停读。
+    for k in obj.keys() {
+        if k.starts_with("mirrors") {
             if let Some(l) = log {
-                l(&format!(
-                    "[串发] routes.json {k} 段不是对象, 该段丢弃(镜像链按注册表重建)"
-                ));
-            }
-            continue;
-        };
-        let slot = match k.as_str() {
-            "mirrors_small" => &mut small,
-            // 裸 mirrors 旧字典及未知 mirrors* 键已停读。
-            other => {
-                if let Some(l) = log {
-                    l(&format!("[串发] routes.json {other} 段已停读(旧格式), 该段忽略"));
-                }
-                continue;
-            }
-        };
-        for (host, chain) in m {
-            match serde_json::from_value::<Vec<String>>(chain.clone()) {
-                Ok(c) => {
-                    slot.insert(host.clone(), c);
-                }
-                Err(e) => {
-                    salvaged = true;
-                    if let Some(l) = log {
-                        l(&format!(
-                            "[串发] routes.json 镜像链 {host} 写坏({e}), 该链丢弃"
-                        ));
-                    }
-                }
+                l(&format!("[串发] routes.json {k} 段已停读(旧格式), 镜像按注册表重建"));
             }
         }
     }
-    doc.chains = small;
     // 测速值兼容：顶层旧键 {ip: ms} 迁移到节点标量（IpSpec.latency）；新布局自带节点标量。
     if let Some(serde_json::Value::Object(map)) = obj.get("latency") {
         for spec in &mut doc.ips {
@@ -231,7 +93,7 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
     Some((doc, salvaged))
 }
 
-/// 落盘：ips 在前、hosts 只写特殊行。镜像链只活在 settings.json 注册表，不再写 routes.json。
+/// 落盘：只写 ips 实测数据。路由键/分类硬编码，镜像链只活在 settings.json 注册表。
 fn encode_routes() -> String {
     let mut parts: Vec<String> = Vec::new();
 
@@ -256,47 +118,7 @@ fn encode_routes() -> String {
         .collect();
     parts.push(format!("  \"ips\": [\n{}\n  ]", nodes.join(",\n")));
 
-    // hosts 只落特殊属性/无节点的键；全默认判定含 session/big。
-    let served: std::collections::HashSet<&str> = snapshot
-        .iter()
-        .flat_map(|n| n.hosts.iter().map(|s| s.as_str()))
-        .collect();
-    let rows: Vec<String> = route::hosts_snapshot()
-        .iter()
-        .filter(|r| {
-            let plain = !r.flags.direct
-                && !r.flags.content
-                && !r.flags.session
-                && !r.flags.big
-                && r.fallback == route::Fallback::Dns;
-            !(plain && served.contains(r.key.as_str()))
-        })
-        .map(|r| {
-            let mut fields: Vec<String> = Vec::new();
-            if r.flags.direct {
-                fields.push("\"action\": \"direct\"".to_string());
-            }
-            if r.flags.content {
-                fields.push("\"content\": true".to_string());
-            }
-            if r.flags.session {
-                fields.push("\"session\": true".to_string());
-            }
-            if r.flags.big {
-                fields.push("\"big\": true".to_string());
-            }
-            if r.fallback == route::Fallback::MirrorDns {
-                fields.push("\"fallback\": \"mirror\"".to_string());
-            }
-            if fields.is_empty() {
-                format!("    {}: {{}}", json_of(&r.key))
-            } else {
-                format!("    {}: {{{}}}", json_of(&r.key), fields.join(", "))
-            }
-        })
-        .collect();
-    // hosts 表压成一行。
-    parts.push(format!("  \"hosts\": {{{}}}", rows.join(", ")));
+    // 路由键与分类硬编码在 route.rs，routes.json 只落 ips 实测数据。
 
     format!("{{\n{}\n}}\n", parts.join(",\n"))
 }
@@ -358,46 +180,28 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     let seeds = seed_db();
     let mut doc = match parsed {
         Some((mut d, _)) => {
-            // 无 ips/hosts 路由行（旧格式或残缺）：路由行按种子重建，保留镜像链/测速值。
-            if d.hosts.is_empty() && d.ips.is_empty() {
+            // 无 ips 节点（旧格式或残缺）：节点按种子重建。
+            if d.ips.is_empty() {
                 if let Some(l) = log.as_ref() {
-                    l("[串发] routes.json 无 ips/hosts 路由行(旧格式或残缺), 路由行按种子重建");
+                    l("[串发] routes.json 无 ips 节点(旧格式或残缺), 节点按种子重建");
                 }
                 if std::fs::copy(&path, path.with_extension("json.bak")).is_ok() {
                     if let Some(l) = log.as_ref() {
                         l("[串发] routes.json 原文件已备份为 routes.json.bak");
                     }
                 }
-                d.hosts = seeds.hosts.clone();
                 d.ips = seeds.ips.clone();
             }
             d
         }
         None => TopoDoc {
-            hosts: seeds.hosts.clone(),
             ips: seeds.ips.clone(),
-            chains: seeds.chains.clone(),
-            big: Vec::new(),
         },
     };
     topup_from_seeds(&mut doc, &seeds, log.as_ref());
-    fill_hosts_from_nodes(&mut doc);
 
-    let mut dropped = 0usize;
-    let mut rows = Vec::with_capacity(doc.hosts.len());
-    for spec in doc.hosts.into_iter() {
-        let key = spec.key.clone();
-        match route::RouteRow::new(spec) {
-            Ok(row) => rows.push(row),
-            Err(e) => {
-                dropped += 1;
-                if let Some(l) = log.as_ref() {
-                    l(&format!("[串发] hosts[{key}] 丢弃: {e}"));
-                }
-            }
-        }
-    }
     let mut nodes = Vec::with_capacity(doc.ips.len());
+    let mut dropped = 0usize;
     for spec in doc.ips.into_iter() {
         let ip = spec.ip.clone();
         match build_node(spec) {
@@ -414,12 +218,10 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     if dropped > 0 && !path.with_extension("json.bak").exists() {
         let _ = std::fs::copy(&path, path.with_extension("json.bak"));
     }
-    route::install(rows, nodes);
+    route::install(nodes);
 
     let mut tab = SerialTab {
         dead: HashMap::new(),
-        mirrors: HashMap::new(),
-        big_mirrors: doc.big,
         cursor: HashMap::new(),
     };
     // 游标圈预写空记号，settings.last_ip 非空值覆盖（表外键丢弃）。
@@ -431,75 +233,7 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
             tab.cursor.insert(key.clone(), ip.clone());
         }
     }
-    for (host, chain) in doc.chains {
-        if !is_chain_key(&host) {
-            if let Some(l) = log.as_ref() {
-                l(&format!(
-                    "[串发] routes.json 镜像链 {host} 不在支持列表, 已丢弃(其余链保留)"
-                ));
-            }
-            continue;
-        }
-        // 不设白名单：自部署镜像可用，坏镜像运行期自然沉底。
-        let vc: Vec<String> = chain
-            .into_iter()
-            .filter(|m| m.starts_with("https://") && !m.contains(' '))
-            .collect();
-        if vc.is_empty() {
-            continue;
-        }
-        if route::is_big_file_host(&host) {
-            // big host 链放错字典：合并进大文件单链，不丢弃。
-            for u in vc {
-                if !tab.big_mirrors.contains(&u) {
-                    tab.big_mirrors.push(u);
-                }
-            }
-        } else {
-            tab.mirrors.insert(host, vc);
-        }
-    }
-    // 手改/收编镜像进注册表（幂等）。
-    {
-        let mut registry = crate::settings::worker_mirrors();
-        let mut adopted = false;
-        // host 排序仅为确定性。
-        let mut hosts: Vec<&String> = tab.mirrors.keys().collect();
-        hosts.sort();
-        for h in hosts {
-            for u in &tab.mirrors[h] {
-                if registry.iter().any(|w| w.url == *u) {
-                    continue;
-                }
-                registry.push(crate::settings::WorkerMirror {
-                    url: u.clone(),
-                    on: true,
-                    template: String::new(),
-                    invalid: false,
-                });
-                adopted = true;
-            }
-        }
-        // 手改的 big 镜像收编注册表。
-        for u in &tab.big_mirrors {
-            if registry.iter().any(|w| w.url == *u) {
-                continue;
-            }
-            registry.push(crate::settings::WorkerMirror {
-                url: u.clone(),
-                on: true,
-                template: String::new(),
-                invalid: false,
-            });
-            adopted = true;
-        }
-        if adopted {
-            crate::settings::save_worker_mirrors(registry);
-        }
-    }
     *lock(&SERIAL) = Some(tab);
-    // 注册表对齐只动内存，启动不写盘。
-    sync_custom_mirrors(&[]);
     // 仅文件不存在（全新安装）时生成一次；之后启动不重写。
     if raw.is_none() {
         write_routes_file(&path);
@@ -542,44 +276,12 @@ fn build_node(spec: route::IpSpec) -> Result<route::IpNode, String> {
 #[cfg(test)]
 pub(crate) fn install_seed_routes() {
     let seeds = seed_db();
-    let rows: Vec<route::RouteRow> = seeds
-        .hosts
-        .iter()
-        .filter_map(|s| route::RouteRow::new(s.clone()).ok())
-        .collect();
     let nodes: Vec<route::IpNode> = seeds
         .ips
         .iter()
         .filter_map(|s| build_node(s.clone()).ok())
         .collect();
-    route::install(rows, nodes);
-}
-
-/// 种子只补已有表的节点/边，不新建 hosts 行；节点 hosts 中未写的键按默认补行（落盘省略）。
-fn fill_hosts_from_nodes(doc: &mut TopoDoc) {
-    for spec in &doc.ips {
-        for h in &spec.hosts {
-            let key = h.trim();
-            if key.is_empty() || doc.hosts.iter().any(|x| x.key == key) {
-                continue;
-            }
-            // 通配键继承父域标志（*.github.com 继承 github.com 的 session）。
-            let inherited = key
-                .strip_prefix("*.")
-                .and_then(|bare| doc.hosts.iter().find(|x| x.key == bare));
-            let (session, content, fallback) = match inherited {
-                Some(p) => (p.session, p.content, p.fallback.clone()),
-                None => Default::default(),
-            };
-            doc.hosts.push(route::HostSpec {
-                key: key.to_string(),
-                session,
-                content,
-                fallback,
-                ..Default::default()
-            });
-        }
-    }
+    route::install(nodes);
 }
 
 fn topup_from_seeds(doc: &mut TopoDoc, seeds: &TopoDoc, log: Option<&LogFn>) {
@@ -608,7 +310,7 @@ fn topup_from_seeds(doc: &mut TopoDoc, seeds: &TopoDoc, log: Option<&LogFn>) {
                 if seed_node
                     .hosts
                     .iter()
-                    .any(|k| doc.hosts.iter().any(|h| &h.key == k))
+                    .any(|k| route::is_route_key(k.trim()))
                 {
                     doc.ips.push(seed_node.clone());
                     added += 1;
@@ -628,9 +330,6 @@ pub fn cursor_note(host: &str, ip: &str, ok: bool) {
     let Some(row) = route::route_for(host) else {
         return;
     };
-    if row.flags.direct {
-        return;
-    }
     let key = row.key.clone();
     let track = !row.flags.content;
     let Some(circle) = route::dial_targets(host) else {
@@ -823,9 +522,6 @@ pub async fn serial_dial_skip(
     let Some(row) = route::route_for(host) else {
         return Err(format!("域名不在路由表({host})"));
     };
-    if row.flags.direct {
-        return Err(format!("直连域不进拨号({host})"));
-    }
     let key = row.key.clone();
     // 与 cursor_note 同闸：内容域不记游标，退回串发也不写孤儿游标。
     let track = !row.flags.content;
@@ -970,19 +666,11 @@ pub async fn serial_dial_skip(
              {dead_skipped} 个死亡冷却, {slow_skipped} 个慢冷却"
         ));
     }
-    // 绕表全灭：无镜像兜底才冷却。
-    let has_mirror = !mirror_chain(host).is_empty();
-    if !has_mirror {
-        SERIAL_COOL.set(host);
-    }
+    // 绕表全灭：冷却 30s 快速失败（镜像只归下载门，普通流量无镜像兜底）。
+    SERIAL_COOL.set(host);
     if let Some(log) = log {
-        let tail = if has_mirror {
-            "不冷却(有镜像兜底)".to_string()
-        } else {
-            "无镜像兜底, 冷却 30s 快速失败".to_string()
-        };
         log(&format!(
-            "[串发] {host} [{key}] 全灭({tried} 试 / {dead_skipped} 冷却中, 累计 {:?}), {tail}",
+            "[串发] {host} [{key}] 全灭({tried} 试 / {dead_skipped} 冷却中, 累计 {:?}), 冷却 30s 快速失败",
             last_err.as_deref().unwrap_or("未知")
         ));
     }
@@ -1306,88 +994,8 @@ pub fn report_failure(up: &crate::server::upstream::H2Upstream, host: &str, fres
     }
 }
 
-/// 单链对齐（幂等）：已有成员位置不动，缺的追加链尾，停用的摘除。
-fn align_chain(chain: &mut Vec<String>, en: &[String], dis: &[String]) -> bool {
-    let mut changed = false;
-    for u in dis {
-        if chain.iter().any(|m| m == u) {
-            chain.retain(|m| m != u);
-            changed = true;
-        }
-    }
-    for u in en {
-        if !chain.iter().any(|m| m == u) {
-            chain.push(u.clone());
-            changed = true;
-        }
-    }
-    changed
-}
-
-/// 小文件/媒体链 per-host 对齐：全量保留注册表镜像、仅摘已删除地址。
-pub fn align_custom_mirrors(
-    mirrors: &mut HashMap<String, Vec<String>>,
-    enabled: &[String],
-    disabled: &[String],
-) -> bool {
-    let mut changed = false;
-    for chain in mirrors.values_mut() {
-        if align_chain(chain, enabled, disabled) {
-            changed = true;
-        }
-    }
-    changed
-}
-
-/// 按注册表对齐运行时的内存镜像链（幂等）：开关只管大文件单链，小文件链全留仅摘已删。
-/// 不写 routes.json——镜像的持久化唯一来源是 settings.json 的 workerMirrors。
-pub fn sync_custom_mirrors(removed: &[String]) {
-    let registry = crate::settings::worker_mirrors();
-    // 探测标红（invalid）的条目不进链。
-    let enabled: Vec<String> = registry
-        .iter()
-        .filter(|w| w.on && !w.invalid)
-        .map(|w| w.url.clone())
-        .collect();
-    let mut disabled: Vec<String> = registry
-        .iter()
-        .filter(|w| !w.on)
-        .map(|w| w.url.clone())
-        .collect();
-    disabled.extend(removed.iter().cloned());
-    let all: Vec<String> = registry.iter().map(|w| w.url.clone()).collect();
-    let mut g = lock(&SERIAL);
-    let tab = match g.as_mut() {
-        Some(t) => t,
-        None => return,
-    };
-    // 链全空时先建键；大文件域已单链化，不占 per-host 键位。
-    if !all.is_empty() {
-        for h in CONTENT_HOSTS.iter().copied().chain(MEDIA_CHAINS.iter().copied()) {
-            if route::is_big_file_host(h) {
-                continue;
-            }
-            tab.mirrors.entry(h.to_string()).or_default();
-        }
-    }
-    let _ = align_custom_mirrors(&mut tab.mirrors, &all, removed);
-    // 大文件单链：启用者进链、停用者摘除。
-    let _ = align_chain(&mut tab.big_mirrors, &enabled, &disabled);
-    // 建键但未启用镜像的 host 留空链无害（无链=回落语义）。
-}
-
-pub fn mirror_chain(host: &str) -> Vec<String> {
-    let g = lock(&SERIAL);
-    let Some(t) = g.as_ref() else {
-        return Vec::new(); // 池未初始化(单测独立跑 chain_fetch 时)——空链等价"无镜像腿"
-    };
-    // 大文件域单链：所有 big host 共用一条。
-    if route::is_big_file_host(host) {
-        return t.big_mirrors.clone();
-    }
-    t.mirrors.get(host).cloned().unwrap_or_default()
-}
-
+// 下载门镜像链已整体挪到 download/crew.rs：镜像与串发表（IP 通道退避/游标）
+// 无关，crew::mirror_chain 直接查 settings.json 注册表，不走内存中转。
 
 /// 熔断：按 host 记账，过期惰性清除，硬顶防沉淀。
 pub struct Breaker {
@@ -1437,9 +1045,6 @@ impl Breaker {
         self.lock().remove(host);
     }
 }
-
-/// 镜像链全灭熔断 60s。
-pub static MIRROR_BREAKER: Breaker = Breaker::new(60);
 
 #[cfg(test)]
 #[path = "../tests/pool/dial_crew_tests.rs"]

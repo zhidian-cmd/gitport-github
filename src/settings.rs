@@ -1440,17 +1440,17 @@ pub fn worker_mirrors() -> Vec<WorkerMirror> {
     state().worker_mirrors.lock().unwrap().clone()
 }
 
-/// 收编保存：只落盘注册表，顺序按调用方。
+/// 测试专用整表覆盖（隔离用）：生产走 set_worker_mirrors（校验+差集+探测）。
+#[cfg(test)]
 pub fn save_worker_mirrors(list: Vec<WorkerMirror>) {
     *state().worker_mirrors.lock().unwrap() = list;
     save_logged();
 }
 
-/// 整表保存：校验并求差集，返回 (enabled, removed, added)，added 触发探测。
-pub fn set_worker_mirrors(
-    list: Vec<WorkerMirror>,
-) -> Result<(Vec<String>, Vec<String>, Vec<String>), String> {
-    // 读旧表/算差集/写新表须同一把锁；写完先放锁再 save()，避免自锁。
+/// 整表保存：校验并落盘，返回新增地址（调用方触发用法探测）。
+/// 链清单由 download 直查注册表，不再需要差集。
+pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<String>, String> {
+    // 读旧表/写新表须同一把锁；写完先放锁再 save()，避免自锁。
     let mut norm: Vec<WorkerMirror> = Vec::new();
     let (result, old_snapshot) = {
         let mut guard = state().worker_mirrors.lock().unwrap();
@@ -1479,23 +1479,13 @@ pub fn set_worker_mirrors(
                 invalid: w.invalid || old_bad,
             });
         }
-        let removed: Vec<String> = old_snapshot
-            .iter()
-            .map(|w| w.url.clone())
-            .filter(|u| !norm.iter().any(|n| n.url == *u))
-            .collect();
         let added: Vec<String> = norm
             .iter()
             .map(|w| w.url.clone())
             .filter(|u| !old_snapshot.iter().any(|o| o.url == *u))
             .collect();
-        let enabled: Vec<String> = norm
-            .iter()
-            .filter(|w| w.on)
-            .map(|w| w.url.clone())
-            .collect();
         *guard = norm;
-        ((enabled, removed, added), old_snapshot)
+        (added, old_snapshot)
     };
     if let Err(e) = save() {
         // 落盘失败回滚内存，与 set_flag 同语义。

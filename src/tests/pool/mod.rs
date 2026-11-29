@@ -1,6 +1,7 @@
 // TEST_LOCK 跨 await 独占全局路由表/连接池（测试用 current_thread runtime）。
 #![allow(clippy::await_holding_lock)]
 use super::*;
+use crate::server::mitm::download::crew;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -18,11 +19,9 @@ fn tmpdir() -> PathBuf {
     d
 }
 
-/// 生产路径：settings 只存注册表，存完由调用方用 removed 触发链对齐。
+/// 生产路径：settings 只存注册表；download 建链直查，无需推送。
 fn apply_worker_mirrors(list: Vec<crate::settings::WorkerMirror>) -> Result<(), String> {
-    let (_, removed, _) = crate::settings::set_worker_mirrors(list)?;
-    sync_custom_mirrors(&removed);
-    Ok(())
+    crate::settings::set_worker_mirrors(list).map(|_| ())
 }
 
 /// 当前路由键下的候选 IP 序列（便捷断言用）。
@@ -48,12 +47,6 @@ fn breakers_open_set_clear_by_host() {
     );
     SERIAL_COOL.clear(raw);
     assert!(!SERIAL_COOL.open(raw));
-
-    assert!(!MIRROR_BREAKER.open(camo));
-    MIRROR_BREAKER.set(camo);
-    assert!(MIRROR_BREAKER.open(camo));
-    MIRROR_BREAKER.clear(camo);
-    assert!(!MIRROR_BREAKER.open(camo));
 }
 
 #[test]
@@ -76,7 +69,7 @@ fn breaker_expired_entry_lazily_removed() {
 
 #[test]
 fn bad_route_row_does_not_wipe_table() {
-    // 单行写坏只丢那一行，其余路由与镜像链原样保留；原文件先备份。
+    // 单条写坏只丢那一条，其余节点原样保留；原文件先备份。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     edges::clear_all();
     let dir = tmpdir();
@@ -84,9 +77,11 @@ fn bad_route_row_does_not_wipe_table() {
     std::fs::write(
         dir.join("routes.json"),
         r#"{
-  "ips": [{"ip": "1.2.3.4", "sni": "baidu.com", "hosts": ["github.com"]}],
-  "hosts": {"github.com": {}, "bad.example": {"fallback": "mirror2"}},
-  "mirrors_small": {"raw.githubusercontent.com": ["https://v4.gh-proxy.org"]}
+  "ips": [
+    {"ip": "1.2.3.4", "sni": "baidu.com", "hosts": ["github.com"]},
+    {"ip": "999.9.9.9", "hosts": ["github.com"]},
+    {"ip": "5.6.7.8", "hosts": []}
+  ]
 }"#,
     )
     .unwrap();
@@ -98,18 +93,12 @@ fn bad_route_row_does_not_wipe_table() {
     let ips = target_ips("github.com");
     assert_eq!(ips[0], "1.2.3.4", "用户条目必须在前且不被连坐");
     assert!(ips.len() > 1, "种子应正常补边: {ips:?}");
-    assert!(route::route_for("bad.example").is_none(), "坏行应丢弃");
-    assert_eq!(
-        mirror_chain("raw.githubusercontent.com"),
-        vec!["https://v4.gh-proxy.org".to_string()],
-        "镜像链必须保留"
-    );
     assert!(
         seen.lock()
             .unwrap()
             .iter()
-            .any(|l| l.contains("hosts[bad.example] 丢弃")),
-        "日志应指明坏的是哪行: {:?}",
+            .any(|l| l.contains("ips[999.9.9.9] 丢弃")),
+        "日志应指明坏的是哪条: {:?}",
         seen.lock().unwrap()
     );
     assert!(dir.join("routes.json.bak").exists(), "有行写坏应备份原文件");
@@ -149,7 +138,7 @@ fn old_format_routes_rebuild_from_seeds() {
         seen.lock()
             .unwrap()
             .iter()
-            .any(|l| l.contains("无 ips/hosts 路由行")),
+            .any(|l| l.contains("无 ips 节点")),
         "日志应说清按种子重建: {:?}",
         seen.lock().unwrap()
     );
@@ -170,10 +159,6 @@ fn former_direct_domains_now_pooled() {
         "api.mcp.github.com",
     ] {
         assert!(route::is_managed(host), "{host} 应进代理");
-        assert!(
-            !route::is_mirror_route(host, "GET", "/"),
-            "{host} 应走池（非镜像分流）"
-        );
         assert!(!target_ips(host).is_empty(), "{host} 应有种子补的 IP 边");
     }
     assert!(route::is_managed("github.com"), "普通域名照常进代理");
@@ -189,8 +174,7 @@ fn seed_topup_appends_missing_and_keeps_order() {
     std::fs::write(
         dir.join("routes.json"),
         r#"{
-  "ips": [{"ip": "9.9.9.9", "sni": "baidu.com", "hosts": ["*.githubusercontent.com"]}],
-  "hosts": {"*.githubusercontent.com": {"content": true, "fallback": "mirror"}}
+  "ips": [{"ip": "9.9.9.9", "sni": "baidu.com", "hosts": ["*.githubusercontent.com"]}]
 }"#,
     )
     .unwrap();
@@ -217,13 +201,6 @@ fn seed_topup_appends_missing_and_keeps_order() {
 fn encode_routes_roundtrip() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     edges::clear_all();
-    let rows: Vec<route::RouteRow> = [
-        r#"{"key":"github.com","pac":"github.com"}"#,
-        r#"{"key":"*.githubusercontent.com","pac":"githubusercontent.com","content":true,"fallback":"mirror"}"#,
-    ]
-    .iter()
-    .map(|j| route::RouteRow::new(serde_json::from_str(j).unwrap()).unwrap())
-    .collect();
     let nodes: Vec<route::IpNode> = [
         r#"{"ip":"1.2.3.4","sni":"baidu.com","hosts":["github.com"]}"#,
         r#"{"ip":"5.6.7.8","sni":"baidu.com","hosts":["github.com"]}"#,
@@ -235,12 +212,13 @@ fn encode_routes_roundtrip() {
         build_node(spec).unwrap()
     })
     .collect();
-    route::install(rows, nodes);
+    route::install(nodes);
     route::set_latency("1.2.3.4", 111);
     let b = encode_routes();
-    // 镜像链不再落盘：镜像的持久化唯一来源是 settings.json 注册表。
+    // 镜像链/路由键分类都不落盘：前者唯一来源是 settings.json 注册表，后者硬编码。
+    assert!(!b.contains("\"mirrors\""), "镜像链不再落盘: {b}");
     assert!(!b.contains("\"mirrors_big\""), "大文件链不再落盘: {b}");
-    assert!(!b.contains("\"mirrors_small\""), "小文件链不再落盘: {b}");
+    assert!(!b.contains("\"pac\""), "pac 不再落盘: {b}");
     // 节点条目必须单行
     for line in b.lines() {
         let t = line.trim();
@@ -248,13 +226,15 @@ fn encode_routes_roundtrip() {
             panic!("条目被展开成多行: {line:?}");
         }
     }
-    assert!(!b.contains("\"pac\""), "pac 不再落盘: {b}");
     assert!(
         b.contains("\"latency\": 111"),
         "测速值应以标量挂在节点条目里: {b}"
     );
+    assert!(
+        b.contains("\"hosts\": [\"github.com\"]"),
+        "节点 hosts 数组必须单行: {b}"
+    );
     let (doc, _) = parse_routes_tolerant(&b, None).expect("编码结果应可解析");
-    assert!(doc.big.is_empty(), "不再落盘大文件链");
     assert_eq!(
         doc.ips
             .iter()
@@ -263,53 +243,15 @@ fn encode_routes_roundtrip() {
         Some(111),
         "测速值应可回读"
     );
-    let _row = route::RouteRow::new(
-        serde_json::from_str::<route::HostSpec>(r#"{"key":"github.com"}"#).unwrap(),
-    )
-    .unwrap();
-    // “pac 缺省 = 裸键”的派生行为由 pac_lists_split_direct_and_proxy 钉着。
     let back: serde_json::Value = serde_json::from_str(&b).unwrap();
-    let hosts = back["hosts"].as_object().expect("hosts 应是对象(域名作键)");
-    assert_eq!(
-        hosts.len(),
-        1,
-        "全默认且有节点服务的域名不落盘（由节点 hosts 声明）: {b}"
-    );
-    assert_eq!(hosts["*.githubusercontent.com"]["content"], true);
-    assert_eq!(hosts["*.githubusercontent.com"]["fallback"], "mirror");
     assert!(
-        b.contains("\"hosts\": [\"github.com\"]"),
-        "节点 hosts 数组必须单行: {b}"
+        back.get("hosts").is_none(),
+        "路由键不落盘(硬编码): {b}"
     );
     let ips = back["ips"].as_array().expect("ips 应是数组");
     assert_eq!(ips.len(), 3);
     assert_eq!(ips[1]["ip"], "5.6.7.8");
     assert_eq!(ips[2]["sni"], "");
-}
-
-/// 落盘省略的默认域名读回时从节点 hosts 补齐。
-#[test]
-fn hosts_filled_from_nodes() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut doc = TopoDoc {
-        hosts: vec![route::HostSpec {
-            key: "b.example".to_string(),
-            ..Default::default()
-        }],
-        ips: vec![route::IpSpec {
-            ip: "1.2.3.4".to_string(),
-            hosts: vec!["a.example".to_string(), "b.example".to_string()],
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    fill_hosts_from_nodes(&mut doc);
-    let keys: Vec<&str> = doc.hosts.iter().map(|h| h.key.as_str()).collect();
-    assert_eq!(
-        keys,
-        vec!["b.example", "a.example"],
-        "缺的域名按节点补，已有的不重复"
-    );
 }
 
 #[test]
@@ -343,136 +285,10 @@ fn cursor_park_is_memory_only_and_freezes_order() {
     );
 }
 
+/// 旧 mirrors* 段（裸 mirrors/mirrors_big/mirrors_small）全部停读：
+/// 既不进链也不收编进注册表，镜像唯一来源是 settings.workerMirrors。
 #[test]
-fn custom_mirrors_align() {
-    // 清单对齐：启用的置前（按清单序），停用的移除，其余成员相对顺序不变
-    let mut m: HashMap<String, Vec<String>> = HashMap::new();
-    m.insert(
-        "github.com".into(),
-        vec![
-            "https://pub1".into(),
-            "https://customA".into(),
-            "https://pub2".into(),
-        ],
-    );
-    m.insert(
-        "raw.githubusercontent.com".into(),
-        vec!["https://pub1".into()],
-    );
-    let enabled = vec!["https://customB".to_string(), "https://customA".to_string()];
-    let disabled = vec!["https://customC".to_string()];
-    assert!(align_custom_mirrors(&mut m, &enabled, &disabled));
-    // github.com：链里没有的 customB 追加到链尾；已在链中的成员位置不动
-    assert_eq!(
-        m["github.com"],
-        vec![
-            "https://pub1".to_string(),
-            "https://customA".to_string(),
-            "https://pub2".to_string(),
-            "https://customB".to_string(),
-        ]
-    );
-    // raw：customB、customA 都追加到链尾，customC 本就不在链中无影响
-    assert_eq!(
-        m["raw.githubusercontent.com"],
-        vec![
-            "https://pub1".to_string(),
-            "https://customB".to_string(),
-            "https://customA".to_string()
-        ]
-    );
-    // 幂等：再跑一次无变更
-    assert!(!align_custom_mirrors(&mut m, &enabled, &disabled));
-    // 删除：customB 移出启用清单（进 disabled）→ 从全部链消失；其余不动
-    let enabled2 = vec!["https://customA".to_string()];
-    let disabled2 = vec!["https://customB".to_string(), "https://customC".to_string()];
-    assert!(align_custom_mirrors(&mut m, &enabled2, &disabled2));
-    assert!(!m["github.com"].iter().any(|x| x == "https://customB"));
-    assert_eq!(
-        m["github.com"],
-        vec![
-            "https://pub1".to_string(),
-            "https://customA".to_string(),
-            "https://pub2".to_string(),
-        ]
-    );
-}
-
-#[test]
-fn worker_chain_replace_old_url() {
-    // 换地址：新地址追加链尾，旧地址移除。
-    let mut m: HashMap<String, Vec<String>> = HashMap::new();
-    m.insert(
-        "github.com".into(),
-        vec!["https://old.worker".into(), "https://a.example".into()],
-    );
-    let new = vec!["https://new.worker".to_string()];
-    let old = vec!["https://old.worker".to_string()];
-    align_custom_mirrors(&mut m, &new, &old);
-    let c = &m["github.com"];
-    assert_eq!(
-        c,
-        &vec![
-            "https://a.example".to_string(),
-            "https://new.worker".to_string()
-        ]
-    );
-    assert!(!c.iter().any(|x| x.contains("old.worker")));
-}
-
-/// 开关语义：启动/关闭只摘大文件链；小文件链全量按序保留(off 的也留)。
-#[test]
-fn toggle_gates_big_file_chains_only() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
-    crate::settings::save_worker_mirrors(Vec::new());
-    let dir = tmpdir();
-    std::fs::write(
-        dir.join("routes.json"),
-        r#"{
-  "hosts": {"objects.githubusercontent.com": {"content": true, "big": true}},
-  "mirrors_big":   {"objects.githubusercontent.com": ["https://on.example", "https://off.example"]},
-  "mirrors_small": {"raw.githubusercontent.com": ["https://on.example"]}
-}"#,
-    )
-    .unwrap();
-    crate::settings::save_worker_mirrors(vec![
-        crate::settings::WorkerMirror {
-            url: "https://on.example".into(),
-            on: true,
-            template: String::new(),
-            invalid: false,
-        },
-        crate::settings::WorkerMirror {
-            url: "https://off.example".into(),
-            on: false,
-            template: String::new(),
-            invalid: false,
-        },
-    ]);
-    serial_load(&dir, Vec::new(), None);
-    sync_custom_mirrors(&[]);
-    let big = mirror_chain("objects.githubusercontent.com");
-    assert!(
-        big.contains(&"https://on.example".to_string()),
-        "启用镜留在大文件链: {big:?}"
-    );
-    assert!(
-        !big.contains(&"https://off.example".to_string()),
-        "关闭镜从大文件链摘除: {big:?}"
-    );
-    let small = mirror_chain("raw.githubusercontent.com");
-    assert!(
-        small.contains(&"https://on.example".to_string())
-            && small.contains(&"https://off.example".to_string()),
-        "小文件链不受开关影响, 关闭镜按链序保留: {small:?}"
-    );
-    crate::settings::save_worker_mirrors(Vec::new());
-}
-
-/// 裸 mirrors 旧字典已停读，新字典生效、旧段整段忽略。
-#[test]
-fn bare_mirrors_segment_is_no_longer_read() {
+fn legacy_mirrors_segments_are_no_longer_read() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     edges::clear_all();
     // 隔离：先清空注册表，防自建镜像跨测试残留。
@@ -481,117 +297,66 @@ fn bare_mirrors_segment_is_no_longer_read() {
     std::fs::write(
         dir.join("routes.json"),
         r#"{
-  "hosts": {"objects.githubusercontent.com": {"content": true, "big": true}},
+  "ips": [{"ip": "1.2.3.4", "hosts": ["github.com"]}],
   "mirrors_big":   ["https://big.example"],
   "mirrors_small": {"raw.githubusercontent.com": ["https://small.example"]},
   "mirrors": {
-    "objects.githubusercontent.com": ["https://legacy-wrong.example"],
+    "release-assets.githubusercontent.com": ["https://legacy-wrong.example"],
     "gist.githubusercontent.com": ["https://legacy-only.example"]
   }
 }"#,
     )
     .unwrap();
     serial_load(&dir, Vec::new(), None);
-    let big = mirror_chain("objects.githubusercontent.com");
-    assert_eq!(
-        big.first(),
-        Some(&"https://big.example".to_string()),
-        "mirrors_big 照常生效: {big:?}"
-    );
+    for h in [
+        "release-assets.githubusercontent.com",
+        "raw.githubusercontent.com",
+        "gist.githubusercontent.com",
+    ] {
+        assert!(
+            crew::mirror_chain(h).is_empty(),
+            "{h} 旧段链不得收编, 注册表为空则链为空"
+        );
+    }
+    let registry = crate::settings::worker_mirrors();
     assert!(
-        !big.contains(&"https://legacy-wrong.example".to_string()),
-        "裸 mirrors 段已停读, 不得混入: {big:?}"
+        registry.is_empty(),
+        "旧段镜像不得收编进注册表: {registry:?}"
     );
-    let small = mirror_chain("raw.githubusercontent.com");
-    assert_eq!(
-        small.first(),
-        Some(&"https://small.example".to_string()),
-        "mirrors_small 照常生效: {small:?}"
-    );
-    assert!(
-        !mirror_chain("gist.githubusercontent.com")
-            .contains(&"https://legacy-only.example".to_string()),
-        "裸 mirrors 段的链不再并入"
-    );
-    // 清场：正规路径删除自建镜像（注册表 + 全部链）。
-    apply_worker_mirrors(Vec::new()).ok();
+    crate::settings::save_worker_mirrors(Vec::new());
 }
 
-/// 手改 mirrors_big 镜像必须收编进注册表。
+/// 旧 mirrors_big 段不收编进注册表（镜像管理唯一入口是注册表 UI）。
 #[test]
-fn hand_written_big_mirror_is_adopted_into_registry() {
+fn legacy_big_mirror_segment_is_not_adopted() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     edges::clear_all();
     crate::settings::save_worker_mirrors(Vec::new());
     let dir = tmpdir();
     std::fs::write(
         dir.join("routes.json"),
-        r#"{
-  "hosts": {"objects.githubusercontent.com": {"content": true, "big": true}},
-  "mirrors_big": ["https://big-self.example"]
-}"#,
+        r#"{"ips": [], "mirrors_big": ["https://big-self.example"]}"#,
     )
     .unwrap();
     serial_load(&dir, Vec::new(), None);
     let registry = crate::settings::worker_mirrors();
     assert!(
-        registry
-            .iter()
-            .any(|w| w.url == "https://big-self.example" && w.on),
-        "手改的 big 镜像必须进注册表: {registry:?}"
+        registry.iter().all(|w| w.url != "https://big-self.example"),
+        "旧 mirrors_big 段不得收编进注册表: {registry:?}"
     );
     crate::settings::save_worker_mirrors(Vec::new());
 }
 
-/// 混合格式：mirrors_big 已是新版非空列表时，旧 per-host 里 big host 的链不得静默丢弃。
-#[test]
-fn legacy_big_host_chains_are_merged_not_dropped() {
-    let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
-    crate::settings::save_worker_mirrors(Vec::new());
-    let dir = tmpdir();
-    std::fs::write(
-        dir.join("routes.json"),
-        r#"{
-  "hosts": {"objects.githubusercontent.com": {"content": true, "big": true}},
-  "mirrors_big": ["https://new.example"],
-  "mirrors_small": {"objects.githubusercontent.com": ["https://legacy.example"]}
-}"#,
-    )
-    .unwrap();
-    serial_load(&dir, Vec::new(), None);
-    let big = mirror_chain("objects.githubusercontent.com");
-    assert_eq!(
-        big.first(),
-        Some(&"https://new.example".to_string()),
-        "新版列表链序优先: {big:?}"
-    );
-    assert!(
-        big.contains(&"https://legacy.example".to_string()),
-        "列表非空时旧 big host 链不得静默丢弃: {big:?}"
-    );
-    assert_eq!(big.len(), 2, "合并应去重: {big:?}");
-    crate::settings::save_worker_mirrors(Vec::new());
-}
-
-/// 全新安装时启用镜像必须落进全部内容域链。
+/// 全新安装时启用镜像必须落进全部下载门归属域链。
 #[test]
 fn fresh_install_mirror_lands_in_all_chains() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    edges::clear_all();
     crate::settings::save_worker_mirrors(Vec::new());
-    let dir = tmpdir();
-    std::fs::write(
-        dir.join("routes.json"),
-        r#"{"ips": [], "hosts": {}, "mirrors_small": {}}"#,
-    )
-    .unwrap();
-    serial_load(&dir, Vec::new(), None);
     assert!(
-        mirror_chain("raw.githubusercontent.com").is_empty(),
+        crew::mirror_chain("raw.githubusercontent.com").is_empty(),
         "前置: 全新安装链应为空"
     );
-    // 模拟 UI 添加并启用一个镜像：settings 存 + 调用方触发链对齐。
+    // 模拟 UI 添加并启用一个镜像：settings 存即可，download 直查注册表。
     apply_worker_mirrors(vec![crate::settings::WorkerMirror {
         url: "https://my-worker.example.com".to_string(),
         on: true,
@@ -599,19 +364,33 @@ fn fresh_install_mirror_lands_in_all_chains() {
         invalid: false,
     }])
     .unwrap();
-    for h in CONTENT_HOSTS {
-        let c = mirror_chain(h);
+    // 只有下载门归属域有镜像：媒体 CDN 四域 + release 资产两域；
+    // raw/gist/avatars 普通流量无镜像概念，不在归属列表。
+    for h in [
+        "user-images.githubusercontent.com",
+        "private-user-images.githubusercontent.com",
+        "media.githubusercontent.com",
+        "camo.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ] {
+        let c = crew::mirror_chain(h);
         assert!(
             c.contains(&"https://my-worker.example.com".to_string()),
             "{h} 链必须收到启用中的镜像(全新安装也必须生效): {c:?}"
         );
     }
-    // 清场：正规路径删除，注册表与全部链恢复空。
+    assert!(
+        crew::mirror_chain("raw.githubusercontent.com").is_empty(),
+        "raw 普通流量无镜像概念, 不得灌链"
+    );
+    // 清场：正规路径删除，注册表恢复空。
     apply_worker_mirrors(Vec::new()).ok();
 }
 
+/// routes.json 旧 mirrors* 段一律停读：留日志、不动手改文件、链只认注册表。
 #[test]
-fn mirror_chain_load_and_topup() {
+fn mirror_chain_registry_is_sole_source() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     edges::clear_all();
     // 隔离：先清空注册表，防跨进程残留镜像混入链。
@@ -621,11 +400,7 @@ fn mirror_chain_load_and_topup() {
         dir.join("routes.json"),
         r#"{
   "ips": [{"ip": "140.82.112.3", "sni": "baidu.com", "hosts": ["github.com"]}],
-  "hosts": {"github.com": {}},
-  "mirrors_small": {
-    "raw.githubusercontent.com": ["https://v4.gh-proxy.org", "https://my-self.example.com"],
-    "not-a-content.host": ["https://v4.gh-proxy.org"]
-  }
+  "mirrors_small": {"raw.githubusercontent.com": ["https://v4.gh-proxy.org"]}
 }"#,
     )
     .unwrap();
@@ -633,32 +408,44 @@ fn mirror_chain_load_and_topup() {
     let sink = seen.clone();
     let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
     serial_load(&dir, Vec::new(), Some(log));
-    // 镜像链数据权威：用户写什么用什么（含自部署镜像），不白名单、不自动补缺
-    let raw_chain = mirror_chain("raw.githubusercontent.com");
-    assert_eq!(
-        raw_chain,
-        vec![
-            "https://v4.gh-proxy.org".to_string(),
-            "https://my-self.example.com".to_string()
-        ],
-        "用户链原样保留(含自部署镜像): {raw_chain:?}"
-    );
-    // 缺链 host：有启用镜像时按 CONTENT_HOSTS 对齐填全量，否则无链。
-    let media = mirror_chain("media.githubusercontent.com");
-    assert_eq!(
-        media,
-        vec![
-            "https://v4.gh-proxy.org".to_string(),
-            "https://my-self.example.com".to_string()
-        ],
-        "media 无自带链, 应被注册表对齐填成启用镜像全量: {media:?}"
+    // 注册表为空 → 任何归属域链都必须为空，旧段手改链不生效。
+    for h in [
+        "media.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ] {
+        assert!(
+            crew::mirror_chain(h).is_empty(),
+            "{h} 链必须为空(注册表是唯一来源): {:?}",
+            crew::mirror_chain(h)
+        );
+    }
+    assert!(
+        seen.lock().unwrap().iter().any(|l| l.contains("已停读")),
+        "旧 mirrors 段应留停读日志: {:?}",
+        seen.lock().unwrap()
     );
     // 启动不写盘，手改文件原样保留。
     let b = std::fs::read_to_string(dir.join("routes.json")).unwrap();
     assert!(
-        b.contains("not-a-content.host"),
+        b.contains("mirrors_small"),
         "启动不应改写手改表: {b}"
     );
+    // 注册表灌入启用镜像 → 归属域链即时生效（download 直查，无需启动流程参与）。
+    apply_worker_mirrors(vec![crate::settings::WorkerMirror {
+        url: "https://my-self.example.com".to_string(),
+        on: true,
+        template: String::new(),
+        invalid: false,
+    }])
+    .unwrap();
+    let media = crew::mirror_chain("media.githubusercontent.com");
+    assert_eq!(
+        media,
+        vec!["https://my-self.example.com".to_string()],
+        "media 链由注册表直出启用镜像: {media:?}"
+    );
+    // 清场：正规路径删除，注册表恢复空。
+    apply_worker_mirrors(Vec::new()).ok();
 }
 
 #[test]
@@ -838,9 +625,8 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
 fn seeds_are_new_routes_format() {
     let seeds = seed_db();
     assert!(
-        seeds.hosts.len() >= 10,
-        "种子 hosts 行过少: {}",
-        seeds.hosts.len()
+        route::route_count() >= 10 || !seeds.ips.is_empty(),
+        "种子节点不能为空"
     );
     let github_nodes: Vec<&route::IpSpec> = seeds
         .ips
@@ -859,9 +645,7 @@ fn seeds_are_new_routes_format() {
             spec.ip
         );
     }
-    for spec in &seeds.hosts {
-        route::RouteRow::new(spec.clone()).expect("种子每行都必须能编译");
-    }
+    // 路由键与分类已硬编码在 route.rs，每行可编译由 route::tests::route_table_rows_all_valid 钉住。
 }
 
 /// 拨号顺序：游标 IP 优先；其余按实测延迟升序；未测的垫底并保持表序。
@@ -927,86 +711,30 @@ fn codeload_route_isolated_to_verified_ips() {
     }
 }
 
-/// 媒体救援链（图片/视频）是保留键：解析、落盘回写、注册表对齐都不能弄丢；全程纯函数不碰磁盘真网。
+/// 镜像链不落盘回写：旧 mirrors* 段停读后落盘只有 ips。全程纯函数不碰磁盘真网。
 #[test]
-fn media_rescue_chains_roundtrip_and_align_skip() {
+fn mirror_chains_no_disk_write() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let raw = r#"{
   "ips": [],
-  "hosts": {},
   "mirrors_small": {
     "raw.githubusercontent.com": ["https://a.example.com"],
-    "图片": ["https://img.example.com"],
-    "视频": ["https://vid.example.com", "https://vid2.example.com"]
+    "media.githubusercontent.com": ["https://vid.example.com", "https://vid2.example.com"]
   }
 }"#;
-    let (doc, salvaged) = parse_routes_tolerant(raw, None).expect("媒体链必须能解析");
+    let (doc, salvaged) = parse_routes_tolerant(raw, None).expect("v2 表必须能解析");
     assert!(!salvaged);
-    assert_eq!(
-        doc.chains.get(crate::pool::MEDIA_IMAGE_CHAIN).map(|c| c.len()),
-        Some(1),
-        "图片链必须进表"
-    );
-    assert_eq!(
-        doc.chains.get(crate::pool::MEDIA_VIDEO_CHAIN).map(|c| c.len()),
-        Some(2),
-        "视频链必须进表"
-    );
+    assert!(doc.ips.is_empty());
 
-    // 落盘不再回写镜像：镜像只活在 settings 注册表。
+    // 落盘不回写镜像：镜像只活在 settings 注册表。
     install_seed_routes();
-    let mut mirrors = HashMap::new();
-    mirrors.insert(
-        crate::pool::MEDIA_IMAGE_CHAIN.to_string(),
-        vec!["https://img.example.com".to_string()],
-    );
-    mirrors.insert(
-        crate::pool::MEDIA_VIDEO_CHAIN.to_string(),
-        vec!["https://vid.example.com".to_string()],
-    );
-    mirrors.insert(
-        "raw.githubusercontent.com".to_string(),
-        vec!["https://a.example.com".to_string()],
-    );
     let encoded = encode_routes();
     assert!(
         !encoded.contains("mirrors_small"),
-        "媒体链不再回写落盘: {encoded}"
+        "镜像不再回写落盘: {encoded}"
     );
     assert!(
         !encoded.contains("mirrors_big"),
         "大文件链不再回写落盘: {encoded}"
-    );
-
-    // 注册表对齐与小文件链同一套：工作台启用的镜像自动进图片/视频链（按小文件档）。
-    align_custom_mirrors(
-        &mut mirrors,
-        &["https://new.example.com".to_string()],
-        &["https://a.example.com".to_string()],
-    );
-    for key in [crate::pool::MEDIA_IMAGE_CHAIN, crate::pool::MEDIA_VIDEO_CHAIN] {
-        assert!(
-            mirrors[key].iter().any(|m| m == "https://new.example.com"),
-            "{key} 链应自动获得工作台启用的镜像"
-        );
-    }
-    assert!(
-        mirrors[crate::pool::MEDIA_IMAGE_CHAIN]
-            .iter()
-            .any(|m| m == "https://img.example.com"),
-        "手改成员不在注册表移除清单里：位置与成员原样保留"
-    );
-    assert!(
-        !mirrors["raw.githubusercontent.com"]
-            .iter()
-            .any(|m| m == "https://a.example.com"),
-        "注册表移除的镜像从普通链摘除（对照组）"
-    );
-    // 小文件链照常对齐（对照组）。
-    assert!(
-        mirrors["raw.githubusercontent.com"]
-            .iter()
-            .any(|m| m == "https://new.example.com"),
-        "普通链的注册表对齐不受影响"
     );
 }

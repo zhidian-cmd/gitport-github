@@ -1,4 +1,4 @@
-//! 样板日志降噪：隧道/归属链/首包 Range 等每请求重复的行同 host 只留首条；镜像只在换链或头过慢时出声；复用按分钟聚合成一行。
+//! 样板日志降噪：隧道/首包 Range 等每请求重复的行同 host 只留首条；复用按分钟聚合成一行。
 
 use crate::util::LogFn;
 use std::collections::{HashMap, HashSet};
@@ -8,11 +8,6 @@ use std::time::{Duration, Instant};
 fn seen() -> &'static Mutex<HashSet<String>> {
     static S: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn rotated() -> &'static Mutex<HashMap<String, String>> {
-    static M: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// 单 host 的复用窗口：(次数, 累计毫秒, 窗口起点, 最近一次 IP)。
@@ -30,21 +25,6 @@ pub(crate) fn first_time(tag: &str, host: &str) -> bool {
         g.clear();
     }
     g.insert(format!("{tag}\u{1}{host}"))
-}
-
-/// 镜像是否换家（true = 换家）。
-pub(super) fn mirror_rotated(chain_host: &str, mirror: &str) -> bool {
-    let mut g = rotated().lock().unwrap();
-    if g.len() >= 256 {
-        g.clear();
-    }
-    match g.get(chain_host) {
-        Some(prev) if prev == mirror => false,
-        _ => {
-            g.insert(chain_host.to_string(), mirror.to_string());
-            true
-        }
-    }
 }
 
 /// 复用连接记账：每 host 每 60s 汇总一行（含最近 IP）。

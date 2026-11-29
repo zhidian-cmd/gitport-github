@@ -21,11 +21,9 @@ mod entry;
 pub(crate) mod quiet;
 mod redirect_memo;
 
-// download 平铺导出：enter 是下载四类唯一接口（镜像竞速直通）；
-// 普通流量镜像链工具归 download::crew，签名不变。
+// download 平铺导出：enter 是下载四类唯一接口（通道池+首字节赛马）。
 pub(crate) use download::discover_template;
 use defuse::gh_defuse;
-use download::{chain_fetch, DirectLeg};
 
 const SESSION_REQUEST_BUDGET: Duration = Duration::from_secs(4); // 会话域响应头预算
 pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> bool {
@@ -479,36 +477,7 @@ fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Dura
     }
 }
 
-/// 直连腿组装：镜像链尾兜底的单流直连（无账本，拨号/游标/重试全在 get_direct）。
-fn direct_leg<'a>(
-    log: &'a LogFn,
-    out: &'a hyper::Request<BoxBody>,
-    host: &'a str,
-    info: &'a UpstreamInfo,
-    body: &'a Option<Bytes>,
-) -> DirectLeg<'a> {
-    Box::pin(get_direct(log, out, host, info, body))
-}
-
-/// 镜像派发：组装直连腿 + chain_fetch，路由名交调用方统一包装；此处不写诊断头。
-async fn mirror_or_direct(
-    log: &LogFn,
-    out_body: &hyper::Request<BoxBody>,
-    host: &str,
-    info: &UpstreamInfo,
-    replay: &Option<Bytes>,
-) -> Result<(hyper::Response<BoxBody>, &'static str), String> {
-    let fetch = direct_leg(log, out_body, host, info, replay);
-    let resp = chain_fetch(log, out_body, host, fetch).await?;
-    let route = resp
-        .extensions()
-        .get::<&'static str>()
-        .copied()
-        .unwrap_or("mirror");
-    Ok((resp, route))
-}
-
-/// 直连腿：发请求与记账；失败换一条重试一次，再败交上层按 fallback 兜底。
+/// 直连腿：发请求与记账；失败换一条重试一次，再败交上层走 DNS 备用直连。
 pub(super) async fn get_direct(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn release_asset_path_gate() {
-    use pool::route::is_mirror_route;
+    use crate::server::mitm::download::crew::is_release_asset_path;
     // 先锁住全局表并装回种子，再判（断言依赖种子 hosts 声明）。
     let _g = crate::pool::TEST_LOCK
         .lock()
@@ -11,8 +11,8 @@ fn release_asset_path_gate() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     crate::pool::serial_load(&dir, Vec::new(), None);
-    let mirror = |host: &str, path: &str| is_mirror_route(host, "GET", path);
-    let not_mirror = |host: &str, path: &str| !is_mirror_route(host, "GET", path);
+    let mirror = |host: &str, path: &str| is_release_asset_path(host, path);
+    let not_mirror = |host: &str, path: &str| !is_release_asset_path(host, path);
     assert!(
         not_mirror(
             "github.com",

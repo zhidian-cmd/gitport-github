@@ -183,7 +183,7 @@ fn single_channel_reason_separates_rule_from_shortage() {
     assert_ne!(other, rule);
 }
 
-/// host 三分类：内容域单通道竞速；会话域单通道自建优先；大文件/docs 单通道复用优先。
+/// host 三分类：内容域单通道竞速；会话域单通道自建优先；未标即其他（资产域复用优先）。
 #[test]
 fn host_classes_split_content_session_and_other() {
     let _g = crate::pool::TEST_LOCK
@@ -214,7 +214,7 @@ fn host_classes_split_content_session_and_other() {
         HostClass::Content
     );
 
-    // 大文件域从内容域摘出：单通道、复用优先。
+    // 资产域不标 content：单通道、复用优先。
     assert_eq!(
         host_class("objects.githubusercontent.com"),
         HostClass::Other
