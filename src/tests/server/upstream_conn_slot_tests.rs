@@ -701,10 +701,6 @@ async fn overflow_channel_handle_is_never_handed_out_again() {
             "pick 不得外发溢出通道句柄"
         );
     }
-    // 通道清单只列正常通道。
-    let listed = channels_for(&ips);
-    assert_eq!(listed.len(), 1, "清单只含非溢出通道");
-    assert_eq!(listed[0].id, normal_id);
     // 驱动看到的标记就位：在途流归零时清扫拍会焚毁它。
     let (_, inflight, overflow) = conn_probe_state(ip_normal, temp_id);
     assert!(overflow, "溢出标记应跟着句柄进池");

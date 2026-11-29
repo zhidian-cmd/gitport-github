@@ -167,26 +167,6 @@ fn channel_score(inflight: u32, cap: u32) -> f64 {
     (inflight as f64 + 1.0) / cap as f64
 }
 
-/// 候选内全部可用通道（不含溢出临时通道），按占用率升序。
-pub(crate) fn channels_for(ips: &[String]) -> Vec<H2Upstream> {
-    let g = lock(conn_pool());
-    let usable = pool::speed::usable(ips);
-    let mut cands: Vec<(f64, H2Upstream)> = Vec::new();
-    for ip in &usable {
-        let Some(h) = g.get(ip.as_str()) else { continue };
-        for c in h.iter() {
-            if c.up.overflow {
-                continue;
-            }
-            let inflight = c.up.inflight.load(std::sync::atomic::Ordering::Relaxed);
-            let cap = c.up.max_streams.max(1);
-            cands.push((channel_score(inflight, cap), c.up.clone()));
-        }
-    }
-    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
-    cands.into_iter().map(|(_, up)| up).collect()
-}
-
 /// 该 IP 池内现成常编通道（竞速并集排名参赛用）；溢出通道不算。
 fn pooled_normal(ip: &str) -> Option<H2Upstream> {
     let g = lock(conn_pool());

@@ -14,17 +14,18 @@ use std::time::{Duration, Instant};
 
  mod asset_store;
  mod defuse;
-mod download;
+pub(crate) mod download;
 mod entry;
  mod page_cache;
  mod switchboard;
 pub(crate) mod quiet;
 mod redirect_memo;
 
-// download 系统平铺导出：enter 是下载四类的唯一接口；旧链路（普通流量镜像链）工具也归 crew，签名不变。
+// download 平铺导出：enter 是下载四类唯一接口（镜像竞速直通）；
+// 普通流量镜像链工具归 download::crew，签名不变。
 pub(crate) use download::discover_template;
 use defuse::gh_defuse;
-use download::{chain_fetch, ChannelGuard, DirectLeg, direct_load_key, load_of};
+use download::{chain_fetch, DirectLeg};
 
 const SESSION_REQUEST_BUDGET: Duration = Duration::from_secs(4); // 会话域响应头预算
 pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> bool {
@@ -478,40 +479,15 @@ fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Dura
     }
 }
 
-/// 直连腿组装：charge 在 future 首行，丢弃时零残留。
-#[allow(clippy::too_many_arguments)] // 字面清单，并参会丢语义
+/// 直连腿组装：镜像链尾兜底的单流直连（无账本，拨号/游标/重试全在 get_direct）。
 fn direct_leg<'a>(
-    chain_host: &str,
-    new_bytes: u64,
-    big: bool,
-    log: &LogFn,
+    log: &'a LogFn,
     out: &'a hyper::Request<BoxBody>,
-    host: &str,
-    info: &UpstreamInfo,
-    body: &Option<Bytes>,
+    host: &'a str,
+    info: &'a UpstreamInfo,
+    body: &'a Option<Bytes>,
 ) -> DirectLeg<'a> {
-    let load = load_of(&direct_load_key(chain_host));
-    let log2 = log.clone();
-    let host2 = host.to_string();
-    let body2 = body.clone();
-    let info2 = info.clone();
-    let fetch = Box::pin(async move {
-        let mut guard = ChannelGuard::charge(load, new_bytes, big);
-        match get_direct(&log2, out, &host2, &info2, &body2).await {
-            Ok(resp) => {
-                let (parts, body) = resp.into_parts();
-                let body = http_body_util::BodyExt::map_frame(body, move |frame| {
-                    if let Some(n) = frame.data_ref().map(|d| d.len() as u64) {
-                        guard.on_frame(n);
-                    }
-                    frame
-                });
-                Ok(hyper::Response::from_parts(parts, BoxBody::new(body)))
-            }
-            Err(e) => Err(e),
-        }
-    });
-    fetch
+    Box::pin(get_direct(log, out, host, info, body))
 }
 
 /// 镜像派发：组装直连腿 + chain_fetch，路由名交调用方统一包装；此处不写诊断头。
@@ -519,21 +495,10 @@ async fn mirror_or_direct(
     log: &LogFn,
     out_body: &hyper::Request<BoxBody>,
     host: &str,
-    chain_host: &str,
-    new_bytes: u64,
     info: &UpstreamInfo,
     replay: &Option<Bytes>,
 ) -> Result<(hyper::Response<BoxBody>, &'static str), String> {
-    let fetch = direct_leg(
-        chain_host,
-        new_bytes,
-        pool::route::is_big_file_host(chain_host),
-        log,
-        out_body,
-        host,
-        info,
-        replay,
-    );
+    let fetch = direct_leg(log, out_body, host, info, replay);
     let resp = chain_fetch(log, out_body, host, fetch).await?;
     let route = resp
         .extensions()

@@ -31,17 +31,14 @@ pub(super) async fn dispatch(
     // 带 Range 不进门（大小已知，属阶段②派发器），行为完全不变。
     if is_simple {
         if let Some(resp) = download::enter(log, out_body, host, info).await {
-            return Ok((resp, "download-pool"));
+            return Ok((resp, "download"));
         }
     }
     // 镜像回落域：镜像链 + 直连竞速，全部耗尽才 502。
     if is_simple
         && pool::route::is_mirror_route(host, out_body.method().as_str(), path)
     {
-        let chain_host = pool::route::mirror_chain_host(host, path);
-        let new_bytes =
-            download::range_bytes(req.headers().get("range").and_then(|v| v.to_str().ok()));
-        match mirror_or_direct(log, out_body, host, &chain_host, new_bytes, info, replay).await {
+        match mirror_or_direct(log, out_body, host, info, replay).await {
             Ok((resp, route)) => return Ok((resp, route)),
             // 失败原因落日志（熔断/链全灭）。
             Err(e) => (log)(&format!("[MITM] {host}{path} 镜像与直连均不可用({e})")),
@@ -57,12 +54,8 @@ pub(super) async fn dispatch(
         Err(e) => {
             match pool::route::fallback_for(host) {
                 pool::route::Fallback::MirrorDns if is_simple => {
-                    let chain_host = pool::route::mirror_chain_host(host, path);
-                    let new_bytes =
-                        download::range_bytes(req.headers().get("range").and_then(|v| v.to_str().ok()));
                     // 直连失败带降权（硬错 45s / 超时 15s），兜底最后一次机会。
-                    match mirror_or_direct(log, out_body, host, &chain_host, new_bytes, info, replay)
-                        .await
+                    match mirror_or_direct(log, out_body, host, info, replay).await
                     {
                         Ok((r, route)) => return Ok((r, route)),
                         Err(_) => (log)(&format!("[MITM] {host}{path} 直连和镜像都试不通")),

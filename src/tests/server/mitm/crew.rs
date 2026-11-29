@@ -133,84 +133,6 @@ async fn breaker_spares_direct_only_requests() {
     crate::pool::MIRROR_BREAKER.clear(host);
 }
 
-/// 探片从直连腿起轮，不碰镜像。
-#[tokio::test]
-async fn probe_range_starts_at_direct_leg() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    // 隔离：先清空注册表。
-    crate::settings::save_worker_mirrors(Vec::new());
-    let dir = std::env::temp_dir().join("gitport_probe_direct_seed");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("routes.json"),
-        r#"{
-  "hosts": {"objects.githubusercontent.com": {"content": true, "big": true}},
-  "mirrors_big": ["https://127.0.0.1:1"]
-}"#,
-    )
-    .unwrap();
-    crate::pool::serial_load(&dir, Vec::new(), None);
-    crate::pool::MIRROR_BREAKER.clear("objects.githubusercontent.com");
-
-    let lines: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-    let log: LogFn = {
-        let lines = lines.clone();
-        Arc::new(move |s: &str| lines.lock().unwrap().push(s.to_string()))
-    };
-    let req = hyper::Request::builder()
-        .method(Method::GET)
-        .uri("https://objects.githubusercontent.com/big.bin")
-        .header("range", "bytes=0-0")
-        .body(protocol::empty_body())
-        .unwrap();
-    let resp = chain_fetch(
-        &log,
-        &req,
-        "objects.githubusercontent.com",
-        Box::pin(async {
-            Ok::<_, String>(
-                hyper::Response::builder()
-                    .status(http::StatusCode::PARTIAL_CONTENT)
-                    .header("content-range", "bytes 0-0/12345678")
-                    .body(protocol::empty_body())
-                    .unwrap(),
-            )
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        resp.extensions().get::<&'static str>().copied(),
-        Some("direct"),
-        "探片响应应来自直连腿"
-    );
-    let got = lines.lock().unwrap().join("\n");
-    assert!(got.contains("探片直连"), "直连第一棒应有探片直连标签: {got}");
-    assert!(
-        !got.contains("127.0.0.1:1"),
-        "镜像只兜底, 探片不应触碰镜像: {got}"
-    );
-    crate::settings::save_worker_mirrors(Vec::new());
-}
-
-/// 健康直连追加为末位；失败窗未过或已在窗内不追加。
-#[test]
-fn append_direct_gated_by_health_and_presence() {
-    let mut order = vec![0usize, 1, 2, 3, 4];
-    append_direct_if_missed(&mut order, 8, 0, 1_000);
-    assert_eq!(order.last(), Some(&8), "健康直连(降权已过期)应追加为末位");
-    let mut order = vec![0usize, 1, 2, 3, 4];
-    // 降权到 46_000 才过期, 现在 1_500: 还在窗内, 别急着重拨。
-    append_direct_if_missed(&mut order, 8, 46_000, 1_500);
-    assert!(!order.contains(&8), "失败窗未过不追加, 别急着重拨");
-    let mut order = vec![0usize, 4, 8];
-    append_direct_if_missed(&mut order, 8, 0, 1_000);
-    assert_eq!(order, vec![0, 4, 8], "已在窗内不重复追加");
-}
-
 /// 实网验尸：h2 拉 Range 段，体必须读满 content-length（回归"头正常体 0B EOF"）。
 #[tokio::test]
 #[ignore]
@@ -327,21 +249,17 @@ fn fill_template_url_enc_keeps_unreserved_only() {
 
 #[test]
 fn mirror_response_validation() {
-    assert!(validate_mirror_response(true, 206, "application/octet-stream", false).is_ok());
-    assert!(validate_mirror_response(true, 304, "text/html", false).is_ok());
-    assert!(validate_mirror_response(false, 304, "", false).is_ok());
-    assert!(validate_mirror_response(false, 200, "application/octet-stream", false).is_ok());
+    assert!(validate_mirror_response(true, 206, "application/octet-stream").is_ok());
+    assert!(validate_mirror_response(true, 304, "text/html").is_ok());
+    assert!(validate_mirror_response(false, 304, "").is_ok());
+    assert!(validate_mirror_response(false, 200, "application/octet-stream").is_ok());
     assert!(
-        validate_mirror_response(true, 200, "application/octet-stream", false).is_err(),
+        validate_mirror_response(true, 200, "application/octet-stream").is_err(),
         "带 Range 回 200：镜像不认 Range, 必须换家"
     );
-    // 探测轮例外：200 全量放行，body 由调用方当单流接管；HTML 仍然拦。
-    assert!(validate_mirror_response(true, 200, "application/zip", true).is_ok());
-    assert!(validate_mirror_response(true, 200, "text/html", true).is_err());
-    assert!(validate_mirror_response(true, 206, "application/zip", true).is_ok());
-    assert!(validate_mirror_response(true, 403, "text/html", false).is_err());
-    assert!(validate_mirror_response(false, 302, "text/html", false).is_err());
-    assert!(validate_mirror_response(false, 200, "text/html; charset=utf-8", false).is_err());
+    assert!(validate_mirror_response(true, 403, "text/html").is_err());
+    assert!(validate_mirror_response(false, 302, "text/html").is_err());
+    assert!(validate_mirror_response(false, 200, "text/html; charset=utf-8").is_err());
 }
 
 /// 整包 GET 收到 206 按失败处理，不当完整文件交付。

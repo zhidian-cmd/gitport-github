@@ -1292,47 +1292,6 @@ async fn overflow_build(
     }
 }
 
-/// 收齐最多 want 条通道：现成直接给，不够建腿+溢出补，补不动交现有的；空 = 直连暂不可用。
-pub async fn gather_channels(
-    host: &str,
-    want: usize,
-    log: &LogFn,
-) -> Vec<crate::server::upstream::H2Upstream> {
-    use crate::server::upstream as chan;
-    if want == 0 {
-        return Vec::new();
-    }
-    let Some(targets) = route::dial_targets(host) else {
-        return Vec::new();
-    };
-    let ips: Vec<String> = targets.iter().map(|t| t.ip.clone()).collect();
-    let mut got = chan::channels_for(&ips);
-    if got.len() >= want {
-        got.truncate(want);
-        return got;
-    }
-    // 池空先建，再把池里现成的通道一并收进来。
-    if got.is_empty() {
-        match get_or_build(host, log).await {
-            Ok((up, _)) => got.push(up),
-            Err(_) => return Vec::new(),
-        }
-        for c in chan::channels_for(&ips) {
-            if !got.iter().any(|g| g.id == c.id) {
-                got.push(c);
-            }
-        }
-    }
-    // 还缺就溢出补临时通道；补不出交现有的。
-    while got.len() < want {
-        match overflow_build(host, &targets, log).await {
-            Some(up) => got.push(up),
-            None => break,
-        }
-    }
-    got
-}
-
 /// 失败上报：摘通道+记账；新拨游标前移+罚边冷却，骑来的旧通道只摘不罚。
 pub fn report_failure(up: &crate::server::upstream::H2Upstream, host: &str, fresh: bool) {
     use crate::server::upstream as chan;

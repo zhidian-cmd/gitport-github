@@ -206,3 +206,15 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
        border-radius:999px;font-size:13px;opacity:0;transition:opacity .2s,transform .2s;
        pointer-events:none;z-index:60;box-shadow:0 8px 24px rgba(0,0,0,.35)}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+/* ---------- 多段下载表单 ---------- */
+.dl-field{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--sub);flex-shrink:0}
+.dl-select{background:var(--panel-2);border:1px solid var(--line-strong);border-radius:8px;
+           padding:7px 10px;color:var(--txt);font-size:13px;outline:none;cursor:pointer;
+           transition:border-color .15s}
+.dl-select:focus{border-color:var(--green-line)}
+.dl-dir{flex:1;min-width:220px;margin-top:0;max-width:none}
+
+/* ---------- IDM 进度对话框复刻 ----------
+   一比一 IDM Download progress：亮灰窗体 + 蓝色渐变标题条 + 绿格纹总进度条
+   + File segments 网格（蓝格纹流条，停滞变红）+ Transfer rate 状态行。 */

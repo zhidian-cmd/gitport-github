@@ -1,77 +1,36 @@
-//! 镜像通道机器人（①）：镜像的一切只归这里——读 settings 镜像清单、按家数并发拨号
-//! （DNS→TCP 2s→TLS 2s→h2 协商、流上限顶格、只拨一次失败不重拨、成功放池）、
-//! 镜像 URL 模板/请求构造/发送、旧链 chain_fetch 单流竞速（普通流量的镜像+直连腿）、用法试探、失败降权。
-//! 通道池派发器要起镜像流时也向 crew 要请求构造，不自己认镜像。
-use super::super::path_of;
-use super::super::quiet;
-use super::pool::{self, ChannelGuard};
+//! 镜像通道机器人：镜像的一切只归这里——URL 模板/占位符填充、请求构造
+//! （剥身份头、注入镜像 UA）、单镜像取响应（响应头预算 5s、体流式、206 刀口
+//! 校验）、旧链 chain_fetch 链序竞速（普通流量的镜像链 + 直连链尾兜底）、
+//! 用法试探、失败降权与熔断。镜像请求一律经 mirror_client 连接池复用 h2。
+//!
+//! （原住 download/crew.rs；下载系统已推倒为 download.rs 镜像竞速直通，
+//! 通道池账本/ECT 排序/探片特判随引擎一并删除，这里只余普通流量链路。）
+use crate::server::mitm::path_of;
+use crate::server::mitm::quiet;
 use crate::server::upstream;
 use crate::server::protocol::{self, BoxBody};
 use crate::server::upstream::BROWSER_UA as MIRROR_UA;
-use crate::util::{now_ms, LogFn};
+use crate::util::LogFn;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// 镜像响应头预算 5s，体流式。
 const MIRROR_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// 硬镜像链限前 5 家（大文件域不限）。
 const MIRROR_CHAIN_CAP: usize = 5;
-/// crew 拨号预算（方案文档）：TCP 2s、TLS 2s；h2 SETTINGS 握手另有 5s。
-const CREW_TCP_MS: u64 = 2_000;
-const CREW_TLS_MS: u64 = 2_000;
 
 /// 通道记账键的直连腿类型（mod.rs 组装直连腿注入 chain_fetch）。
 pub(in crate::server::mitm) type DirectLeg<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<hyper::Response<BoxBody>, String>> + Send + 'a>,
 >;
 
-/// 超时类识别：超时/timeout/TimedOut/timed out；`kind: TimedOut` 为 io::Error 调试形态，免解析 OS 码。
-pub(in crate::server::mitm) fn is_timeout_err(e: &str) -> bool {
-    e.contains("超时")
-        || e.contains("timeout")
-        || e.contains("TimedOut")
-        || e.to_lowercase().contains("timed out")
-}
-
-/// 按镜像 base URL 建一条 h2 通道并登记进池；tcp 2s / tls 2s，失败只拨一次不重拨。
-/// 看门狗重拨也叫这个（crew 是唯一会建镜像通道的机器人）。
-pub(super) async fn connect(mirror_base: &str, log: &LogFn) -> Result<upstream::H2Upstream, String> {
-    let uri: http::Uri = mirror_base
-        .parse()
-        .map_err(|_| format!("非法镜像地址: {mirror_base}"))?;
-    let host = uri
-        .host()
-        .ok_or_else(|| format!("镜像地址缺 host: {mirror_base}"))?
-        .to_string();
-    let tls = crate::pool::dial::dial_tls_simple_budget(&host, CREW_TCP_MS, CREW_TLS_MS)
-        .await
-        .map_err(|e| e.to_string())?;
-    // 用镜像域名（而非 IP）作池 key：routes.json 里没有镜像 IP。
-    let up = upstream::h2_from_dialed(&host, crate::pool::dial::Dialed::Tls(tls), &host, log).await?;
-    Ok::<_, String>(upstream::store_h2(&host, up))
-}
-
-/// 按开着的镜像数并发拨号（方案文档：按开着的镜像数建立线程，不设家数帽）：
-/// 读 settings 镜像清单（全系统只有这里读），每家一个任务，只拨一次。
-/// 成功/失败结果原样交池，由池决定去留。
-pub(super) async fn dial_crew(
-    chain_host: &str,
-    log: &LogFn,
-) -> Vec<(String, Result<upstream::H2Upstream, String>)> {
-    futures_util::future::join_all(
-        crate::pool::mirror_chain(chain_host)
-            .into_iter()
-            .map(|mirror| async move {
-                let result = connect(&mirror, log).await;
-                (mirror, result)
-            }),
-    )
-    .await
+/// 直连候选在候选名单里的标识（仅作身份比较与日志）。
+fn direct_key(chain_host: &str) -> String {
+    format!("direct/{chain_host}")
 }
 
 /// 硬镜像链限长：大文件域用全链，其余限 5 家。
-fn mirror_chain_cap(host: &str) -> Option<usize> {
+pub(in crate::server::mitm) fn mirror_chain_cap(host: &str) -> Option<usize> {
     (!crate::pool::route::is_big_file_host(host)).then_some(MIRROR_CHAIN_CAP)
 }
 
@@ -84,34 +43,18 @@ fn walk_order(chain_len: usize, start: usize, limit: usize) -> Vec<usize> {
         .take(limit)
         .collect()
 }
-/// cap 窗口没轮到直连时追加为最后一棒；已在列表或失败窗内不追加。
-fn append_direct_if_missed(
-    order: &mut Vec<usize>,
-    direct_idx: usize,
-    fail_until: u64,
-    now_ms: u64,
-) {
-    if order.contains(&direct_idx) {
-        return;
-    }
-    if fail_until != 0 && now_ms < fail_until {
-        return;
-    }
-    order.push(direct_idx);
-}
 
-/// 非 3xx、非 HTML；带 Range 必须 206，304 放行；`allow_full` 仅总长探测放行 200 全量。
-fn validate_mirror_response(
+/// 非 3xx、非 HTML；带 Range 必须 206，304 放行。
+pub(in crate::server::mitm) fn validate_mirror_response(
     had_range: bool,
     status: u16,
     content_type: &str,
-    allow_full: bool,
 ) -> Result<(), String> {
     if status == 304 {
         return Ok(());
     }
     let ct = content_type.to_lowercase();
-    if had_range && status != 206 && !(allow_full && status == 200) {
+    if had_range && status != 206 {
         return Err(format!("状态 {status}(请求带 Range, 未回 206)"));
     }
     if status >= 300 || ct.contains("text/html") {
@@ -120,8 +63,49 @@ fn validate_mirror_response(
     Ok(())
 }
 
+/// Range 头解析（单区间）：多区间/畸形 → None。
+fn parse_range(range: Option<&str>) -> Option<(u64, Option<u64>)> {
+    let spec = range?.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None; // 多区间是 multipart/byteranges，不伺候
+    }
+    let (a, b) = spec.trim().split_once('-')?;
+    let a: u64 = a.trim().parse().ok()?;
+    let b = match b.trim() {
+        "" => None,
+        s => Some(s.parse::<u64>().ok()?),
+    };
+    Some((a, b))
+}
+
+/// 取 Content-Range 的区间部分（空格或 "bytes=" 写法）。
+fn range_span(v: Option<&str>) -> Option<&str> {
+    let s = v?.trim();
+    s.strip_prefix("bytes ")
+        .or_else(|| s.strip_prefix("bytes="))?
+        .split('/')
+        .next()
+}
+
+/// 本段起点；206 起点必须匹配，否则字节错位。
+fn content_range_start(v: Option<&str>) -> Option<u64> {
+    range_span(v)?.split('-').next()?.trim().parse().ok()
+}
+
+/// 206 起点校验：不匹配当失败换下一家。
+fn check_segment_start(v: Option<&str>, start: u64) -> Result<(), String> {
+    match content_range_start(v) {
+        Some(got) if got == start => Ok(()),
+        Some(got) => Err(format!("206 起点不符: 要 {start}, 拿到 {got}")),
+        None => Err("206 缺 Content-Range".to_string()),
+    }
+}
+
 /// 单流 206 必须对得上请求刀口：错位或未带 Range 却回 206 视为该家失败。
-fn stream_start_mismatch(req_range: Option<&str>, resp: &hyper::Response<BoxBody>) -> Option<String> {
+pub(in crate::server::mitm) fn stream_start_mismatch(
+    req_range: Option<&str>,
+    resp: &hyper::Response<BoxBody>,
+) -> Option<String> {
     if resp.status() != http::StatusCode::PARTIAL_CONTENT {
         return None; // 200/304 等照旧走各自校验
     }
@@ -129,9 +113,9 @@ fn stream_start_mismatch(req_range: Option<&str>, resp: &hyper::Response<BoxBody
     let Some(range) = req_range else {
         return Some("未请求 Range 却回 206".to_string());
     };
-    let want = super::merge::parse_range(Some(range)).map(|(a, _)| a)?;
+    let want = parse_range(Some(range)).map(|(a, _)| a)?;
     let cr = resp.headers().get("content-range").and_then(|v| v.to_str().ok());
-    super::merge::check_segment_start(cr, want).err()
+    check_segment_start(cr, want).err()
 }
 
 pub(in crate::server::mitm) fn mirror_request(
@@ -139,7 +123,14 @@ pub(in crate::server::mitm) fn mirror_request(
     mirror: &str,
     orig_url: &str,
 ) -> Result<hyper::Request<BoxBody>, String> {
-    let url = mirror_url(mirror, orig_url);
+    request_for_url(out, &mirror_url(mirror, orig_url))
+}
+
+/// 按 URL 构造上游请求：剥身份头/代理头、注入镜像 UA（跟跳与镜像共用）。
+pub(in crate::server::mitm) fn request_for_url(
+    out: &hyper::Request<BoxBody>,
+    url: &str,
+) -> Result<hyper::Request<BoxBody>, String> {
     let mut builder = hyper::Request::builder().method(out.method()).uri(url);
     for (k, v) in out.headers() {
         let low = k.as_str().to_lowercase();
@@ -158,7 +149,7 @@ pub(in crate::server::mitm) fn mirror_request(
         }
         builder = builder.header(k, v);
     }
-    // 剥原 UA 统一注入镜像 UA，防追加出两个 UA。
+    // 统一注入镜像 UA，防追加出两个 UA。
     builder = builder.header(
         http::header::USER_AGENT,
         http::HeaderValue::from_static(MIRROR_UA),
@@ -174,31 +165,20 @@ pub(in crate::server::mitm) async fn mirror_do(
     mirror: &str,
     log: &LogFn,
 ) -> Result<hyper::Response<BoxBody>, String> {
-    mirror_do_inner(req, mirror, log, false).await
-}
-
-async fn mirror_do_inner(
-    req: hyper::Request<BoxBody>,
-    mirror: &str,
-    log: &LogFn,
-    allow_full: bool,
-) -> Result<hyper::Response<BoxBody>, String> {
     let had_range = req.headers().get("range").is_some();
     let client = upstream::mirror_client(log);
-    let t0 = Instant::now();
     let timed = tokio::time::timeout(MIRROR_HEAD_TIMEOUT, client.request(req));
     let resp = match timed.await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => return Err(e.to_string()),
         Err(_) => return Err("镜像响应头预算超时".to_string()),
     };
-    pool::note_ttfb(mirror, t0.elapsed().as_millis() as u64);
     let ct = resp
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    validate_mirror_response(had_range, resp.status().as_u16(), ct, allow_full)
+    validate_mirror_response(had_range, resp.status().as_u16(), ct)
         .map_err(|e| format!("{mirror} {e}"))?;
     let (parts, body) = resp.into_parts();
     let body = BoxBody::new(http_body_util::BodyExt::map_err(
@@ -208,8 +188,9 @@ async fn mirror_do_inner(
     Ok(hyper::Response::from_parts(parts, body))
 }
 
-/// 镜像链+直连腿 ECT 竞速：补发挑最快，全败则链序串发；剥身份头。
-/// 普通流量的单流链路（切片/重分配已删——四类大文件统一走 gate→池→派发器）。
+/// 镜像链 + 直连链尾兜底的单流链路（普通流量）：链序起轮逐家试，
+/// 直连候选若被限长窗口错过则追加为最后一棒；全部耗尽置链上熔断。
+/// 剥身份头；206 刀口不符按该家失败换下一家。
 pub(in crate::server::mitm) async fn chain_fetch(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,
@@ -245,77 +226,39 @@ pub(in crate::server::mitm) async fn chain_fetch(
     }
     // 下载全走镜像(含带 token/签名 URL)；镜像请求不携带身份头。
     let chain = crate::pool::mirror_chain(&chain_host);
-    // 直连以 direct/{host} 参与 ECT；502 仅在镜像与直连全灭时。
-    let direct_key = pool::direct_load_key(&chain_host);
-    let mut candidates: Vec<String> = chain.clone();
-    candidates.push(direct_key.clone());
     // 熔断只拦有镜像候选的请求：零镜像时直连独走。
     if !chain.is_empty() && crate::pool::MIRROR_BREAKER.open(&chain_host) {
         return Err(format!("{host} 镜像链熔断中(60s 内快速失败)"));
     }
+    let dkey = direct_key(&chain_host);
+    let mut candidates: Vec<String> = chain.clone();
+    candidates.push(dkey.clone());
     let limit = mirror_chain_cap(&chain_host)
         .unwrap_or(candidates.len())
         .min(candidates.len());
-    let new_bytes = super::gate::range_bytes(out.headers().get("range").and_then(|v| v.to_str().ok()));
-    // 单字节探片不切分/不记账；大文件域直连第一棒，镜像兜底。
-    let big = crate::pool::route::is_big_file_host(&chain_host) && !super::merge::is_probe_range(range);
-    // 探片直连先行：起轮点换到直连腿(候选末位)，镜像随后兜底；单流路由读同一张 5ms 账(含本家爬坡)。
-    let probe = super::merge::is_probe_range(range) && crate::pool::route::is_big_file_host(&chain_host);
-    let start = if big {
-        super::ect::pick(&candidates, new_bytes)
-    } else if probe {
-        candidates.len() - 1
-    } else {
-        0
-    };
+    let mut order = walk_order(candidates.len(), 0, limit);
+    // 限长窗口没轮到直连时追加为最后一棒。
+    let direct_idx = candidates.len() - 1;
+    if !order.contains(&direct_idx) {
+        order.push(direct_idx);
+    }
     let mut direct = direct;
-    let mut order = walk_order(candidates.len(), start, limit);
-    append_direct_if_missed(
-        &mut order,
-        candidates.len() - 1,
-        if big {
-            pool::load_of(&direct_key)
-                .fail_until
-                .load(Ordering::Relaxed)
-        } else {
-            0
-        },
-        now_ms(),
-    );
     for i in order {
         let m = candidates[i].as_str();
-        // 直连候选：拨号/游标/连接池/记账包装在 fetch future 内(mod.rs 组装)。
-        if m == direct_key {
+        // 直连候选：拨号/游标/连接池包装在 fetch future 内(mod.rs 组装)。
+        if m == dkey {
             let t0 = Instant::now();
             match direct.as_mut().await {
                 Ok(mut resp) => {
                     resp.extensions_mut().insert("direct");
-                    if big {
-                        pool::load_of(&direct_key)
-                            .fail_until
-                            .store(0, Ordering::Relaxed);
-                    }
                     (log)(&format!(
-                        "[直连] {host}{path} {}({}ms), 候选 {}/{}",
-                        if big {
-                            "ECT 胜出"
-                        } else if probe {
-                            "探片直连"
-                        } else {
-                            "链序首位"
-                        },
-                        t0.elapsed().as_millis(),
-                        i + 1,
-                        candidates.len()
+                        "[直连] {host}{path} 链尾兜底({}ms)",
+                        t0.elapsed().as_millis()
                     ));
                     crate::pool::MIRROR_BREAKER.clear(&chain_host);
                     return Ok(resp);
                 }
                 Err(e) => {
-                    if big {
-                        // 超时与硬错误分开降权。
-                        pool::mark_fail(&pool::load_of(&direct_key), is_timeout_err(&e));
-                    }
                     (log)(&format!(
                         "[直连] {host}{path} 失败({e}, {}ms), 链内下一个",
                         t0.elapsed().as_millis()
@@ -331,7 +274,6 @@ pub(in crate::server::mitm) async fn chain_fetch(
                 continue;
             }
         };
-        let mut guard = ChannelGuard::charge(pool::load_of(m), new_bytes, big);
         let t0 = Instant::now();
         // 请求的 Range 先抽出（mirror_do 会拿走 req）供 206 刀口校验。
         let req_range = req
@@ -343,16 +285,10 @@ pub(in crate::server::mitm) async fn chain_fetch(
             Ok(resp) => {
                 // 单流 206 刀口校验：错位回包按该家失败处理。
                 if let Some(e) = stream_start_mismatch(req_range.as_deref(), &resp) {
-                    if big {
-                        pool::mark_fail(&pool::load_of(m), false);
-                    }
                     (log)(&format!(
                         "[镜像] {host}{path} {m} 刀口不符({e}), 链内下一个"
                     ));
                     continue;
-                }
-                if big {
-                    pool::load_of(m).fail_until.store(0, Ordering::Relaxed);
                 }
                 // 仅首次用这家/换链/头过慢(>800ms)时记日志。
                 let first = quiet::first_time("mirror", m);
@@ -360,32 +296,20 @@ pub(in crate::server::mitm) async fn chain_fetch(
                 let ms = t0.elapsed().as_millis();
                 if first || rotated || ms > 800 {
                     (log)(&format!(
-                        "[镜像] {host}{path} via {m} (链位 {}/{len}, {} #{}, 头 {ms}ms)",
+                        "[镜像] {host}{path} via {m} (链位 {}/{len}, 头 {ms}ms)",
                         i + 1,
-                        if big { "ECT起点" } else { "链序起点" },
-                        start + 1,
                         len = chain.len(),
                     ));
                 }
                 crate::pool::MIRROR_BREAKER.clear(&chain_host);
                 let (mut parts, body) = resp.into_parts();
                 parts.extensions.insert("mirror");
-                // 逐帧记账（大文件域单流也走同一通道账）。
-                let body = http_body_util::BodyExt::map_frame(body, move |frame| {
-                    if let Some(n) = frame.data_ref().map(|d| d.len() as u64) {
-                        guard.on_frame(n);
-                    }
-                    frame
-                });
                 return Ok(hyper::Response::from_parts(
                     parts,
-                    BoxBody::new(body),
+                    body,
                 ));
             }
             Err(e) => {
-                if big {
-                    pool::mark_fail(&pool::load_of(m), is_timeout_err(&e));
-                }
                 (log)(&format!(
                     "[镜像] {host} {m} 失败({e}, {}ms), 链内下一个",
                     t0.elapsed().as_millis()

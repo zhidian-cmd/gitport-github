@@ -73,6 +73,8 @@ fn run() {
     let args: Vec<String> = std::env::args().collect();
     let headless = args.iter().any(|a| a == "-headless");
     let tray_mode = args.iter().any(|a| a == "-tray");
+    // -nopac：测试实例专用，不接管系统代理（避免顶掉用户正在用的代理）。
+    let no_pac = args.iter().any(|a| a == "-nopac");
     if let Some(p) = arg_value(&args, "-port") {
         config::set_proxy_port(p);
     }
@@ -113,6 +115,8 @@ fn run() {
     });
     if let Err(e) = server::start_proxy_with(&rt, srv, config::proxy_port()) {
         log_fn(&format!("代理启动失败: {e}"));
+    } else if no_pac {
+        log_fn(&format!("[启动] -nopac: 不接管系统代理"));
     } else {
         // 系统代理接管失败才留痕。
         if let Err(e) = settings::ensure_system_proxy() {
