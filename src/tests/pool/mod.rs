@@ -81,7 +81,8 @@ fn bad_route_row_does_not_wipe_table() {
     {"ip": "1.2.3.4", "sni": "baidu.com", "hosts": ["github.com"]},
     {"ip": "999.9.9.9", "hosts": ["github.com"]},
     {"ip": "5.6.7.8", "hosts": []}
-  ]
+  ],
+  "routes": [{"key": "github.com", "kind": "session"}]
 }"#,
     )
     .unwrap();
@@ -91,8 +92,11 @@ fn bad_route_row_does_not_wipe_table() {
     serial_load(&dir, Vec::new(), Some(log));
 
     let ips = target_ips("github.com");
-    assert_eq!(ips[0], "1.2.3.4", "用户条目必须在前且不被连坐");
-    assert!(ips.len() > 1, "种子应正常补边: {ips:?}");
+    assert_eq!(
+        ips,
+        vec!["1.2.3.4".to_string()],
+        "只读磁盘：坏行剔除，内置表不补边: {ips:?}"
+    );
     assert!(
         seen.lock()
             .unwrap()
@@ -102,6 +106,11 @@ fn bad_route_row_does_not_wipe_table() {
         seen.lock().unwrap()
     );
     assert!(dir.join("routes.json.bak").exists(), "有行写坏应备份原文件");
+    let b = std::fs::read_to_string(dir.join("routes.json")).unwrap();
+    assert!(
+        b.contains("1.2.3.4") && !b.contains("999.9.9.9"),
+        "内容坏应写回清理后的表: {b}"
+    );
 }
 
 /// 旧格式路由行按种子重建、原文件备份 .bak，不静默半重建。
@@ -159,42 +168,69 @@ fn former_direct_domains_now_pooled() {
         "api.mcp.github.com",
     ] {
         assert!(route::is_managed(host), "{host} 应进代理");
-        assert!(!target_ips(host).is_empty(), "{host} 应有种子补的 IP 边");
+        assert!(!target_ips(host).is_empty(), "{host} 应有路由 IP 边");
     }
     assert!(route::is_managed("github.com"), "普通域名照常进代理");
 }
 
 #[test]
-fn seed_topup_appends_missing_and_keeps_order() {
-    // 用户条目在前，种子只补缺；已存在的 IP 不重复。
+fn healthy_start_reads_disk_only() {
+    // 读得到就只用磁盘表：内置表不补 IP/边，文件一个字节不动。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     edges::clear_all();
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
-    std::fs::write(
-        dir.join("routes.json"),
-        r#"{
-  "ips": [{"ip": "9.9.9.9", "sni": "baidu.com", "hosts": ["*.githubusercontent.com"]}]
-}"#,
-    )
-    .unwrap();
+    let raw = r#"{
+  "ips": [{"ip": "9.9.9.9", "hosts": ["*.githubusercontent.com"]}],
+  "routes": [{"key": "*.githubusercontent.com", "kind": "content"}]
+}"#;
+    std::fs::write(dir.join("routes.json"), raw).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
     let log: LogFn = Arc::new(move |m: &str| sink.lock().unwrap().push(m.to_string()));
     serial_load(&dir, Vec::new(), Some(log));
-    let ips = target_ips("raw.githubusercontent.com");
-    assert_eq!(ips[0], "9.9.9.9", "用户手排顺序保留, 补缺只追加");
-    assert!(ips.len() > 1, "应叠加种子: {ips:?}");
-    assert!(
-        seen.lock().unwrap().iter().any(|l| l.contains("种子补缺")),
-        "补缺应打一行日志"
+    assert_eq!(
+        target_ips("raw.githubusercontent.com"),
+        vec!["9.9.9.9".to_string()],
+        "只用磁盘表，内置表不补边"
     );
-    // 补缺只进内存：手改文件保持原样，启动不做任何规范化重写。
-    let b = std::fs::read_to_string(dir.join("routes.json")).unwrap();
     assert!(
-        !b.contains("185.199.108-111.133"),
-        "启动不应改写手改表: {b}"
+        !seen.lock().unwrap().iter().any(|l| l.contains("重建")),
+        "健康启动不该触发重建: {:?}",
+        seen.lock().unwrap()
     );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("routes.json")).unwrap(),
+        raw,
+        "健康启动零写盘"
+    );
+    assert!(!dir.join("routes.json.bak").exists(), "健康启动不留备份");
+}
+
+#[test]
+fn unreadable_routes_triggers_rebuild_and_write() {
+    // 读不到（文件缺失 / 内容写坏）→ 用内置表重建并写盘，坏文件留 .bak。
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    edges::clear_all();
+    let dir = tmpdir();
+    crate::settings::save_worker_mirrors(Vec::new());
+    serial_load(&dir, Vec::new(), None);
+    let first = std::fs::read_to_string(dir.join("routes.json")).unwrap();
+    assert!(first.contains("\"ips\"") && first.contains("\"routes\""));
+    assert!(!target_ips("github.com").is_empty(), "重建后应有路由");
+
+    // 写坏内容再启动：备份 + 重建 + 写回。
+    std::fs::write(dir.join("routes.json"), "{ 这不是 JSON").unwrap();
+    serial_load(&dir, Vec::new(), None);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("routes.json.bak")).unwrap(),
+        "{ 这不是 JSON",
+        "坏文件应留 .bak"
+    );
+    let rebuilt = std::fs::read_to_string(dir.join("routes.json")).unwrap();
+    assert_eq!(rebuilt, first, "重建写盘结果应与种子一致");
+    let (doc, _) = parse_routes_tolerant(&rebuilt, None).expect("写回的表应可解析");
+    assert!(!doc.ips.is_empty() && !doc.routes.is_empty());
 }
 
 #[test]
@@ -212,10 +248,10 @@ fn encode_routes_roundtrip() {
         build_node(spec).unwrap()
     })
     .collect();
-    route::install(nodes);
+    route::install(nodes, seed_db().routes);
     route::set_latency("1.2.3.4", 111);
     let b = encode_routes();
-    // 镜像链/路由键分类都不落盘：前者唯一来源是 settings.json 注册表，后者硬编码。
+    // 镜像链不落盘：唯一来源是 settings.json 注册表；路由键与分类落在 routes 段。
     assert!(!b.contains("\"mirrors\""), "镜像链不再落盘: {b}");
     assert!(!b.contains("\"mirrors_big\""), "大文件链不再落盘: {b}");
     assert!(!b.contains("\"pac\""), "pac 不再落盘: {b}");
@@ -244,14 +280,56 @@ fn encode_routes_roundtrip() {
         "测速值应可回读"
     );
     let back: serde_json::Value = serde_json::from_str(&b).unwrap();
-    assert!(
-        back.get("hosts").is_none(),
-        "路由键不落盘(硬编码): {b}"
-    );
+    assert!(back.get("hosts").is_none(), "旧 hosts 段不落盘: {b}");
     let ips = back["ips"].as_array().expect("ips 应是数组");
     assert_eq!(ips.len(), 3);
     assert_eq!(ips[1]["ip"], "5.6.7.8");
-    assert_eq!(ips[2]["sni"], "");
+    // sni/verify 键已彻底删除：节点只剩 ip/hosts/latency。
+    assert!(ips[0].get("sni").is_none() && ips[0].get("verify").is_none(), "{b}");
+    // routes 是 {"域名": "分类"} 对象，整段一行；三种分类都落盘。
+    let routes = back["routes"].as_object().expect("routes 段应是对象");
+    assert_eq!(
+        routes.get("github.com").and_then(|v| v.as_str()),
+        Some("session")
+    );
+    assert!(routes.values().any(|v| v.as_str() == Some("session")));
+    assert!(routes.values().any(|v| v.as_str() == Some("content")));
+    assert!(!b.contains("\"key\""), "旧 key/kind 数组写法不再落盘: {b}");
+    assert_eq!(
+        b.lines()
+            .filter(|l| l.trim_start().starts_with("\"routes\""))
+            .count(),
+        1,
+        "routes 整段必须一行: {b}"
+    );
+    assert_eq!(
+        b.lines()
+            .filter(|l| l.trim_start().starts_with("{\"ip\""))
+            .count(),
+        3,
+        "每个节点一行: {b}"
+    );
+}
+
+#[test]
+fn legacy_routes_array_still_readable() {
+    // 旧数组格式照读，且健康启动不改写文件（老用户手改表不遭重建）。
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    edges::clear_all();
+    let dir = tmpdir();
+    let raw = r#"{"ips":[{"ip":"9.9.9.9","hosts":["github.com"]}],"routes":[{"key":"github.com","kind":"session"}]}"#;
+    std::fs::write(dir.join("routes.json"), raw).unwrap();
+    serial_load(&dir, Vec::new(), None);
+    assert_eq!(
+        target_ips("github.com"),
+        vec!["9.9.9.9".to_string()],
+        "旧格式应能装表"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("routes.json")).unwrap(),
+        raw,
+        "旧格式读得到就不写盘"
+    );
 }
 
 #[test]
@@ -399,7 +477,8 @@ fn mirror_chain_registry_is_sole_source() {
     std::fs::write(
         dir.join("routes.json"),
         r#"{
-  "ips": [{"ip": "140.82.112.3", "sni": "baidu.com", "hosts": ["github.com"]}],
+  "ips": [{"ip": "140.82.112.3", "hosts": ["github.com"]}],
+  "routes": [{"key": "github.com", "kind": "session"}],
   "mirrors_small": {"raw.githubusercontent.com": ["https://v4.gh-proxy.org"]}
 }"#,
     )
@@ -572,16 +651,16 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         dir.join("routes.json"),
         r#"{
   "ips": [
-    {"ip": "127.0.0.1", "sni": "a.example", "hosts": ["github.com"]},
-    {"ip": "127.0.0.2", "sni": "a.example", "hosts": ["github.com"]}
+    {"ip": "127.0.0.1", "hosts": ["github.com"]},
+    {"ip": "127.0.0.2", "hosts": ["github.com"]}
   ],
-  "hosts": {}
+  "routes": [{"key": "github.com", "kind": "session"}]
 }"#,
     )
     .unwrap();
     serial_load(&dir, Vec::new(), None);
 
-    let (conn, ip, _) = serial_dial_skip(
+    let (conn, ip) = serial_dial_skip(
         DialSkip {
             host: "github.com",
             tls_handshake: false,
@@ -605,7 +684,7 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
     }
 
     // 第二次：从驻留记号起步，直接拿 127.0.0.2（不再先撞被拒的那条）。
-    let (conn, ip, _) = serial_dial_skip(
+    let (conn, ip) = serial_dial_skip(
         DialSkip {
             host: "github.com",
             tls_handshake: false,
@@ -645,7 +724,7 @@ fn seeds_are_new_routes_format() {
             spec.ip
         );
     }
-    // 路由键与分类已硬编码在 route.rs，每行可编译由 route::tests::route_table_rows_all_valid 钉住。
+    // 路由键与分类来自 seeds.json 的 routes 段，每行合法由 route::tests::route_table_rows_all_valid 钉住。
 }
 
 /// 拨号顺序：游标 IP 优先；其余按实测延迟升序；未测的垫底并保持表序。
@@ -654,7 +733,6 @@ fn dial_order_cursor_first_then_latency_asc() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mk = |ip: &str, latency: u64| route::NodeIp {
         ip: ip.into(),
-        sni: String::new(),
         verify: String::new(),
         latency,
     };
@@ -711,7 +789,7 @@ fn codeload_route_isolated_to_verified_ips() {
     }
 }
 
-/// 镜像链不落盘回写：旧 mirrors* 段停读后落盘只有 ips。全程纯函数不碰磁盘真网。
+/// 镜像链不落盘回写：旧 mirrors* 段停读后落盘只有 ips + routes。全程纯函数不碰磁盘真网。
 #[test]
 fn mirror_chains_no_disk_write() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());

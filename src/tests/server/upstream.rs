@@ -163,27 +163,21 @@ fn credentials_stripped_only_on_pure_cdn_hosts() {
     assert!(!strip_credentials("github.com"), "会话域更不能剥");
 }
 
-/// 单通道日志须区分「会话域规则」与「候选不足」。
+/// 单通道日志须区分「串发规则」与「候选不足」。
 #[test]
 fn single_channel_reason_separates_rule_from_shortage() {
-    let rule = single_channel_reason(HostClass::Session, 0);
-    assert!(rule.contains("会话域"), "会话域优先，候选再多也按规则解释");
+    let rule = single_channel_reason(HostClass::Session);
+    assert!(rule.contains("单通道"), "串发单通道要说清");
     assert!(rule.contains("不开第二条"), "规则单通道要说清是不开，不是没得开");
 
-    let other = single_channel_reason(HostClass::Other, 4);
-    assert!(other.contains("大文件"), "大文件/文档站单通道要单独说");
-
-    let short = single_channel_reason(HostClass::Content, 1);
+    let short = single_channel_reason(HostClass::Content);
     assert!(short.contains("候选"), "候选不足单独说");
-    assert!(!short.contains("会话域"), "候选不足不许冒充会话域规则");
+    assert!(!short.contains("单通道串发"), "候选不足不许冒充串发规则");
 
-    // 会话域即使只剩 1 家，也仍按规则归因。
-    assert!(single_channel_reason(HostClass::Session, 0).contains("会话域"));
     assert_ne!(rule, short, "两种原因不能印成同一句话");
-    assert_ne!(other, rule);
 }
 
-/// host 三分类：内容域单通道竞速；会话域单通道自建优先；未标即其他（资产域复用优先）。
+/// host 三分类：内容域竞速；会话域单通道；未标即其他（资产域单通道）。
 #[test]
 fn host_classes_split_content_session_and_other() {
     let _g = crate::pool::TEST_LOCK
@@ -203,10 +197,9 @@ fn host_classes_split_content_session_and_other() {
     // 只主站族标 session；githubassets 归内容域。
     assert_eq!(host_class("githubassets.com"), HostClass::Content);
     assert_eq!(host_class("github.githubassets.com"), HostClass::Content);
-    assert_eq!(host_class("github.io"), HostClass::Other);
-    assert_eq!(host_class("githubapp.com"), HostClass::Other);
-    assert_eq!(host_class("codeload.github.com"), HostClass::Other);
-    assert!(!prefer_own_channel("githubassets.com"));
+    assert_eq!(host_class("github.io"), HostClass::Session);
+    assert_eq!(host_class("githubapp.com"), HostClass::Session);
+    assert_eq!(host_class("codeload.github.com"), HostClass::Session);
 
     assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Content);
     assert_eq!(
@@ -214,14 +207,14 @@ fn host_classes_split_content_session_and_other() {
         HostClass::Content
     );
 
-    // 资产域不标 content：单通道、复用优先。
+    // 资产域不标 content：单通道串发。
     assert_eq!(
         host_class("objects.githubusercontent.com"),
-        HostClass::Other
+        HostClass::Session
     );
     assert_eq!(
         host_class("release-assets.githubusercontent.com"),
-        HostClass::Other
+        HostClass::Session
     );
     // 只去 Fastly 边缘的子域（清单见 docs/CONFIG.md）。
     for h in [
@@ -238,17 +231,8 @@ fn host_classes_split_content_session_and_other() {
         "uploads.github.com",
         "api.mcp.github.com",
     ] {
-        assert_eq!(host_class(h), HostClass::Other, "{h} 应归「其他」");
-        assert!(!prefer_own_channel(h), "{h} 复用优先");
+        assert_eq!(host_class(h), HostClass::Session, "{h} 应归串发域");
     }
-
-    assert!(prefer_own_channel("github.com"), "会话域自建优先");
-    assert!(prefer_own_channel("api.github.com"), "api 也是会话域");
-    assert!(
-        !prefer_own_channel("objects.githubusercontent.com"),
-        "大文件：复用优先"
-    );
-    // raw.github.com 归「其他」，raw.githubusercontent.com 归内容域。
+    // raw.github.com 归串发域，raw.githubusercontent.com 归内容域。
     assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Content);
-    assert!(!prefer_own_channel("raw.githubusercontent.com"));
 }
