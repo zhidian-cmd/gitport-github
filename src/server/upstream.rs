@@ -56,31 +56,20 @@ const _: () = assert!(
     "TCP+TLS 拨号合计必须 > DIAL_SLOW_MS(1500), 否则慢成功检测窗失效"
 );
 
-/// host 三类：内容域竞速取最速；会话域单通道单 IP；其他单通道即用即建。
+/// host 两类：内容域竞速取最速；其余单通道串发。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HostClass {
     Content,
     Session,
-    Other,
 }
 
-/// 类别由 hosts 标志决定（数据驱动）：content 竞速短预算；session 单通道单 IP；未标即其他。
+/// 类别由 hosts 标志决定（数据驱动）：content 竞速；其余单通道串发。
 pub(crate) fn host_class(host: &str) -> HostClass {
     if pool::route::is_content(host) {
-        return HostClass::Content;
-    }
-    // 仅主站族标 session；内容型子域写进 ips 节点的 hosts 即豁免通配。
-    let on_risk_surface = pool::route::route_for(host).is_some_and(|row| row.flags.session);
-    if on_risk_surface {
-        HostClass::Session
+        HostClass::Content
     } else {
-        HostClass::Other
+        HostClass::Session
     }
-}
-
-/// 会话域：建连时自建优先，连上了再复用自己那条。
-pub(crate) fn prefer_own_channel(host: &str) -> bool {
-    host_class(host) == HostClass::Session
 }
 
 static CONN_POOL: std::sync::OnceLock<Mutex<HashMap<String, Vec<ConnSlot>>>> = std::sync::OnceLock::new();
@@ -98,21 +87,14 @@ pub const ERR_BUDGET_TIMEOUT: &str = "响应预算超时";
 /// 候选全被其他 host 认领：调用方稍候重查池；真拨失败不走此码。
 pub const ERR_ALL_CLAIMED: &str = "建连候选全被其他 host 认领";
 
-/// 门房：在给定 IP 里按占用率挑最闲的；only_owner = 会话域只认自建通道。
-pub(crate) fn pick(ips: &[String], only_owner: Option<&str>) -> Option<H2Upstream> {
+/// 门房：在给定 IP 里按占用率挑最闲的。
+pub(crate) fn pick(ips: &[String]) -> Option<H2Upstream> {
     let mut g = lock(conn_pool());
-    // 暂缓的 IP 先不发；全暂缓时 usable 原样返回。
-    let usable = pool::speed::usable(ips);
     // (分数, 是否顶到并发上限, 连接)
     let mut cands: Vec<(f64, bool, H2Upstream)> = Vec::new();
-    for ip in &usable {
+    for ip in ips {
         let Some(h) = g.get_mut(ip) else { continue };
         for c in h.iter() {
-            if let Some(owner) = only_owner {
-                if c.up.owner.as_deref() != Some(owner) {
-                    continue;
-                }
-            }
             // 溢出临时通道句柄只归触发者，不外发。
             if c.up.overflow {
                 continue;
@@ -153,12 +135,7 @@ pub async fn stream_on(
 
 /// 在给定 IP 集合里取活连接：按占用率挑最闲的那条。
 pub fn cached_h2_in(ips: &[String]) -> Option<H2Upstream> {
-    pick(ips, None)
-}
-
-/// 会话域只认自建通道，没有就返回 None 让调用方自建。
-pub fn cached_h2_own(host: &str, ips: &[String]) -> Option<H2Upstream> {
-    pick(ips, Some(host))
+    pick(ips)
 }
 
 /// 通道打分（pick/channels_for 共用）：占用率最小者胜；调用方须已持 conn_pool 锁。
@@ -271,33 +248,6 @@ pub(crate) fn channels_snapshot() -> Vec<(String, Vec<(String, u32, u32, u64)>)>
     let mut out: Vec<(String, Vec<(String, u32, u32, u64)>)> = groups.into_iter().collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
-}
-
-/// 池中已有活连接的 IP（拨号 skip 用），"有无通道"的唯一口径。
-pub(crate) fn occupied_ips(ips: &[String]) -> Vec<String> {
-    let g = lock(conn_pool());
-    ips.iter()
-        .filter(|ip| g.get(ip.as_str()).is_some_and(|h| !h.is_empty()))
-        .cloned()
-        .collect()
-}
-
-/// 该 IP 在池中的通道条数（溢出闸据此判能否再开）。
-pub(crate) fn conn_count_on_ip(ip: &str) -> usize {
-    lock(conn_pool()).get(ip).map(|h| h.len()).unwrap_or(0)
-}
-
-/// 黑洞处置（会话域）：notify 该 IP 首条通道关闭信号，驱动自摘出池。
-pub(crate) fn cull_channel(ip: &str) {
-    let close = {
-        let g = lock(conn_pool());
-        g.get(ip)
-            .and_then(|h| h.first())
-            .map(|c| c.up.close.clone())
-    };
-    if let Some(c) = close {
-        c.notify_one();
-    }
 }
 
 /// 驱动清扫用：(闲置秒数, 在途流数, 是否溢出)；不在池里 = (0,0,false)。
@@ -433,7 +383,7 @@ pub(crate) async fn h2_dial(
     skip_ips: &[String],
 ) -> Result<H2Upstream, String> {
     let t_dial = std::time::Instant::now();
-    let (conn_io, ip, sni) = pool::serial_dial_skip(
+    let (conn_io, ip) = pool::serial_dial_skip(
         pool::DialSkip {
             host,
             tls_handshake: true,
@@ -448,13 +398,6 @@ pub(crate) async fn h2_dial(
     if dial_ms as u64 >= DIAL_SLOW_MS {
         pool::cursor_note(host, &ip, false);
     }
-    let form = if sni.is_empty() {
-        "无"
-    } else if sni == host {
-        "真名"
-    } else {
-        "伪装"
-    };
     let t_h2 = std::time::Instant::now();
     // h2 谈不成 = IP 建不成通道，进全局死亡退避。
     let up = h2_from_dialed(host, conn_io, &ip, log)
@@ -468,17 +411,16 @@ pub(crate) async fn h2_dial(
     let up = store_h2(&ip, up);
     // 分段计时落一行（拨号 vs h2 握手）。
     (log)(&format!(
-        "[上游] {host} <- {ip} ({form}SNI 直连, h2, 拨{dial_ms}ms+握手{h2_ms}ms)"
+        "[上游] {host} <- {ip} (无SNI直连, h2, 拨{dial_ms}ms+握手{h2_ms}ms)"
     ));
     Ok(up)
 }
 
 /// 单通道原因文案。
-fn single_channel_reason(class: HostClass, free: usize) -> String {
+fn single_channel_reason(class: HostClass) -> String {
     match class {
-        HostClass::Session => "会话域固定同一 IP, 不开第二条(防风控)".to_string(),
-        HostClass::Other => "大文件/文档站: 单通道".to_string(),
-        HostClass::Content => format!("可用候选仅 {free} 家, 不够开第二条"),
+        HostClass::Session => "单通道串发: 不开第二条".to_string(),
+        HostClass::Content => "内容域候选不足: 单通道".to_string(),
     }
 }
 
@@ -522,7 +464,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
                 return;
             }
             let t0 = Instant::now();
-            let conn = match pool::dial::dial_one(&node.ip, &node.sni, &node.verify, true).await {
+            let conn = match pool::dial::dial_one(&node.ip, &node.verify, true).await {
                 Ok(c) => c,
                 Err(e) => {
                     pool::release_dial(&node.ip);
@@ -641,39 +583,20 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
 }
 
 /// 串发建连（会话域/低频域恒单腿）：全局认领保证同 IP 同时只一条腿；只建新的不查池。
-async fn dial_h2_race(
-    host: &str,
-    log: &LogFn,
-    occupied: &[String],
-) -> Result<H2Upstream, String> {
+async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<H2Upstream, String>>(4);
-    let targets = pool::route::dial_targets(host).unwrap_or_default();
-    let ips: Vec<String> = targets.iter().map(|t| t.ip.clone()).collect();
-    let distinct = ips.len();
-    // 会话域跳过已有通道的 IP；内容域/其他不管。
-    let session = host_class(host) == HostClass::Session;
-    let free = if session {
-        distinct.saturating_sub(occupied.len())
-    } else {
-        distinct
-    };
-    if free == 0 {
-        // 会话域候选全被占：立即交兜底。
-        return Err(format!("{host} 候选均已有通道, 请重查连接池"));
-    }
     // 单腿串发：候选按游标+延迟序逐个试。
     tokio::spawn({
         let host = host.to_string();
         let log2 = log.clone();
-        let skip = occupied.to_vec();
         async move {
-            let r = h2_dial(&host, &log2, &skip).await;
+            let r = h2_dial(&host, &log2, &[]).await;
             let _ = tx.send(r).await;
         }
     });
     (log)(&format!(
         "[建连] {host} 单通道({})",
-        single_channel_reason(host_class(host), free)
+        single_channel_reason(host_class(host))
     ));
     // 等串发结果用绝对硬窗（同 BUILD_WAIT_SECS）；串发独立跑，超窗只影响本请求。
     let dl = tokio::time::Instant::now() + Duration::from_secs(pool::BUILD_WAIT_SECS);
@@ -703,18 +626,11 @@ pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String
     if targets.is_empty() {
         return Err(format!("{host} 候选 IP 全部在边冷却中, 走 fallback"));
     }
-    let ips: Vec<String> = targets.iter().map(|t| t.ip.clone()).collect();
-    // 会话域跳过已有通道的 IP；内容域/其他传空试全部候选。
-    let occupied = if host_class(host) == HostClass::Session {
-        occupied_ips(&ips)
-    } else {
-        Vec::new()
-    };
-    // 内容域：多路竞速 + 首包排名，只留最快一条入池。
+    // 内容域：多路竞速 + 首包排名，只留最快一条入池；其余单腿串发。
     if host_class(host) == HostClass::Content {
         return race_build(host, log).await;
     }
-    dial_h2_race(host, log, &occupied).await
+    dial_h2_race(host, log).await
 }
 /// 流式直通响应头预算 1800s（30 分钟）：git push 大包收完校验才应答。
 pub const STREAM_HEAD_BUDGET_SECS: u64 = 1800;

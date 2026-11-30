@@ -25,7 +25,7 @@ mod redirect_memo;
 pub(crate) use download::discover_template;
 use defuse::gh_defuse;
 
-const SESSION_REQUEST_BUDGET: Duration = Duration::from_secs(4); // 会话域响应头预算
+const SESSION_REQUEST_BUDGET: Duration = Duration::from_millis(2500); // 会话域响应头预算
 pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> bool {
     if authority.is_none() || !crate::settings::mitm() {
         return false;
@@ -315,11 +315,7 @@ async fn stream_passthrough(
         .map(|t| t.ip)
         .collect::<Vec<_>>();
     let (fut, send, guard, up) = 'conn: {
-        let cached = if upstream::prefer_own_channel(host) {
-            upstream::cached_h2_own(host, &ips)
-        } else {
-            upstream::cached_h2_in(&ips)
-        };
+        let cached = upstream::cached_h2_in(&ips);
         if let Some(up) = cached {
             match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
@@ -613,7 +609,6 @@ fn meter_body(
                 w.ip,
                 crate::config::BLACKHOLE_FIRST_BYTE_MS
             ));
-            pool::on_channel_blackhole(&w.host, &w.ip, &w.log);
         });
     }
     // 闭包持有 inner，生命周期跟 body 走。
@@ -724,7 +719,7 @@ async fn dns_direct_fetch(
         let up = if let Some(up) = upstream::cached_h2_in(std::slice::from_ref(&ip)) {
             up
         } else {
-            let conn = match pool::dial::dial_one(&ip, host, host, true).await {
+            let conn = match pool::dial::dial_one(&ip, host, true).await {
                 Ok(c) => c,
                 Err(e) => {
                     (log)(&format!("[DNS直连] {host} <- {ip} 拨号失败({e})"));

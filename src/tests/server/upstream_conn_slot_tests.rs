@@ -190,67 +190,6 @@ async fn overflow_only_pool_never_hands_out_overflow_handle() {
     let _ = lock(conn_pool()).remove(ip);
 }
 
-/// 只有真连接算已有通道，空壳不算占用。
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn empty_entry_is_not_an_occupied_channel() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-
-    let ip = "9.9.9.4";
-    {
-        let mut g = lock(conn_pool());
-        g.entry(ip.to_string()).or_default();
-    }
-    assert!(
-        occupied_ips(&[ip.to_string()]).is_empty(),
-        "没有连接的条目不算占用"
-    );
-    store_h2(ip, mk_up(ip).await);
-    assert_eq!(
-        occupied_ips(&[ip.to_string()]),
-        vec![ip.to_string()],
-        "真正有连接才算占用"
-    );
-    let _ = lock(conn_pool()).remove(ip);
-
-}
-
-/// 会话域优先用自己建的通道：池里另有公共连接时也不去蹭，没有自己的才退回任意。
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn session_host_prefers_own_channel_over_public() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-
-    let own_ip = "9.9.7.1";
-    let public_ip = "9.9.7.2";
-    let mut own = mk_up(own_ip).await;
-    own.owner = Some("api.github.com".into());
-    let own_id = own.id;
-    store_h2(own_ip, own);
-    let mut public = mk_up(public_ip).await;
-    public.owner = Some("raw.githubusercontent.com".into());
-    store_h2(public_ip, public);
-
-    let ips = vec![own_ip.to_string(), public_ip.to_string()];
-    let up = cached_h2_own("api.github.com", &ips).expect("应有连接");
-    assert_eq!(up.id, own_id, "会话域先认自己建的通道");
-
-    // 自己没建过：入口不抢公共，返回 None，让调用方去自建。
-    let ips_public_first = vec![public_ip.to_string(), own_ip.to_string()];
-    assert!(
-        cached_h2_own("gist.github.com", &ips_public_first).is_none(),
-        "入口只认自己的通道；公共连接留给拨号失败后的兜底"
-    );
-
-    let _ = lock(conn_pool()).remove(own_ip);
-    let _ = lock(conn_pool()).remove(public_ip);
-
-}
-
 /// 选路看空闲：一条顶到并发上限，请求该落到另一条闲着的，哪怕它慢一点。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
@@ -361,7 +300,7 @@ async fn probe_content_edges() {
             };
             let dialed = match tokio::time::timeout(
                 Duration::from_secs(12),
-                dial_one(&ip, "baidu.com", verify, true),
+                dial_one(&ip, verify, true),
             )
             .await
             {
@@ -459,7 +398,7 @@ async fn probe_new_hosts() {
             for anchor in &anchors {
                 match tokio::time::timeout(
                     Duration::from_secs(8),
-                    dial_one(ip, "baidu.com", anchor, true),
+                    dial_one(ip, anchor, true),
                 )
                 .await
                 {
@@ -517,7 +456,7 @@ async fn probe_cross_sni_reuse() {
 
     let ip = "140.82.112.21";
     let log: crate::util::LogFn = Arc::new(|_: &str| {});
-    let dialed = dial_one(ip, "api.mcp.github.com", "api.mcp.github.com", true)
+    let dialed = dial_one(ip, "api.mcp.github.com", true)
         .await
         .expect("api.mcp 握手应成功");
     let up = h2_from_dialed("api.mcp.github.com", dialed, ip, &log)
@@ -559,7 +498,7 @@ async fn probe_baseline_actions() {
     for ip in ["140.82.112.21", "140.82.113.22", "140.82.114.21"] {
         let dialed = match tokio::time::timeout(
             Duration::from_secs(8),
-            dial_one(ip, "baidu.com", "actions.githubusercontent.com", true),
+            dial_one(ip, "actions.githubusercontent.com", true),
         )
         .await
         {
