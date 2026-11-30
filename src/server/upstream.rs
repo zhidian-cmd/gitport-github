@@ -1,4 +1,6 @@
-﻿//! 上游 HTTP 客户端：直连腿 boring 自管 h2（fresh 语义），镜像腿 标准 TLS + h1 共享池；取用统一走 pool::get_or_build。
+﻿//! 上游客户端 + 通道池。角色分工：通道池（本文件）只存货接申请——h2 按 IP
+//! 记账、h1.1 一连接一驱动一次一请求；拨号搭建归建连机器人（pool/builder.rs），
+//! 镜像归镜像机器人（download/mirror.rs）。h2 取用统一走 pool::get_or_build。
 use super::protocol::{empty_body, BoxBody};
 use crate::pool::{self, dial::Dialed};
 use crate::util::{lock, now_ms, LogFn};
@@ -951,6 +953,133 @@ pub fn mirror_client(log: &LogFn) -> &'static LegacyClient<MirrorConnector, BoxB
     })
 }
 pub const MAX_REPLAY_BODY: usize = 1024 * 1024;
+
+// ---- h1.1 通道池：一条 TCP 连接 = 一个 http/1.1 驱动 = 一次一个请求 ----
+// 存货按 IP 记账（同 h2 池形状）；拨号搭建归建连机器人，本文件只接申请。
+// http/1.1 的 SendRequest 不可 Clone：一条通道一个主人，取货即所有权移交。
+
+/// h1.1 通道句柄：一次只跑一个请求，多条通道各跑各的——独立 TCP 拥塞窗口
+/// 互不连累。Drop 通道连接即断。
+/// close/send 待 download 门接入后启用（现仅建连入库存货）。
+#[allow(dead_code)]
+pub struct H1Upstream {
+    pub ip: String,
+    /// 进程内唯一 ID：驱动结束时按它自摘出池。
+    pub id: u64,
+    /// 建连 host（语义同 h2 通道 owner），取货按它对号。
+    pub owner: Option<String>,
+    /// 主动关闭信号：不要了 notify 一下，驱动退出即断 IO。
+    pub close: Arc<tokio::sync::Notify>,
+    pub(crate) send: hyper::client::conn::http1::SendRequest<BoxBody>,
+}
+
+static H1_POOL: std::sync::OnceLock<Mutex<HashMap<String, Vec<H1Upstream>>>> =
+    std::sync::OnceLock::new();
+
+fn h1_pool() -> &'static Mutex<HashMap<String, Vec<H1Upstream>>> {
+    H1_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 入池：建连机器人交货。
+pub fn store_h1(ip: &str, up: H1Upstream) {
+    h1_pool()
+        .lock()
+        .unwrap()
+        .entry(ip.to_string())
+        .or_default()
+        .push(up);
+}
+
+/// 取货：按建连 host 清点库存，取走 n 条（所有权移交调用方）。
+pub fn take_h1_channels(host: &str, n: usize) -> Vec<H1Upstream> {
+    let mut g = h1_pool().lock().unwrap();
+    let mut out = Vec::new();
+    for v in g.values_mut() {
+        let mut i = 0;
+        while i < v.len() && out.len() < n {
+            if v[i].owner.as_deref() == Some(host) {
+                out.push(v.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if out.len() >= n {
+            break;
+        }
+    }
+    g.retain(|_, v| !v.is_empty());
+    out
+}
+
+/// 按 IP 清点 h1.1 通道（状态行/测试用，随申请入口待启用）。
+#[allow(dead_code)]
+pub fn h1_count_on_ip(ip: &str) -> usize {
+    h1_pool()
+        .lock()
+        .unwrap()
+        .get(ip)
+        .map(|v| v.len())
+        .unwrap_or(0)
+}
+
+/// 驱动结束自摘。
+fn drop_h1_id(ip: &str, id: u64) {
+    if let Some(v) = h1_pool().lock().unwrap().get_mut(ip) {
+        v.retain(|u| u.id != id);
+    }
+}
+
+/// http/1.1 握手：连接交给驱动任务——断开自摘，notify 即退出断 IO
+/// （客户端 http1 无优雅收尾，Drop 即关连接）。
+pub async fn h1_from_dialed(
+    host: &str,
+    conn_io: Dialed,
+    ip: &str,
+) -> Result<H1Upstream, String> {
+    let (send, mut conn) = tokio::time::timeout(
+        Duration::from_secs(crate::config::H1_HANDSHAKE_TIMEOUT_SECS),
+        hyper::client::conn::http1::handshake(TokioIo::new(conn_io)),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "h1.1 握手超时({}s): {host}",
+            crate::config::H1_HANDSHAKE_TIMEOUT_SECS
+        )
+    })?
+    .map_err(|e| format!("h1.1 握手失败: {e}"))?;
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let close = Arc::new(tokio::sync::Notify::new());
+    let (ip2, id2, close2) = (ip.to_string(), id, close.clone());
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = close2.notified() => {}
+            _ = &mut conn => {}
+        }
+        drop(conn); // 通知关闭或服务端断开：Drop 即断 IO
+        drop_h1_id(&ip2, id2);
+    });
+    Ok(H1Upstream {
+        ip: ip.to_string(),
+        id,
+        owner: Some(host.to_string()),
+        close,
+        send,
+    })
+}
+
+/// h1.1 通道申请入口（download 门尚未接入）：报 host + 数量，先清库存，
+/// 缺口由建连机器人拨号补齐（串发逻辑出最优 IP），取货交清单。池子不拨号
+/// ——拨号是机器人的活。
+#[allow(dead_code)]
+pub async fn request_h1_channels(host: &str, n: usize, log: &LogFn) -> Vec<H1Upstream> {
+    let mut out = take_h1_channels(host, n);
+    if out.len() < n {
+        pool::builder::build_h1_legs(host, n - out.len(), log).await;
+        out.extend(take_h1_channels(host, n - out.len()));
+    }
+    out
+}
 /// 客户端是否接受指定压缩编码：裸 token = 默认接受；q=0/0.0/0.000 = 明确拒绝。
 fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
     let Some(v) = req

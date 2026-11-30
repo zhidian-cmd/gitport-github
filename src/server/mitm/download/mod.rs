@@ -12,9 +12,9 @@
 //! 干扰），爬坡+建连时间后仍哑就从已交付字节发续传 Range 拼接上位，客户
 //! 端响应从头到尾不断。原通道中途复活则救援作废，代价仅一次拨号。
 
-pub(crate) mod crew;
+pub(crate) mod mirror;
 
-pub(crate) use crew::discover_template;
+pub(crate) use mirror::discover_template;
 #[cfg(test)]
 #[path = "../../../tests/server/mitm/download.rs"]
 mod tests;
@@ -162,7 +162,7 @@ pub(crate) fn is_download_class(host: &str, path: &str) -> bool {
     if matches!(
         h.as_str(),
         "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
-    ) || crew::is_release_asset_path(&h, path)
+    ) || mirror::is_release_asset_path(&h, path)
     {
         return true;
     }
@@ -244,7 +244,7 @@ async fn channel_fetch_one(
     let no_body: Option<Bytes> = None;
     // 镜像通道：原逻辑一发一收。
     if let Some(m) = &ch.name {
-        let req = crew::mirror_request(out, m, orig_url)?;
+        let req = mirror::mirror_request(out, m, orig_url)?;
         let resp = stream_on(&ch.up, &req, &no_body, HEAD_BUDGET)
             .await
             .map(|(r, _)| r)?;
@@ -253,14 +253,14 @@ async fn channel_fetch_one(
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        crew::validate_mirror_response(had_range, resp.status().as_u16(), ct)
+        mirror::validate_mirror_response(had_range, resp.status().as_u16(), ct)
             .map_err(|e| format!("{m} {e}"))?;
         let req_range = out
             .headers()
             .get("range")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        if let Some(e) = crew::stream_start_mismatch(req_range.as_deref(), &resp) {
+        if let Some(e) = mirror::stream_start_mismatch(req_range.as_deref(), &resp) {
             return Err(format!("{m} {e}"));
         }
         return Ok((resp, None));
@@ -270,7 +270,7 @@ async fn channel_fetch_one(
     let mut cur_url = ch.resolved.clone().unwrap_or_else(|| orig_url.to_string());
     let mut hops = 0usize;
     loop {
-        let req = crew::request_for_url(out, &cur_url)?;
+        let req = mirror::request_for_url(out, &cur_url)?;
         let resp = stream_on(&up, &req, &no_body, HEAD_BUDGET)
             .await
             .map(|(r, _)| r)?;
@@ -300,13 +300,13 @@ async fn channel_fetch_one(
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        crew::validate_mirror_response(had_range, resp.status().as_u16(), ct)?;
+        mirror::validate_mirror_response(had_range, resp.status().as_u16(), ct)?;
         let req_range = out
             .headers()
             .get("range")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        if let Some(e) = crew::stream_start_mismatch(req_range.as_deref(), &resp) {
+        if let Some(e) = mirror::stream_start_mismatch(req_range.as_deref(), &resp) {
             return Err(e);
         }
         // 跟过跳或终点有变：回写新通道+终点 URL。
@@ -574,8 +574,8 @@ pub(in crate::server::mitm) async fn enter(
     if !admissible(out.method(), host, &path) {
         return None;
     }
-    let chain_host = crew::mirror_chain_host(host, &path);
-    let chain = crew::mirror_chain(&chain_host);
+    let chain_host = mirror::mirror_chain_host(host, &path);
+    let chain = mirror::mirror_chain(&chain_host);
     if chain.is_empty() {
         return None; // 零镜像：交回原链路（直连兜底）
     }
@@ -1071,7 +1071,7 @@ async fn rescue_channel_for(src: &Channel, chain_host: &str, log: &LogFn) -> Res
 /// 救援拨号：并发发车（全链镜像 + 一条直连），先建先用；窗内全灭算失败。
 /// 晚建成的通道已入镜像池（mirror_channel 先 store 后回报），不浪费。
 async fn fast_dial_channel(chain_host: &str, log: &LogFn) -> Result<Channel, String> {
-    let chain = crew::mirror_chain(chain_host);
+    let chain = mirror::mirror_chain(chain_host);
     let (tx, mut rx) = tokio::sync::mpsc::channel(chain.len() + 1);
     for m in &chain {
         let m = m.clone();

@@ -1,4 +1,5 @@
 ﻿//! 连接池：ips×hosts 二部图为唯一权威；内容域竞速取最速，会话/低频域串发（游标驻留/失败前移），统一走 get_or_build。
+pub mod builder;
 pub mod dial;
 pub mod edges;
 pub mod probe;
@@ -811,54 +812,13 @@ pub fn on_channel_blackhole(host: &str, ip: &str, log: &LogFn) {
                 "[黑洞] {host} {ip} 暂缓(数据窗零字节), 触发全量换血"
             ));
             if speed::try_begin_rebuild(host) {
-                ensure_coverage(host, log.clone());
+                builder::ensure_coverage(host, log.clone());
             }
         }
         _ => {
             speed::bench(ip);
         }
     }
-}
-
-/// 建连机器人：把 host 缺通道的 IP 都建出来（一 IP 一条），直接入池，去留交给真实流量。
-fn ensure_coverage(host: &str, log: LogFn) {
-    let host = host.to_string();
-    tokio::spawn(async move {
-        use crate::server::upstream as chan;
-        let targets = route::dial_targets(&host).unwrap_or_default();
-        let mut built = 0usize;
-        for t in targets {
-            // 只补没通道且不在冷却的 IP；有通道的不动。
-            if chan::conn_count_on_ip(&t.ip) > 0 || dial_cooling(&t.ip, &t.sni) {
-                continue;
-            }
-            let host2 = host.clone();
-            let log2 = log.clone();
-            let dial_job = async move {
-                // 拨号/握手失败各落一行日志。
-                let conn = match dial::dial_one(&t.ip, &t.sni, &t.verify, true).await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        (log2)(&format!("[池] {host2} {} 拨号失败({e}), 本轮跳过", t.ip));
-                        return;
-                    }
-                };
-                let up = match chan::h2_from_dialed(&host2, conn, &t.ip, &log2).await {
-                    Ok(u) => u,
-                    Err(e) => {
-                        (log2)(&format!("[池] {host2} {} h2 握手失败({e}), 本轮跳过", t.ip));
-                        return;
-                    }
-                };
-                let _ = chan::store_h2(&t.ip, up);
-                (log2)(&format!("[池] {host2} 新通道 {} 入池", t.ip));
-            };
-            tokio::spawn(dial_job);
-            built += 1;
-        }
-        // 派发数非建成数，仅报派了几条腿。
-        (log)(&format!("[池] {host} 换血: 派发 {built} 腿"));
-    });
 }
 
 /// 竞速候选准备：滤死亡冷却→滤暂缓（全滤空回退全表）；调用方须非会话域。
@@ -994,8 +954,8 @@ pub fn report_failure(up: &crate::server::upstream::H2Upstream, host: &str, fres
     }
 }
 
-// 下载门镜像链已整体挪到 download/crew.rs：镜像与串发表（IP 通道退避/游标）
-// 无关，crew::mirror_chain 直接查 settings.json 注册表，不走内存中转。
+// 下载门镜像链已整体挪到 download/mirror.rs：镜像与串发表（IP 通道退避/游标）
+// 无关，mirror::mirror_chain 直接查 settings.json 注册表，不走内存中转。
 
 /// 熔断：按 host 记账，过期惰性清除，硬顶防沉淀。
 pub struct Breaker {
@@ -1047,8 +1007,8 @@ impl Breaker {
 }
 
 #[cfg(test)]
-#[path = "../tests/pool/dial_crew_tests.rs"]
-mod dial_crew_tests;
+#[path = "../tests/pool/dial_tests.rs"]
+mod dial_tests;
 
 #[cfg(test)]
 #[path = "../tests/pool/mod.rs"]

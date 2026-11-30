@@ -352,5 +352,5 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
 }
 
 #[cfg(test)]
-#[path = "../../../tests/server/mitm/crew.rs"]
+#[path = "../../../tests/server/mitm/mirror.rs"]
 mod tests;

@@ -318,7 +318,7 @@ pub async fn dial_tls_simple(host: &str) -> std::io::Result<BoringTls> {
     dial_tls_simple_budget(host, TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS).await
 }
 
-/// 拨号预算可调版：镜像 crew 用 tcp 2s / tls 2s；其余调用方走 config 常数的 dial_tls_simple。
+/// 拨号预算可调版：镜像腿拨号用 tcp 2s / tls 2s；其余调用方走 config 常数的 dial_tls_simple。
 pub async fn dial_tls_simple_budget(
     host: &str,
     tcp_ms: u64,
@@ -337,6 +337,43 @@ pub async fn dial_tls_simple_budget(
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "镜像拨号超时"))??;
     let _ = tcp.set_nodelay(true);
     tls_handshake(ssl, tcp, "镜像 ", tls_ms).await
+}
+
+/// h1.1 拨号原语：ALPN 只报 http/1.1（服务器只能选它），按指定 IP 建独立
+/// TLS 连接；同一 IP 连开多条即多条独立拥塞窗口。建连机器人专用。
+pub async fn dial_h1_budget(
+    ip: &str,
+    sni: &str,
+    verify: &str,
+    tcp_ms: u64,
+    tls_ms: u64,
+) -> std::io::Result<BoringTls> {
+    let mut ssl = client_ssl(verify, sni, None)?;
+    ssl.set_alpn_protos(b"\x08http/1.1")
+        .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
+    apply_cached_session(&mut ssl, sni);
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(tcp_ms),
+        TcpStream::connect((ip, dial_port())),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "h1.1 拨号超时"))??;
+    let _ = tcp.set_nodelay(true);
+    let tls = tls_handshake(ssl, tcp, "h1.1 ", tls_ms).await?;
+    // 快速失败：服务器不守约选了别的协议（理论上报价 h1.1 只可能回它或空）。
+    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
+    if !proto.is_empty() && proto != b"http/1.1" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("上游未协商出 http/1.1(得到 {:?})", String::from_utf8_lossy(proto)),
+        ));
+    }
+    Ok(tls)
+}
+
+/// h1.1 拨号：预算走 config 常数。
+pub async fn dial_h1(ip: &str, sni: &str, verify: &str) -> std::io::Result<BoringTls> {
+    dial_h1_budget(ip, sni, verify, TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS).await
 }
 
 #[cfg(test)]
