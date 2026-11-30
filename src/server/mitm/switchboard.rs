@@ -24,7 +24,7 @@ pub(super) async fn dispatch(
     axum::response::Response<BoxBody>,
 > {
     let is_simple = is_simple(out_body.method());
-    // 下载门：四类 GET 通道池直通；不接/全灭一律回下方原链路。
+    // 下载门：四类 GET 通道池直通；仅零镜像配置不接手回原链路（全灭直接 502）。
     if is_simple {
         if let Some(resp) = download::enter(log, out_body, host, info).await {
             return Ok((resp, "download"));

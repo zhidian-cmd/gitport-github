@@ -1,7 +1,7 @@
 // TEST_LOCK 跨 await 独占全局路由表/连接池（测试用 current_thread runtime）。
 #![allow(clippy::await_holding_lock)]
 use super::*;
-use crate::server::mitm::download::mirror;
+use crate::server::mitm::download::download_picker;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -314,7 +314,7 @@ fn legacy_mirrors_segments_are_no_longer_read() {
         "gist.githubusercontent.com",
     ] {
         assert!(
-            mirror::mirror_chain(h).is_empty(),
+            download_picker::mirror_chain(h).is_empty(),
             "{h} 旧段链不得收编, 注册表为空则链为空"
         );
     }
@@ -353,7 +353,7 @@ fn fresh_install_mirror_lands_in_all_chains() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     crate::settings::save_worker_mirrors(Vec::new());
     assert!(
-        mirror::mirror_chain("raw.githubusercontent.com").is_empty(),
+        download_picker::mirror_chain("raw.githubusercontent.com").is_empty(),
         "前置: 全新安装链应为空"
     );
     // 模拟 UI 添加并启用一个镜像：settings 存即可，download 直查注册表。
@@ -374,14 +374,14 @@ fn fresh_install_mirror_lands_in_all_chains() {
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
     ] {
-        let c = mirror::mirror_chain(h);
+        let c = download_picker::mirror_chain(h);
         assert!(
             c.contains(&"https://my-worker.example.com".to_string()),
             "{h} 链必须收到启用中的镜像(全新安装也必须生效): {c:?}"
         );
     }
     assert!(
-        mirror::mirror_chain("raw.githubusercontent.com").is_empty(),
+        download_picker::mirror_chain("raw.githubusercontent.com").is_empty(),
         "raw 普通流量无镜像概念, 不得灌链"
     );
     // 清场：正规路径删除，注册表恢复空。
@@ -414,9 +414,9 @@ fn mirror_chain_registry_is_sole_source() {
         "release-assets.githubusercontent.com",
     ] {
         assert!(
-            mirror::mirror_chain(h).is_empty(),
+            download_picker::mirror_chain(h).is_empty(),
             "{h} 链必须为空(注册表是唯一来源): {:?}",
-            mirror::mirror_chain(h)
+            download_picker::mirror_chain(h)
         );
     }
     assert!(
@@ -438,7 +438,7 @@ fn mirror_chain_registry_is_sole_source() {
         invalid: false,
     }])
     .unwrap();
-    let media = mirror::mirror_chain("media.githubusercontent.com");
+    let media = download_picker::mirror_chain("media.githubusercontent.com");
     assert_eq!(
         media,
         vec!["https://my-self.example.com".to_string()],

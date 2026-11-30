@@ -1,5 +1,6 @@
 //! download 门判定纯逻辑测试（镜像竞速直通版，不碰网络）。
 use super::*;
+use crate::server::mitm::download::download_picker::clone_with_range;
 
 #[test]
 fn gate_accepts_only_four_classes() {
@@ -151,4 +152,29 @@ async fn quiet_timer_fires_on_freeze_and_resets_on_data() {
     );
     tokio::time::sleep(Duration::from_millis(10)).await;
     assert!(!timer.poll(&mut cx, last_data, threshold));
+}
+
+/// 零字节探测请求构造：Range 覆盖原值，其余头保留。
+#[test]
+fn clone_with_range_overrides_range_only() {
+    let out = hyper::Request::builder()
+        .method(http::Method::GET)
+        .uri("https://github.com/o/r/releases/download/v1/a.zip")
+        .header("accept", "*/*")
+        .header("range", "bytes=100-999")
+        .body(protocol::empty_body())
+        .unwrap();
+    let probe = clone_with_range(&out, "bytes=0-0").unwrap();
+    assert_eq!(
+        probe.headers().get("range").unwrap(),
+        "bytes=0-0",
+        "Range 必须被覆盖为 0-0"
+    );
+    assert_eq!(
+        probe.headers().get("accept").unwrap(),
+        "*/*",
+        "其余头必须原样保留"
+    );
+    assert_eq!(probe.uri(), out.uri());
+    drop(out);
 }

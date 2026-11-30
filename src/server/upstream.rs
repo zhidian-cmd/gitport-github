@@ -1,6 +1,6 @@
 ﻿//! 上游客户端 + 通道池。角色分工：通道池（本文件）只存货接申请——h2 按 IP
 //! 记账、h1.1 一连接一驱动一次一请求；拨号搭建归建连机器人（pool/builder.rs），
-//! 镜像归镜像机器人（download/mirror.rs）。h2 取用统一走 pool::get_or_build。
+//! 下载 h1.1 优选机器人归 download/download_picker.rs。h2 取用统一走 pool::get_or_build。
 use super::protocol::{empty_body, BoxBody};
 use crate::pool::{self, dial::Dialed};
 use crate::util::{lock, now_ms, LogFn};
@@ -959,9 +959,7 @@ pub const MAX_REPLAY_BODY: usize = 1024 * 1024;
 // http/1.1 的 SendRequest 不可 Clone：一条通道一个主人，取货即所有权移交。
 
 /// h1.1 通道句柄：一次只跑一个请求，多条通道各跑各的——独立 TCP 拥塞窗口
-/// 互不连累。Drop 通道连接即断。
-/// close/send 待 download 门接入后启用（现仅建连入库存货）。
-#[allow(dead_code)]
+/// 互不连累。Drop 即通知驱动断 IO（归栈的通道持有克隆不受影响）。
 pub struct H1Upstream {
     pub ip: String,
     /// 进程内唯一 ID：驱动结束时按它自摘出池。
@@ -971,6 +969,37 @@ pub struct H1Upstream {
     /// 主动关闭信号：不要了 notify 一下，驱动退出即断 IO。
     pub close: Arc<tokio::sync::Notify>,
     pub(crate) send: hyper::client::conn::http1::SendRequest<BoxBody>,
+}
+
+impl Drop for H1Upstream {
+    fn drop(&mut self) {
+        self.close.notify_one();
+    }
+}
+
+/// h1.1 开流：ready 后发请求（一次一个，正好"通道"语义），预算罩响应头。
+pub(crate) async fn stream_on_h1(
+    up: &mut H1Upstream,
+    req: Request<BoxBody>,
+    budget: Duration,
+) -> Result<Response<BoxBody>, String> {
+    let fut = async {
+        up.send
+            .ready()
+            .await
+            .map_err(|e| format!("h1.1 连接不可用: {e}"))?;
+        up.send
+            .send_request(req)
+            .await
+            .map_err(|e| format!("h1.1 请求失败: {e}"))
+    };
+    match tokio::time::timeout(budget, fut).await {
+        Ok(r) => r.map(|resp| {
+            // http1 体是 Incoming：包成统一 BoxBody（io::Error 口径）。
+            resp.map(|b| BoxBody::new(BodyExt::map_err(b, std::io::Error::other)))
+        }),
+        Err(_) => Err(ERR_BUDGET_TIMEOUT.to_string()),
+    }
 }
 
 static H1_POOL: std::sync::OnceLock<Mutex<HashMap<String, Vec<H1Upstream>>>> =

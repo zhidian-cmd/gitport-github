@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn release_asset_path_gate() {
-    use crate::server::mitm::download::mirror::is_release_asset_path;
+    use crate::server::mitm::download::download_picker::is_release_asset_path;
     // 先锁住全局表并装回种子，再判（断言依赖种子 hosts 声明）。
     let _g = crate::pool::TEST_LOCK
         .lock()
