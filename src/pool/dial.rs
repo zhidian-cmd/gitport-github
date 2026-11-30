@@ -1,4 +1,4 @@
-//! 握手执行器：SNI 与校验名解耦（SNI 骗墙，证书按组锚点校验）；BoringSSL 造 Chrome 指纹。
+//! 握手执行器：默认不发 ClientHello SNI，证书按目标 host 校验；域名拨镜像由调用方自带 SNI=host。BoringSSL 造 Chrome 指纹。
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use boring::ssl::{NameType, Ssl, SslContextBuilder, SslMethod, SslSession, SslVerifyMode};
@@ -172,8 +172,9 @@ fn default_ssl_context() -> std::io::Result<&'static boring::ssl::SslContext> {
     Ok(CTX.get().expect("上下文刚已写入"))
 }
 
-/// SNI=sni（非空才发扩展），校验名=verify；ca_pem 为测试信任锚。
-fn client_ssl(verify: &str, sni: &str, ca_pem: Option<&str>) -> std::io::Result<Ssl> {
+/// 证书按 verify（目标 host）校验，不发 SNI；ca_pem 为测试信任锚。
+/// 域名拨号（镜像腿）需要 SNI 时由调用方拿到 Ssl 后自行 set_hostname。
+fn client_ssl(verify: &str, ca_pem: Option<&str>) -> std::io::Result<Ssl> {
     let mut ssl = match ca_pem {
         None => {
             Ssl::new(default_ssl_context()?).map_err(|e| io_err(format!("Ssl 初始化失败: {e}")))?
@@ -186,11 +187,6 @@ fn client_ssl(verify: &str, sni: &str, ca_pem: Option<&str>) -> std::io::Result<
         }
     };
 
-    // sni 非空即 ClientHello SNI，空串无扩展；校验名=verify（与 SNI 解耦）。
-    if !sni.is_empty() {
-        ssl.set_hostname(sni)
-            .map_err(|e| io_err(format!("SNI 设置失败: {e}")))?;
-    }
     let param = ssl.param_mut();
     param.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
     match verify.parse::<std::net::IpAddr>() {
@@ -215,9 +211,8 @@ async fn tls_handshake(ssl: Ssl, tcp: TcpStream, label: &str, tls_ms: u64) -> st
     .map_err(|e| io_err(format!("{label}TLS 握手失败: {e}")))
 }
 
-async fn tls_connect(sni: &str, verify: &str, tcp: TcpStream) -> std::io::Result<BoringTls> {
-    let mut ssl = client_ssl(verify, sni, None)?;
-    apply_cached_session(&mut ssl, sni);
+async fn tls_connect(verify: &str, tcp: TcpStream) -> std::io::Result<BoringTls> {
+    let ssl = client_ssl(verify, None)?;
     let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?;
     let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
     if proto != b"h2" {
@@ -264,10 +259,9 @@ pub fn set_dial_port(p: u16) {
     TEST_DIAL_PORT.store(p, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// 拨一条内核：调用方持闸门名额；TCP → 可选 TLS（SNI 骗墙，按 verify 校验）。
+/// 拨一条内核：调用方持闸门名额；TCP → 可选 TLS（无 SNI，按 verify 校验）。
 async fn dial_one_inner(
     ip: &str,
-    sni: &str,
     verify: &str,
     tls_handshake: bool,
 ) -> std::io::Result<Dialed> {
@@ -284,25 +278,19 @@ async fn dial_one_inner(
         return Ok(Dialed::Plain(tcp));
     }
 
-    let tls = tls_connect(sni, verify, tcp).await?;
+    let tls = tls_connect(verify, tcp).await?;
     Ok(Dialed::Tls(tls))
 }
 
 /// 拨一条：TCP → 可选 TLS。带全局闸门，供常规请求走。
-pub async fn dial_one(
-    ip: &str,
-    sni: &str,
-    verify: &str,
-    tls_handshake: bool,
-) -> std::io::Result<Dialed> {
+pub async fn dial_one(ip: &str, verify: &str, tls_handshake: bool) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
-    dial_one_inner(ip, sni, verify, tls_handshake).await
+    dial_one_inner(ip, verify, tls_handshake).await
 }
 
 /// IP 测速专用：返回 (连接, 拨号毫秒, 排队毫秒)；计时从拿到闸门名额后起，排队不计入 latency。
 pub async fn dial_one_timed(
     ip: &str,
-    sni: &str,
     verify: &str,
     tls_handshake: bool,
 ) -> std::io::Result<(Dialed, u64, u64)> {
@@ -310,7 +298,7 @@ pub async fn dial_one_timed(
     let _permit = gate_acquire().await;
     let queued_ms = t_wait.elapsed().as_millis() as u64;
     let t0 = std::time::Instant::now();
-    let d = dial_one_inner(ip, sni, verify, tls_handshake).await?;
+    let d = dial_one_inner(ip, verify, tls_handshake).await?;
     Ok((d, t0.elapsed().as_millis() as u64, queued_ms))
 }
 
@@ -324,7 +312,10 @@ pub async fn dial_tls_simple_budget(
     tcp_ms: u64,
     tls_ms: u64,
 ) -> std::io::Result<BoringTls> {
-    let mut ssl = client_ssl(host, host, None)?;
+    let mut ssl = client_ssl(host, None)?;
+    // 域名拨镜像：SNI 带 host 自身（CF 多租户靠它选站点），证书仍按 host 校验。
+    ssl.set_hostname(host)
+        .map_err(|e| io_err(format!("SNI 设置失败: {e}")))?;
     // 镜像腿报价 h2 + HTTP/1.1：CF 系多协商出 h2，单连接多路复用（探针 mirror_h2_body_probe）。
     ssl.set_alpn_protos(b"\x02h2\x08http/1.1")
         .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
@@ -343,15 +334,13 @@ pub async fn dial_tls_simple_budget(
 /// TLS 连接；同一 IP 连开多条即多条独立拥塞窗口。建连机器人专用。
 pub async fn dial_h1_budget(
     ip: &str,
-    sni: &str,
     verify: &str,
     tcp_ms: u64,
     tls_ms: u64,
 ) -> std::io::Result<BoringTls> {
-    let mut ssl = client_ssl(verify, sni, None)?;
+    let mut ssl = client_ssl(verify, None)?;
     ssl.set_alpn_protos(b"\x08http/1.1")
         .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
-    apply_cached_session(&mut ssl, sni);
     let tcp = tokio::time::timeout(
         Duration::from_millis(tcp_ms),
         TcpStream::connect((ip, dial_port())),
@@ -372,8 +361,8 @@ pub async fn dial_h1_budget(
 }
 
 /// h1.1 拨号：预算走 config 常数。
-pub async fn dial_h1(ip: &str, sni: &str, verify: &str) -> std::io::Result<BoringTls> {
-    dial_h1_budget(ip, sni, verify, TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS).await
+pub async fn dial_h1(ip: &str, verify: &str) -> std::io::Result<BoringTls> {
+    dial_h1_budget(ip, verify, TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS).await
 }
 
 #[cfg(test)]

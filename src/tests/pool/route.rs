@@ -1,6 +1,6 @@
 ﻿use super::*;
 
-/// 造节点：路由行来自硬编码表，测试只注入节点（拨号边）。
+/// 造节点：路由行来自种子 routes 段，测试只注入节点（拨号边）。
 fn install_nodes(jsons: &[&str]) {
     let nodes: Vec<IpNode> = jsons
         .iter()
@@ -9,21 +9,21 @@ fn install_nodes(jsons: &[&str]) {
             super::super::build_node(spec).expect("节点应可编译")
         })
         .collect();
-    install(nodes);
+    install(nodes, super::super::seed_db().routes);
 }
 
-/// 硬编码表每一行都必须能通过键校验（防手滑写坏常量表静默丢行）。
+/// 种子 routes 段每一行都必须能通过键校验（防手滑写坏种子静默丢行）。
 #[test]
 fn route_table_rows_all_valid() {
-    for (k, kind) in ROUTE_TABLE {
-        assert!(RouteRow::new(k, *kind).is_ok(), "硬编码行 {k:?} 写坏");
-    }
-    assert!(ROUTE_TABLE.len() >= 25, "路由键数量异常: {}", ROUTE_TABLE.len());
+    let specs = super::super::seed_db().routes;
+    let rows: Vec<RouteRow> = specs.iter().filter_map(|s| RouteRow::new(&s.key, s.kind).ok()).collect();
+    assert_eq!(rows.len(), specs.len(), "种子路由键有写坏的");
+    assert!(specs.len() >= 25, "路由键数量异常: {}", specs.len());
     // 明细行必须压得过通配：*.githubusercontent.com 的 content 不得吞掉渲染族。
-    let content_rows: Vec<&str> = ROUTE_TABLE
+    let content_rows: Vec<&str> = specs
         .iter()
-        .filter(|(_, k)| matches!(k, Kind::Content))
-        .map(|(k, _)| *k)
+        .filter(|s| s.kind == Kind::Content)
+        .map(|s| s.key.as_str())
         .collect();
     assert_eq!(content_rows, ["*.githubusercontent.com", "githubassets.com"]);
 }
@@ -182,7 +182,7 @@ fn cursor_keys_follow_routes() {
 /// 坏键在校验期就拒绝：空、缺域名、通配不在开头、带协议/路径。
 #[test]
 fn invalid_rows_are_rejected() {
-    let bad = |key: &str| RouteRow::new(key, Kind::Plain).is_err();
+    let bad = |key: &str| RouteRow::new(key, Kind::Session).is_err();
     assert!(bad(""), "空键");
     assert!(bad("example"), "没有点，不像域名");
     assert!(bad("https://x.com"), "带协议");
@@ -203,13 +203,13 @@ fn latency_note_and_sink_semantics() {
         )
         .unwrap(),
     )
-    .unwrap()]);
+    .unwrap()], super::super::seed_db().routes);
     set_latency("9.9.9.9", 800);
     set_latency("9.9.9.9", 200);
     assert_eq!(latency_of("9.9.9.9"), 200, "测速直写：后一次覆盖前一次");
     set_latency("8.8.8.8", 0);
     assert_eq!(latency_of("8.8.8.8"), 0, "表外 IP no-op 不炸");
-    install(vec![]); // 清场
+    install(vec![], Vec::new()); // 清场
 }
 
 /// build_node：范围/非法写法拒绝。
@@ -229,13 +229,12 @@ fn dial_targets_dedup_and_filter() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[
-        r#"{"ip":"1.1.1.1","sni":"baidu.com","verify":"github.com","hosts":["github.com"]}"#,
+        r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#,
         r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#,
         r#"{"ip":"2.2.2.2","hosts":["github.com"]}"#,
     ]);
     let t = dial_targets("github.com").expect("应命中");
     assert_eq!(t.len(), 2, "同 IP 去重");
-    assert_eq!(t[0].sni, "baidu.com");
     crate::pool::edges::mark_reject("1.1.1.1", "github.com");
     let t2 = dial_targets("github.com").expect("应命中");
     assert_eq!(t2.len(), 1, "黑边被滤");
@@ -246,15 +245,15 @@ fn dial_targets_dedup_and_filter() {
     crate::pool::edges::clear_all();
 }
 
-/// 节点 verify 留空 = 回退按目标 host 校验。
+/// 证书校验名按目标 host 自动填（代码生成，非配置键）。
 #[test]
-fn empty_verify_falls_back_to_host() {
+fn verify_auto_fills_target_host() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    install_nodes(&[r#"{"ip":"1.1.1.1","sni":"baidu.com","hosts":["github.com"]}"#]);
+    install_nodes(&[r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#]);
     let t = dial_targets("GitHub.com").expect("应命中");
-    assert_eq!(t[0].verify, "github.com", "空锚点回退为小写目标 host");
+    assert_eq!(t[0].verify, "github.com", "校验名自动填小写目标 host");
     crate::pool::edges::clear_all();
 }
 
@@ -278,7 +277,7 @@ fn wildcard_key_stall_filters_subdomain_dial() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    install_nodes(&[r#"{"ip":"1.1.1.1","sni":"baidu.com","hosts":["*.githubusercontent.com"]}"#]);
+    install_nodes(&[r#"{"ip":"1.1.1.1","hosts":["*.githubusercontent.com"]}"#]);
     crate::pool::edges::mark_stall("1.1.1.1", "*.githubusercontent.com");
     let t = dial_targets("raw.githubusercontent.com").expect("通配命中");
     assert!(t.is_empty(), "按路由键记的冷却必须滤到子域查询");

@@ -456,7 +456,6 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
                 None,
             )
             .await
-            .map(|(c, ip, _)| (c, ip))
         };
         if let Ok((conn, ip)) = dialed {
             return Ok((conn, ip));

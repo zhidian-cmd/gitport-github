@@ -198,10 +198,10 @@ async fn miss_dead_upstream_releases_waiters() {
         dir.join("routes.json"),
         r#"{
   "ips": [
-    {"ip": "127.0.0.1", "sni": "a.example", "hosts": ["github.githubassets.com"]},
-    {"ip": "127.0.0.2", "sni": "a.example", "hosts": ["github.githubassets.com"]}
+    {"ip": "127.0.0.1", "hosts": ["github.githubassets.com"]},
+    {"ip": "127.0.0.2", "hosts": ["github.githubassets.com"]}
   ],
-  "hosts": {"github.githubassets.com": {}}
+  "routes": [{"key": "githubassets.com", "kind": "content"}]
 }"#,
     )
     .unwrap();

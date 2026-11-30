@@ -524,12 +524,12 @@ pub(crate) fn retire(key: &str) {
 /// 直连 h1.1 通道：路由表候选最优 IP 拨号；表外 host（跟跳落点如 S3）真名 SNI 直拨。
 async fn direct_h1_channel(host: &str) -> Result<Channel, String> {
     if let Some(t) = crate::pool::dial_candidates(host).into_iter().next() {
-        if let Ok(tls) = dial::dial_h1(&t.ip, &t.sni, &t.verify).await {
+        if let Ok(tls) = dial::dial_h1(&t.ip, &t.verify).await {
             let up = upstream::h1_from_dialed(host, Dialed::Tls(tls), &t.ip).await?;
             return Ok(Channel { name: None, resolved: None, up, ramp: None });
         }
     }
-    let tls = dial::dial_h1(host, host, host)
+    let tls = dial::dial_h1(host, host)
         .await
         .map_err(|e| format!("{host} h1.1 拨号失败: {e}"))?;
     let up = upstream::h1_from_dialed(host, Dialed::Tls(tls), host).await?;
@@ -547,7 +547,7 @@ async fn mirror_h1_channel(
         .trim_start_matches("http://")
         .to_string();
     let r = async {
-        let tls = dial::dial_h1(&bare, &bare, &bare)
+        let tls = dial::dial_h1(&bare, &bare)
             .await
             .map_err(|e| format!("{m} h1.1 拨号失败: {e}"))?;
         let up = upstream::h1_from_dialed(&bare, Dialed::Tls(tls), &bare).await?;

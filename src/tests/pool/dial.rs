@@ -87,7 +87,6 @@ fn analyze(buf: &[u8]) -> ClientHelloObs {
 
 async fn handshake_probe(
     host: &str,
-    mode: &str,
     material: &(String, String, String),
 ) -> std::io::Result<ClientHelloObs> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -112,7 +111,7 @@ async fn handshake_probe(
             }
         });
     let tcp = TcpStream::connect(addr).await?;
-    let mut ssl = client_ssl(host, mode, Some(&ca_pem))?;
+    let mut ssl = client_ssl(host, Some(&ca_pem))?;
     ssl.param_mut().set_time(1_577_836_800); // 2020-01-01 00:00:00 UTC
     let mut tls = tokio_boring::SslStreamBuilder::new(ssl, tcp)
         .connect()
@@ -130,62 +129,18 @@ async fn handshake_probe(
 }
 
 #[tokio::test]
-async fn real_mode_sends_host_sni_with_grease() {
+async fn no_sni_dial_has_grease() {
     let Some(material) = official_material() else {
         eprintln!("跳过: 未找到 boring 测试证书目录(编译过 boring 后重试, 或设 BORING_TEST_DIR)");
         return;
     };
-    let obs = handshake_probe(OFFICIAL_HOST, OFFICIAL_HOST, &material)
-        .await
-        .unwrap();
-    assert_eq!(obs.sni.as_deref(), Some(OFFICIAL_HOST));
+    let obs = handshake_probe(OFFICIAL_HOST, &material).await.unwrap();
+    assert_eq!(obs.sni, None, "默认拨号不发 SNI");
     assert!(obs.grease, "Chrome 指纹(GREASE)应存在: {obs:?}");
 }
 
 #[tokio::test]
-async fn fake_mode_sends_fake_sni_but_verifies_host() {
-    let Some(material) = official_material() else {
-        eprintln!("跳过: 未找到 boring 测试证书目录(编译过 boring 后重试, 或设 BORING_TEST_DIR)");
-        return;
-    };
-    let obs = handshake_probe(OFFICIAL_HOST, "baidu.com", &material)
-        .await
-        .unwrap();
-    assert_eq!(obs.sni.as_deref(), Some("baidu.com"));
-    assert!(obs.grease);
-}
-
-#[tokio::test]
-#[ignore = "真实网络直连 GitHub，仅诊断用，非 CI 稳定项"]
-async fn real_network_boring_dial_probe() {
-    let host = "github.com";
-    for (mode, ip) in [("fake:baidu.com", "140.82.114.4"), ("real", "140.82.112.3")] {
-        match tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            let tcp = TcpStream::connect((ip, 443))
-                .await
-                .map_err(|e| format!("TCP 连接失败: {e}"))?;
-            let ssl = client_ssl(host, mode, None).map_err(|e| format!("client_ssl: {e}"))?;
-            tokio_boring::SslStreamBuilder::new(ssl, tcp)
-                .connect()
-                .await
-                .map_err(|e| format!("TLS 握手失败: {e}"))
-        })
-        .await
-        {
-            Ok(Ok(tls)) => {
-                eprintln!(
-                    "[{mode}] {ip} 拨号成功 h2={:?}",
-                    tls.ssl().selected_alpn_protocol()
-                );
-            }
-            Ok(Err(e)) => eprintln!("[{mode}] {ip} 失败: {e}"),
-            Err(_) => eprintln!("[{mode}] {ip} 超时"),
-        }
-    }
-}
-
-#[tokio::test]
-async fn fake_mode_rejects_wrong_host() {
+async fn wrong_host_fails_verification() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let Some(material) = official_material() else {
@@ -199,7 +154,7 @@ async fn fake_mode_rejects_wrong_host() {
         let _ = tokio_boring::accept(&acceptor, tcp).await;
     });
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let mut ssl = client_ssl("wrong.example", "fake:baidu.com", Some(&ca_pem)).unwrap();
+    let mut ssl = client_ssl("wrong.example", Some(&ca_pem)).unwrap();
     ssl.param_mut().set_time(1_577_836_800); // 同上：官方材料过期，回拨验证时间
     let r = tokio_boring::SslStreamBuilder::new(ssl, tcp)
         .connect()
@@ -211,7 +166,7 @@ async fn fake_mode_rejects_wrong_host() {
     let _ = server.await;
 }
 
-/// 会话恢复：首拨存 ticket、二拨注入必须命中；SNI 用唯一键防竞争，acceptor 复用同一个。
+/// 会话恢复：首拨存 ticket、二拨注入必须命中；域名拨号时 set_hostname 供缓存分键，acceptor 复用同一个。
 #[tokio::test]
 async fn session_resumed_on_second_dial() {
     let Some(material) = official_material() else {
@@ -236,7 +191,8 @@ async fn session_resumed_on_second_dial() {
     let sni = "sess-resume-test"; // 独立缓存键；校验名恒为 foobar.com 不受 SNI 影响
     let first = {
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let mut ssl = client_ssl(OFFICIAL_HOST, sni, Some(&ca_pem)).unwrap();
+        let mut ssl = client_ssl(OFFICIAL_HOST, Some(&ca_pem)).unwrap();
+        ssl.set_hostname(sni).unwrap(); // 域名拨号语义：SNI 供 session 缓存分键
         ssl.param_mut().set_time(1_577_836_800);
         let mut tls = tokio_boring::SslStreamBuilder::new(ssl, tcp)
             .connect()
@@ -257,7 +213,8 @@ async fn session_resumed_on_second_dial() {
 
     let second = {
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let mut ssl = client_ssl(OFFICIAL_HOST, sni, Some(&ca_pem)).unwrap();
+        let mut ssl = client_ssl(OFFICIAL_HOST, Some(&ca_pem)).unwrap();
+        ssl.set_hostname(sni).unwrap(); // 域名拨号语义：SNI 供 session 缓存分键
         ssl.param_mut().set_time(1_577_836_800);
         apply_cached_session(&mut ssl, sni);
         let mut tls = tokio_boring::SslStreamBuilder::new(ssl, tcp)

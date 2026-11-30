@@ -1,5 +1,5 @@
 //! 路由表：二部图，ips 节点 × 路由键行，边 = 节点服务该路由键。
-//! 路由键与分类是架构定死的，硬编码在本文件——routes.json 只存 ips 实测数据。
+//! 路由键与分类来自 seeds.json 的 routes 段（编译进种子），代码无硬编码 host。
 
 use super::edges;
 use crate::util::lock;
@@ -9,80 +9,40 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 路由键分类（内部判定用，不是配置开关）：
-/// - Content：内容域，短响应头预算、竞速拨号、游标不记。
-/// - Session：会话域，跨 IP 是风控特征，own 过滤只认自建通道。
-/// - Plain：其余（串发 + 复用优先；docs 家族等明细行压过 session 通配）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// - Content：内容域，竞速拨号、游标不记。
+/// - Session：其余（串发 + 复用优先）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
     Content,
     Session,
-    Plain,
 }
 
-/// 全量路由键与分类。裸键含自身+子域，`*.` 仅子域，最长键胜。
-/// 明细行（docs.github.com 家族、渲染族、资产域等）必须排在通配之外独立成行，
-/// 靠最长键胜压过 `*.github.com` / `*.githubusercontent.com` 的通配分类。
-const ROUTE_TABLE: &[(&str, Kind)] = &[
-    // 主站族：会话域（跨 IP 风控）。
-    ("github.com", Kind::Session),
-    ("*.github.com", Kind::Session),
-    ("api.github.com", Kind::Session),
-    // 内容族：竞速。
-    ("*.githubusercontent.com", Kind::Content),
-    ("githubassets.com", Kind::Content),
-    // Fastly 边缘族：压过 *.github.com 的 session 通配。
-    ("docs.github.com", Kind::Plain),
-    ("desktop.github.com", Kind::Plain),
-    ("pages.github.com", Kind::Plain),
-    ("skills.github.com", Kind::Plain),
-    ("archiveprogram.github.com", Kind::Plain),
-    ("socialimpact.github.com", Kind::Plain),
-    ("raw.github.com", Kind::Plain),
-    ("support.github.com", Kind::Plain),
-    ("resources.github.com", Kind::Plain),
-    ("uploads.github.com", Kind::Plain),
-    ("agent.github.com", Kind::Plain),
-    ("api.mcp.github.com", Kind::Plain),
-    // 独立 TLD 域。
-    ("github.io", Kind::Plain),
-    ("githubapp.com", Kind::Plain),
-    // 渲染族：压过 *.githubusercontent.com 的 content 通配（脱离内容竞速池）。
-    ("copilot-proxy.githubusercontent.com", Kind::Plain),
-    ("viewscreen.githubusercontent.com", Kind::Plain),
-    ("notebooks.githubusercontent.com", Kind::Plain),
-    ("render.githubusercontent.com", Kind::Plain),
-    ("cloud-camo.githubusercontent.com", Kind::Plain),
-    ("experiments.githubusercontent.com", Kind::Plain),
-    ("github-production-user-asset-6210df1e.githubusercontent.com", Kind::Plain),
-    ("github.githubusercontent.com", Kind::Plain),
-    // 源码包域：独立串发行，不蹭 github.com 裸键。
-    ("codeload.github.com", Kind::Plain),
-    // release 资产域：下载门管辖，复用优先。
-    ("objects-origin.githubusercontent.com", Kind::Plain),
-    ("objects.githubusercontent.com", Kind::Plain),
-    ("release-assets.githubusercontent.com", Kind::Plain),
-];
+/// seeds.json routes 段一条：路由键 + 分类。裸键含自身+子域，`*.` 仅子域，最长键胜。
+#[derive(Debug, Clone, Deserialize)]
+pub struct RouteSpec {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default = "default_kind")]
+    pub kind: Kind,
+}
 
-/// host 侧分类位（由 Kind 投影；direct 已死，github 族没有直连行）。
+fn default_kind() -> Kind {
+    Kind::Session
+}
+
+/// host 侧分类位（由 Kind 投影）。
 #[derive(Debug, Clone, Default)]
 pub struct Flags {
-    /// 内容域：短响应头预算（2s）、竞速拨号、游标不记。
+    /// 内容域：竞速拨号、游标不记。
     pub content: bool,
-    /// 会话域：跨 IP 是风控特征，own 过滤只认自建通道。
-    pub session: bool,
 }
 
-/// `ips` 块一条：伪装身份 + 支持的路由键。`ip` 末段支持 `a-b` 展开。
+/// `ips` 块一条：IP + 支持的路由键。
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct IpSpec {
     #[serde(default)]
     pub ip: String,
-    /// ClientHello SNI：骗墙用，与目标 host 无关。
-    #[serde(default)]
-    pub sni: String,
-    /// 证书校验锚点：空 = 按目标 host 校验；填则任意（域名由 :authority 定）。
-    #[serde(default)]
-    pub verify: String,
     /// 本节点服务的路由键列表。
     #[serde(default)]
     pub hosts: Vec<String>,
@@ -107,14 +67,12 @@ where
     }
 }
 
-/// 运行时节点：单个具体 IP + 伪装身份。
+/// 运行时节点：单个具体 IP。
 #[derive(Debug)]
 pub struct IpNode {
     /// 原始 ip 表达式，落盘回写用。
     pub raw: String,
     pub ips: Vec<String>,
-    pub sni: String,
-    pub verify: String,
     /// 服务的路由键。
     pub hosts: Vec<String>,
     /// 拨号实测毫秒：事件回流更新（原子量）。
@@ -126,19 +84,17 @@ impl Clone for IpNode {
         Self {
             raw: self.raw.clone(),
             ips: self.ips.clone(),
-            sni: self.sni.clone(),
-            verify: self.verify.clone(),
             hosts: self.hosts.clone(),
             latency: AtomicU64::new(self.latency.load(Ordering::Relaxed)),
         }
     }
 }
 
-/// 拨号候选：一个具体 IP 的完整伪装身份。
+/// 拨号候选：一个具体 IP + 运行时校验名（= 目标 host，代码自动填）+ 拨号实测毫秒。
 #[derive(Clone, Debug)]
 pub struct NodeIp {
     pub ip: String,
-    pub sni: String,
+    /// 证书校验名：dial_targets 按目标 host 自动填，非配置键。
     pub verify: String,
     /// 拨号实测毫秒（0 = 未测）：串发排序用。
     pub latency: u64,
@@ -185,16 +141,8 @@ impl RouteRow {
         Ok(Self {
             rank: bare.len(),
             key: key.to_string(),
-            flags: match kind {
-                Kind::Content => Flags {
-                    content: true,
-                    session: false,
-                },
-                Kind::Session => Flags {
-                    content: false,
-                    session: true,
-                },
-                Kind::Plain => Flags::default(),
+            flags: Flags {
+                content: kind == Kind::Content,
             },
             bare,
             sub_only,
@@ -214,11 +162,11 @@ impl RouteRow {
     }
 }
 
-/// 硬编码表 → 路由行。
-fn build_rows() -> Vec<RouteRow> {
-    ROUTE_TABLE
+/// 种子 routes 段 → 路由行（坏键跳过，启动日志由调用方给）。
+fn build_rows(specs: &[RouteSpec]) -> Vec<RouteRow> {
+    specs
         .iter()
-        .filter_map(|(k, kind)| RouteRow::new(k, *kind).ok())
+        .filter_map(|s| RouteRow::new(&s.key, s.kind).ok())
         .collect()
 }
 
@@ -248,39 +196,12 @@ impl Topology {
 
 static TABLE: Mutex<Option<Arc<Topology>>> = Mutex::new(None);
 
-/// 黑洞惩罚：ip → (到期毫秒, 惩罚延迟)；独立带过期表，60s 到期失效，不跨重启。
-static BLACKHOLE_PENALTY: std::sync::LazyLock<Mutex<HashMap<String, (u64, u64)>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-
-const BLACKHOLE_PENALTY_MS: u64 = 60_000;
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// 读有效延迟：惩罚未过期取较大者（不沉过未测的 0），过期还原真实值。
-fn effective_latency(ip: &str, real: u64) -> u64 {
-    let now = now_ms();
-    let mut g = lock(&*BLACKHOLE_PENALTY);
-    match g.get(ip) {
-        Some(&(until, penalty)) if now < until => real.max(penalty),
-        Some(_) => {
-            g.remove(ip);
-            real
-        }
-        None => real,
-    }
-}
-
 /// host → 命中下标；装载后不变，缓存无需失效。
 static MEMO: Mutex<Option<HashMap<String, Option<usize>>>> = Mutex::new(None);
 
-/// 装载路由表（启动一次；测试可反复调用）。路由行来自硬编码表，节点来自实测数据。
-pub fn install(nodes: Vec<IpNode>) {
-    let topo = Arc::new(Topology::build(build_rows(), nodes));
+/// 装载路由表（启动一次；测试可反复调用）。路由行来自 routes.json 的 routes 段，节点来自实测数据。
+pub fn install(nodes: Vec<IpNode>, specs: Vec<RouteSpec>) {
+    let topo = Arc::new(Topology::build(build_rows(&specs), nodes));
     *lock(&TABLE) = Some(topo);
     *lock(&MEMO) = Some(HashMap::new());
 }
@@ -357,13 +278,8 @@ pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
             }
             out.push(NodeIp {
                 ip: ip.clone(),
-                sni: node.sni.clone(),
-                verify: if node.verify.is_empty() {
-                    host_lower.clone()
-                } else {
-                    node.verify.clone()
-                },
-                latency: effective_latency(ip, node.latency.load(Ordering::Relaxed)),
+                verify: host_lower.clone(), // 无配置锚点：按目标 host 自动校验
+                latency: node.latency.load(Ordering::Relaxed),
             });
         }
     }
@@ -387,11 +303,9 @@ pub fn set_latency(ip: &str, ms: u64) {
         return;
     };
     topo.nodes[i].latency.store(ms, Ordering::Relaxed);
-    // 清掉旧黑洞惩罚。
-    lock(&*BLACKHOLE_PENALTY).remove(ip);
 }
 
-/// 测速目标：全部 IP 展开（ip/sni/verify/latency），表序；verify 空取节点首个路由键裸域名；不过滤冷却/可用性。
+/// 测速目标：全部 IP 展开（ip/verify/latency），表序；verify 取节点首个路由键裸域名；不过滤冷却/可用性。
 pub fn probe_targets() -> Vec<NodeIp> {
     let topo = match lock(&TABLE).as_ref() {
         Some(t) => t.clone(),
@@ -414,39 +328,12 @@ pub fn probe_targets() -> Vec<NodeIp> {
             let primary_host = primary.get(&ni).cloned().unwrap_or_default();
             out.push(NodeIp {
                 ip: ip.clone(),
-                sni: node.sni.clone(),
-                verify: if node.verify.is_empty() {
-                    primary_host
-                } else {
-                    node.verify.clone()
-                },
+                verify: primary_host,
                 latency: node.latency.load(Ordering::Relaxed),
             });
         }
     }
     out
-}
-
-/// 黑洞降权：实测翻倍（3s~10s）沉到已测队尾；60s 到期恢复，测速直写即清。
-pub fn sink_latency(ip: &str) {
-    let topo = match lock(&TABLE).as_ref() {
-        Some(t) => t.clone(),
-        None => return,
-    };
-    let Some(i) = node_index_by_ip(&topo, ip) else {
-        return;
-    };
-    let old = topo.nodes[i].latency.load(Ordering::Relaxed);
-    let v = match old {
-        0 => 3000,
-        o => (o * 2).clamp(3000, 10000),
-    };
-    // 取更晚到期，避免并发判罚缩短窗口。
-    let mut g = lock(&*BLACKHOLE_PENALTY);
-    let until = now_ms().saturating_add(BLACKHOLE_PENALTY_MS);
-    let entry = g.entry(ip.to_string()).or_insert((0, 0));
-    entry.0 = entry.0.max(until);
-    entry.1 = entry.1.max(v);
 }
 
 /// 该 IP 的实测拨号毫秒；未测 = 0。
@@ -456,13 +343,8 @@ pub(crate) fn latency_of(ip: &str) -> u64 {
         None => return 0,
     };
     node_index_by_ip(&topo, ip)
-        .map(|i| effective_latency(ip, topo.nodes[i].latency.load(Ordering::Relaxed)))
+        .map(|i| topo.nodes[i].latency.load(Ordering::Relaxed))
         .unwrap_or(0)
-}
-
-/// 路由键是否在硬编码表内（节点拨号边的合法目标）。
-pub fn is_route_key(key: &str) -> bool {
-    ROUTE_TABLE.iter().any(|(k, _)| *k == key)
 }
 
 /// 受管（会进代理、有路由行）的域名？
@@ -500,6 +382,25 @@ pub fn pac_lists() -> (Vec<String>, Vec<String>) {
         }
     }
     (proxy, Vec::new())
+}
+
+/// 落盘用路由键与分类快照（运行时表，手改 routes.json 后重启即生效）。
+pub fn routes_snapshot() -> Vec<RouteSpec> {
+    let g = lock(&TABLE);
+    let Some(t) = g.as_ref() else {
+        return Vec::new();
+    };
+    t.rows
+        .iter()
+        .map(|r| RouteSpec {
+            key: r.key.clone(),
+            kind: if r.flags.content {
+                Kind::Content
+            } else {
+                Kind::Session
+            },
+        })
+        .collect()
 }
 
 /// 落盘用节点侧快照。
