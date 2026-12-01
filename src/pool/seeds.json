@@ -67,7 +67,6 @@
     {"ip": "20.205.243.165", "hosts": ["codeload.github.com"]}
   ],
   "routes": {
-    "session": ["github.com", "*.github.com", "api.github.com", "docs.github.com", "desktop.github.com", "pages.github.com", "skills.github.com", "archiveprogram.github.com", "socialimpact.github.com", "raw.github.com", "support.github.com", "resources.github.com", "uploads.github.com", "agent.github.com", "api.mcp.github.com", "github.io", "githubapp.com", "copilot-proxy.githubusercontent.com", "viewscreen.githubusercontent.com", "notebooks.githubusercontent.com", "render.githubusercontent.com", "cloud-camo.githubusercontent.com", "experiments.githubusercontent.com", "github-production-user-asset-6210df1e.githubusercontent.com", "github.githubusercontent.com", "objects-origin.githubusercontent.com", "codeload.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "user-images.githubusercontent.com", "private-user-images.githubusercontent.com", "media.githubusercontent.com", "camo.githubusercontent.com"],
     "content": ["*.githubusercontent.com", "githubassets.com"]
   }
 }

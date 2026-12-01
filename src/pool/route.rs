@@ -1,5 +1,6 @@
 //! 路由表：二部图，ips 节点 × 路由键行，边 = 节点服务该路由键。
-//! 路由键与分类来自 seeds.json 的 routes 段（编译进种子），代码无硬编码 host。
+//! 路由行 = ips 段节点 hosts 的并集自动认领（节点声明服务谁，谁就受管）；
+//! routes.json 只记 content 名单，命中名单的行是内容域，其余行默认会话域。
 
 use super::edges;
 use crate::util::lock;
@@ -7,37 +8,6 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-
-/// 路由键分类（内部判定用，不是配置开关）：
-/// - Content：内容域，竞速拨号、游标不记。
-/// - Session：其余（串发 + 复用优先）。下载域已并入 session：下载门分诊
-///   硬编码不读表，直连腿向池子点名 h1.1 也按会话游标走。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Content,
-    Session,
-}
-
-/// seeds.json routes 段一条：路由键 + 分类。裸键含自身+子域，`*.` 仅子域，最长键胜。
-#[derive(Debug, Clone, Deserialize)]
-pub struct RouteSpec {
-    #[serde(default)]
-    pub key: String,
-    #[serde(default = "default_kind")]
-    pub kind: Kind,
-}
-
-fn default_kind() -> Kind {
-    Kind::Session
-}
-
-/// host 侧分类位（由 Kind 投影）。
-#[derive(Debug, Clone, Default)]
-pub struct Flags {
-    /// 内容域：竞速拨号、游标不记。
-    pub content: bool,
-}
 
 /// `ips` 块一条：IP + 支持的路由键。
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -104,7 +74,8 @@ pub struct NodeIp {
 /// host 侧路由行；裸键含自身+子域，`*.` 仅子域，最长键胜。
 pub struct RouteRow {
     pub key: String,
-    pub flags: Flags,
+    /// 内容域：竞速拨号、游标不记；由 routes.json content 名单标注。
+    pub content: bool,
     /// 去掉 `*.` 的裸域名，全小写。
     bare: String,
     /// `*.` 前缀：只认子域，裸域不命中。
@@ -114,7 +85,7 @@ pub struct RouteRow {
 }
 
 impl RouteRow {
-    pub fn new(key: &str, kind: Kind) -> Result<Self, String> {
+    pub fn new(key: &str, content: bool) -> Result<Self, String> {
         let key = key.trim().trim_end_matches('.');
         let lower = key.to_ascii_lowercase();
         let (sub_only, bare) = match lower.strip_prefix("*.") {
@@ -142,9 +113,7 @@ impl RouteRow {
         Ok(Self {
             rank: bare.len(),
             key: key.to_string(),
-            flags: Flags {
-                content: kind == Kind::Content,
-            },
+            content,
             bare,
             sub_only,
         })
@@ -163,11 +132,27 @@ impl RouteRow {
     }
 }
 
-/// 种子 routes 段 → 路由行（坏键跳过，启动日志由调用方给）。
-fn build_rows(specs: &[RouteSpec]) -> Vec<RouteRow> {
-    specs
-        .iter()
-        .filter_map(|s| RouteRow::new(&s.key, s.kind).ok())
+/// 路由行派生：ips 段节点 hosts 并集 + content 名单（未被节点引用的内容键也
+/// 成行，保手改入口）；坏键跳过。行内 content 位 = 键在 content 名单中。
+fn derive_rows(nodes: &[IpNode], content_keys: &[String]) -> Vec<RouteRow> {
+    let mut keys: Vec<String> = Vec::new();
+    for n in nodes {
+        for k in &n.hosts {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+    }
+    for k in content_keys {
+        if !keys.contains(k) {
+            keys.push(k.clone());
+        }
+    }
+    keys.iter()
+        .filter_map(|k| {
+            let content = content_keys.iter().any(|c| c == k);
+            RouteRow::new(k, content).ok()
+        })
         .collect()
 }
 
@@ -200,9 +185,9 @@ static TABLE: Mutex<Option<Arc<Topology>>> = Mutex::new(None);
 /// host → 命中下标；装载后不变，缓存无需失效。
 static MEMO: Mutex<Option<HashMap<String, Option<usize>>>> = Mutex::new(None);
 
-/// 装载路由表（启动一次；测试可反复调用）。路由行来自 routes.json 的 routes 段，节点来自实测数据。
-pub fn install(nodes: Vec<IpNode>, specs: Vec<RouteSpec>) {
-    let topo = Arc::new(Topology::build(build_rows(&specs), nodes));
+/// 装载路由表（启动一次；测试可反复调用）。行由节点 hosts 并集 + content 名单派生。
+pub fn install(nodes: Vec<IpNode>, content_keys: Vec<String>) {
+    let topo = Arc::new(Topology::build(derive_rows(&nodes, &content_keys), nodes));
     *lock(&TABLE) = Some(topo);
     *lock(&MEMO) = Some(HashMap::new());
 }
@@ -354,7 +339,7 @@ pub fn is_managed(host: &str) -> bool {
 }
 
 pub fn is_content(host: &str) -> bool {
-    route_for(host).is_some_and(|r| r.flags.content)
+    route_for(host).is_some_and(|r| r.content)
 }
 
 /// 游标键只记串发域主键；内容域不占键；settings.lastIp 键序同此表。
@@ -365,7 +350,7 @@ pub fn cursor_keys() -> Vec<String> {
     };
     t.rows
         .iter()
-        .filter(|r| !r.flags.content)
+        .filter(|r| !r.content)
         .map(|r| r.key.clone())
         .collect()
 }
@@ -385,22 +370,16 @@ pub fn pac_lists() -> (Vec<String>, Vec<String>) {
     (proxy, Vec::new())
 }
 
-/// 落盘用路由键与分类快照（运行时表，手改 routes.json 后重启即生效）。
-pub fn routes_snapshot() -> Vec<RouteSpec> {
+/// 落盘用 content 名单快照（运行时表，手改 routes.json 后重启即生效）。
+pub fn content_keys_snapshot() -> Vec<String> {
     let g = lock(&TABLE);
     let Some(t) = g.as_ref() else {
         return Vec::new();
     };
     t.rows
         .iter()
-        .map(|r| RouteSpec {
-            key: r.key.clone(),
-            kind: if r.flags.content {
-                Kind::Content
-            } else {
-                Kind::Session
-            },
-        })
+        .filter(|r| r.content)
+        .map(|r| r.key.clone())
         .collect()
 }
 

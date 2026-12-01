@@ -437,12 +437,13 @@ pub fn split_target(target: &str, def: u16) -> (String, u16) {
     (target.to_lowercase(), def)
 }
 
-/// 上游唯一入口：走池，池全灭落系统 DNS 真名透传。
+/// 上游唯一入口：受管域走池（表内来源），池全灭直接失败——系统 DNS 解析
+/// 出来的还是同一批边缘 IP，没新信息不白等。表外/非 443 走系统 DNS（正常来源）。
 pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String), String> {
     // 非 443 不走 IP 表（串发恒拨 443）。
     if port == 443 && pool::route::is_managed(host) {
         // 按类分流：内容域/下载域 TCP 竞速；会话域串发+游标。
-        let dialed = if matches!(
+        return match if matches!(
             crate::server::upstream::host_class(host),
             crate::server::upstream::HostClass::Content
                 | crate::server::upstream::HostClass::Download
@@ -458,26 +459,15 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
                 None,
             )
             .await
+        } {
+            Ok((conn, ip)) => Ok((conn, ip)),
+            Err(e) => Err(e), // 表内全灭：不落系统 DNS
         };
-        if let Ok((conn, ip)) = dialed {
-            return Ok((conn, ip));
-        }
     }
-    let addr = format!("{host}:{port}");
-    // 先解析再过保险：拒环回/私网（白名单只保证名字像 GitHub）。
-    let lookup = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        tokio::net::lookup_host(&addr),
-    )
-    .await;
-    let addrs: Vec<std::net::SocketAddr> = match lookup {
-        Ok(Ok(it)) => it.filter(|a| !bogon_addr(a.ip())).collect(),
-        Ok(Err(e)) => return Err(format!("系统 DNS 解析失败: {host}: {e}")),
-        Err(_) => return Err(format!("系统 DNS 解析超时: {host}")),
-    };
-    if addrs.is_empty() {
-        return Err(format!("{host} 解析到内网/保留地址, 拒拨"));
-    }
+    // 表外 / 非 443：系统 DNS 来源（统一解析入口，带内网保险）。
+    let addrs = pool::dial::resolve(host, port)
+        .await
+        .map_err(|e| e.to_string())?;
     let tcp = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         TcpStream::connect(&addrs[..]),
@@ -487,63 +477,6 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
     .map_err(|e| format!("系统 DNS 拨号失败: {host}: {e}"))?;
     let _ = tcp.set_nodelay(true);
     Ok((Dialed::Plain(tcp), "system-dns".to_string()))
-}
-
-/// 地址保险：环回/私网/链路本地/CGNAT/组播/保留段一律拒；内嵌 v4 的 v6 折回 v4 再判。
-pub(crate) fn bogon_addr(ip: std::net::IpAddr) -> bool {
-    use std::net::{IpAddr, Ipv4Addr};
-    fn v4_from(hi: u16, lo: u16) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(
-            (hi >> 8) as u8,
-            hi as u8,
-            (lo >> 8) as u8,
-            lo as u8,
-        ))
-    }
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_unspecified()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || o[0] == 0 // 0.0.0.0/8
-                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
-                || (o[0] & 0xf0) == 224 // 224.0.0.0/4 组播
-                || (o[0] & 0xf0) == 240 // 240.0.0.0/4 保留
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
-                || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 6to4 任播
-                || (o[0] == 198 && matches!(o[1], 18 | 19)) // 198.18.0.0/15
-        }
-        IpAddr::V6(v6) => {
-            if let Some(m) = v6.to_ipv4_mapped() {
-                return bogon_addr(IpAddr::V4(m));
-            }
-            let s = v6.segments();
-            if v6.is_loopback()
-                || v6.is_unspecified()
-                || s[0] & 0xffc0 == 0xfe80 // fe80::/10 链路本地
-                || s[0] & 0xfe00 == 0xfc00 // fc00::/7 ULA
-                || s[0] & 0xff00 == 0xff00 // ff00::/8 组播
-            {
-                return true;
-            }
-            // IPv4-compatible ::a.b.c.d
-            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 {
-                return bogon_addr(v4_from(s[6], s[7]));
-            }
-            // 6to4 2002:<v4>::/48
-            if s[0] == 0x2002 {
-                return bogon_addr(v4_from(s[1], s[2]));
-            }
-            // Teredo 2001:0000::/32：服务端 v4 在 s[2],s[3]，客户端 v4 取反。
-            if s[0] == 0x2001 && s[1] == 0 {
-                return bogon_addr(v4_from(s[2], s[3])) || bogon_addr(v4_from(!s[6], !s[7]));
-            }
-            false
-        }
-    }
 }
 
 /// 双向透传，任一方向结束即关两侧；首字节判死掐断另一路（只 shutdown 写半部会永久 pending）。

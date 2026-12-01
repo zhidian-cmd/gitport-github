@@ -699,14 +699,9 @@ async fn dns_direct_fetch(
     body: &Option<Bytes>,
 ) -> Result<hyper::Response<BoxBody>, String> {
     // 地址保险：拒环回/私网，不带会话头直拨本机 443。
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, 443))
+    let addrs = crate::pool::dial::resolve(host, 443)
         .await
-        .map_err(|e| format!("系统 DNS 解析失败: {e}"))?
-        .filter(|a| !crate::server::bogon_addr(a.ip()))
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("{host} 系统 DNS 无可用解析记录(内网/保留地址已拒)"));
-    }
+        .map_err(|e| e.to_string())?;
     (log)(&format!(
         "[DNS直连] {host} 系统解析 {} 个候选, 真名 SNI 逐个尝试",
         addrs.len()

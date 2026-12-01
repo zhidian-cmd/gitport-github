@@ -522,9 +522,10 @@ pub(crate) fn retire(key: &str) {
     }
 }
 
-/// 直连 h1.1 通道：向通道池点名（机器人查表=会话域、读游标、对游标 IP 拨
-/// h1.1，串发无并发，收满 want 条或窗到点收多少算多少），拨好的连接在此做
-/// h1 握手包成通道。表外 host（跟跳落点如 S3）无候选或全灭：真名 SNI 直拨兜底。
+/// 直连 h1.1 通道：IP 两个来源——表内向通道池点名（机器人查表、读游标、对
+/// 游标 IP 拨 h1.1，串发无并发，收满 want 条或窗到点收多少算多少）；表外
+/// （跟跳落点等未受管 host）查系统 DNS 真名拨（带 SNI）。表内全灭不问系统
+/// DNS：解析出来的还是同一批边缘 IP，没新信息，直接失败交镜像腿/502。
 async fn direct_h1_rally(host: &str, want: usize, window: Duration, log: &LogFn) -> Vec<Channel> {
     let mut out: Vec<Channel> = Vec::new();
     for conn in crate::pool::h1_channels(host, want, window, Some(log)).await {
@@ -537,15 +538,25 @@ async fn direct_h1_rally(host: &str, want: usize, window: Duration, log: &LogFn)
         }
     }
     if out.is_empty() && want > 0 {
-        match dial::dial_h1(host, host).await {
-            Ok(tls) => match upstream::h1_from_dialed(host, Dialed::Tls(tls)).await {
-                Ok(up) => {
-                    (log)(&format!("[直连腿] {host} 表内无赢家, 真名直拨兜底"));
-                    out.push(Channel { name: None, resolved: None, up, ramp: None });
-                }
-                Err(e) => (log)(&format!("[直连腿] {host} 真名兜底 h1 握手失败: {e}")),
-            },
-            Err(e) => (log)(&format!("[直连腿] {host} 真名兜底拨号失败: {e}")),
+        if crate::pool::route::dial_targets(host).is_some() {
+            (log)(&format!("[直连腿] {host} 表内 IP 全灭, 直接失败(不问系统 DNS)"));
+        } else {
+            match dial::dial_h1_named(
+                host,
+                crate::config::TCP_CONNECT_TIMEOUT_MS,
+                crate::config::TLS_HANDSHAKE_TIMEOUT_MS,
+            )
+            .await
+            {
+                Ok(tls) => match upstream::h1_from_dialed(host, Dialed::Tls(tls)).await {
+                    Ok(up) => {
+                        (log)(&format!("[直连腿] {host} 表外, 系统 DNS 真名拨号"));
+                        out.push(Channel { name: None, resolved: None, up, ramp: None });
+                    }
+                    Err(e) => (log)(&format!("[直连腿] {host} 系统 DNS 腿 h1 握手失败: {e}")),
+                },
+                Err(e) => (log)(&format!("[直连腿] {host} 系统 DNS 拨号失败: {e}")),
+            }
         }
     }
     out

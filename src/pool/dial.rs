@@ -236,6 +236,83 @@ async fn gate_acquire() -> tokio::sync::SemaphorePermit<'static> {
     gate.acquire().await.expect("信号量未关闭")
 }
 
+/// 地址保险：环回/私网/链路本地/CGNAT/组播/保留段一律拒；内嵌 v4 的 v6 折回 v4 再判。
+pub(crate) fn bogon_addr(ip: std::net::IpAddr) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    fn v4_from(hi: u16, lo: u16) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(
+            (hi >> 8) as u8,
+            hi as u8,
+            (lo >> 8) as u8,
+            lo as u8,
+        ))
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || o[0] == 0 // 0.0.0.0/8
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+                || (o[0] & 0xf0) == 224 // 224.0.0.0/4 组播
+                || (o[0] & 0xf0) == 240 // 240.0.0.0/4 保留
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 6to4 任播
+                || (o[0] == 198 && matches!(o[1], 18 | 19)) // 198.18.0.0/15
+        }
+        IpAddr::V6(v6) => {
+            if let Some(m) = v6.to_ipv4_mapped() {
+                return bogon_addr(IpAddr::V4(m));
+            }
+            let s = v6.segments();
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || s[0] & 0xffc0 == 0xfe80 // fe80::/10 链路本地
+                || s[0] & 0xfe00 == 0xfc00 // fc00::/7 ULA
+                || s[0] & 0xff00 == 0xff00 // ff00::/8 组播
+            {
+                return true;
+            }
+            // IPv4-compatible ::a.b.c.d
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 {
+                return bogon_addr(v4_from(s[6], s[7]));
+            }
+            // 6to4 2002:<v4>::/48
+            if s[0] == 0x2002 {
+                return bogon_addr(v4_from(s[1], s[2]));
+            }
+            // Teredo 2001:0000::/32：服务端 v4 在 s[2],s[3]，客户端 v4 取反。
+            if s[0] == 0x2001 && s[1] == 0 {
+                return bogon_addr(v4_from(s[2], s[3])) || bogon_addr(v4_from(!s[6], !s[7]));
+            }
+            false
+        }
+    }
+}
+
+/// 统一系统 DNS 解析入口：域名 → 过滤内网/保留地址后的 IP 列表；5s 超时。
+/// 所有按域名拨（查系统 DNS 来源）的地方共用这一道工序。
+pub(crate) async fn resolve(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let addr = format!("{host}:{port}");
+    let lookup =
+        tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host(&addr)).await;
+    match lookup {
+        Err(_) => Err(io_err(format!("系统 DNS 解析超时: {host}"))),
+        Ok(Err(e)) => Err(io_err(format!("系统 DNS 解析失败: {host}: {e}"))),
+        Ok(Ok(it)) => {
+            let addrs: Vec<std::net::SocketAddr> = it.filter(|a| !bogon_addr(a.ip())).collect();
+            if addrs.is_empty() {
+                Err(io_err(format!("{host} 解析到内网/保留地址, 拒拨")))
+            } else {
+                Ok(addrs)
+            }
+        }
+    }
+}
+
 /// 拨号端口：生产恒 443；测试可覆盖。
 #[cfg(not(test))]
 fn dial_port() -> u16 {
@@ -288,6 +365,34 @@ pub async fn dial_one(ip: &str, verify: &str, tls_handshake: bool) -> std::io::R
     dial_one_inner(ip, verify, tls_handshake).await
 }
 
+/// 拨一条 h1.1（下载门点名通道专用）：全局闸门内 TCP + TLS，ALPN 只报
+/// http/1.1（dial_one 的 TLS 路径恒协商 h2，点名要的是独立 h1.1 连接）；
+/// 无 SNI，证书按 verify 校验，恒回 Tls。
+pub async fn dial_one_h1(ip: &str, verify: &str) -> std::io::Result<Dialed> {
+    let _permit = gate_acquire().await;
+    let addr = format!("{ip}:{}", dial_port());
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
+        TcpStream::connect(&addr),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP 拨号超时"))??;
+    let _ = tcp.set_nodelay(true);
+    let mut ssl = client_ssl(verify, None)?;
+    ssl.set_alpn_protos(b"\x08http/1.1")
+        .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
+    let tls = tls_handshake(ssl, tcp, "h1.1 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
+    // 快速失败：报价 h1.1 只可能回它或空，回别的即服务器不守约。
+    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
+    if !proto.is_empty() && proto != b"http/1.1" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("上游未协商出 http/1.1(得到 {:?})", String::from_utf8_lossy(proto)),
+        ));
+    }
+    Ok(Dialed::Tls(tls))
+}
+
 /// IP 测速专用：返回 (连接, 拨号毫秒, 排队毫秒)；计时从拿到闸门名额后起，排队不计入 latency。
 pub async fn dial_one_timed(
     ip: &str,
@@ -320,9 +425,10 @@ pub async fn dial_tls_simple_budget(
     ssl.set_alpn_protos(b"\x02h2\x08http/1.1")
         .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
     apply_cached_session(&mut ssl, host);
+    let addrs = resolve(host, 443).await?;
     let tcp = tokio::time::timeout(
         Duration::from_millis(tcp_ms),
-        TcpStream::connect((host, 443)),
+        TcpStream::connect(&addrs[..]),
     )
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "镜像拨号超时"))??;
@@ -330,44 +436,9 @@ pub async fn dial_tls_simple_budget(
     tls_handshake(ssl, tcp, "镜像 ", tls_ms).await
 }
 
-/// h1.1 拨号原语：ALPN 只报 http/1.1（服务器只能选它），按指定 IP 建独立
-/// TLS 连接；同一 IP 连开多条即多条独立拥塞窗口。建连机器人专用。
-pub async fn dial_h1_budget(
-    ip: &str,
-    verify: &str,
-    tcp_ms: u64,
-    tls_ms: u64,
-) -> std::io::Result<BoringTls> {
-    let mut ssl = client_ssl(verify, None)?;
-    ssl.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
-    let tcp = tokio::time::timeout(
-        Duration::from_millis(tcp_ms),
-        TcpStream::connect((ip, dial_port())),
-    )
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "h1.1 拨号超时"))??;
-    let _ = tcp.set_nodelay(true);
-    let tls = tls_handshake(ssl, tcp, "h1.1 ", tls_ms).await?;
-    // 快速失败：服务器不守约选了别的协议（理论上报价 h1.1 只可能回它或空）。
-    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-    if !proto.is_empty() && proto != b"http/1.1" {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!("上游未协商出 http/1.1(得到 {:?})", String::from_utf8_lossy(proto)),
-        ));
-    }
-    Ok(tls)
-}
-
-/// h1.1 拨号：预算走 config 常数。
-pub async fn dial_h1(ip: &str, verify: &str) -> std::io::Result<BoringTls> {
-    dial_h1_budget(ip, verify, TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS).await
-}
-
-/// 带 SNI 的 h1.1 拨号原语（镜像腿专用）：SNI=host（CF 多租户靠它选站点，
-/// 缺了直接拒 ClientHello），ALPN 只报 http/1.1；证书仍按 host 校验，票据
-/// 缓存复用。按域名拨（DNS 解析交给系统），端口恒 443。
+/// 带 SNI 的 h1.1 拨号原语（镜像腿 / 表外系统 DNS 腿共用）：SNI=host（CF
+/// 多租户靠它选站点，缺了直接拒 ClientHello），ALPN 只报 http/1.1；证书仍按
+/// host 校验，票据缓存复用。按域名拨（统一 resolve 入口），端口恒 443。
 pub async fn dial_h1_named(host: &str, tcp_ms: u64, tls_ms: u64) -> std::io::Result<BoringTls> {
     let mut ssl = client_ssl(host, None)?;
     ssl.set_hostname(host)
@@ -375,9 +446,10 @@ pub async fn dial_h1_named(host: &str, tcp_ms: u64, tls_ms: u64) -> std::io::Res
     ssl.set_alpn_protos(b"\x08http/1.1")
         .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
     apply_cached_session(&mut ssl, host);
+    let addrs = resolve(host, 443).await?;
     let tcp = tokio::time::timeout(
         Duration::from_millis(tcp_ms),
-        TcpStream::connect((host, 443)),
+        TcpStream::connect(&addrs[..]),
     )
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "镜像拨号超时"))??;

@@ -43,11 +43,11 @@ static SERIAL: Mutex<Option<SerialTab>> = Mutex::new(None);
 static SERIAL_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SERIAL_LOG: Mutex<Option<LogFn>> = Mutex::new(None);
 
-/// 路由表文档：ips 实测数据 + routes 路由键与分类（来自 seeds.json，编译进种子）。
+/// 路由表文档：ips 实测数据 + content 名单（路由行由节点 hosts 并集自动派生）。
 #[derive(Default)]
 struct TopoDoc {
     ips: Vec<route::IpSpec>,
-    routes: Vec<route::RouteSpec>,
+    content: Vec<String>,
 }
 
 /// 容错解析：坏段只丢该段；salvaged = 有段被丢弃，调用方备份原文件。
@@ -70,70 +70,42 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
         }
     }
 
-    // routes：三种格式兼容读 —— 新分组 {"session": [域名...]}、扁平
-    // {"域名": "分类"}、旧数组 [{key, kind}]。坏行丢弃不整段报废。
-    if let Some(routes) = obj.get("routes") {
-        match routes {
-            serde_json::Value::Object(map) => {
-                let mut specs: Vec<route::RouteSpec> = Vec::with_capacity(map.len());
-                let mut salvage = |msg: String| {
-                    salvaged = true;
-                    if let Some(l) = log {
-                        l(&format!("[串发] routes.json {msg}, 该行丢弃"));
-                    }
-                };
-                for (key, value) in map {
-                    match value {
-                        // 分组格式：键是分类名，值是域名数组。
-                        serde_json::Value::Array(hosts) => {
-                            let Some(kind) = kind_from_str(key) else {
-                                salvage(format!("routes[{key}] 分类写坏"));
-                                continue;
-                            };
-                            for h in hosts {
-                                let Some(host) = h.as_str().map(str::trim).filter(|s| !s.is_empty())
-                                else {
-                                    salvage(format!("routes[{key}] 有空域名"));
-                                    continue;
-                                };
-                                if specs.iter().any(|s| s.key == host) {
-                                    salvage(format!("routes[{key}] 重复域名 {host}"));
+    // routes：只认 content 名单 {"content": [域名...]}。session/download 段与
+    // 扁平/旧数组格式全停读——路由行由 ips 段节点 hosts 自动派生，session 不再手记。
+    if let Some(serde_json::Value::Object(map)) = obj.get("routes") {
+        for (key, value) in map {
+            if key == "content" {
+                if let serde_json::Value::Array(hosts) = value {
+                    for h in hosts {
+                        match h.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(host) => {
+                                if doc.content.iter().any(|c| c == host) {
+                                    salvaged = true;
+                                    if let Some(l) = log {
+                                        l(&format!("[串发] routes[content] 重复域名 {host}, 该行丢弃"));
+                                    }
                                     continue;
                                 }
-                                specs.push(route::RouteSpec {
-                                    key: host.to_string(),
-                                    kind,
-                                });
+                                doc.content.push(host.to_string());
+                            }
+                            None => {
+                                salvaged = true;
+                                if let Some(l) = log {
+                                    l(&format!("[串发] routes[content] 有空域名, 该行丢弃"));
+                                }
                             }
                         }
-                        // 扁平格式：键是域名，值是分类名。
-                        v => match v.as_str().and_then(kind_from_str) {
-                            Some(kind) => specs.push(route::RouteSpec {
-                                key: key.clone(),
-                                kind,
-                            }),
-                            None => salvage(format!("routes[{key}] 分类写坏")),
-                        },
+                    }
+                } else {
+                    salvaged = true;
+                    if let Some(l) = log {
+                        l("[串发] routes[content] 格式不对, 该段丢弃");
                     }
                 }
-                doc.routes = specs;
-            }
-            serde_json::Value::Array(_) => {
-                // 旧格式 [{key, kind}, ...] 照读，不把现存手改表判成读不到。
-                match serde_json::from_value::<Vec<route::RouteSpec>>(routes.clone()) {
-                    Ok(v) => doc.routes = v,
-                    Err(e) => {
-                        salvaged = true;
-                        if let Some(l) = log {
-                            l(&format!("[串发] routes.json routes 段写坏({e}), 该段丢弃"));
-                        }
-                    }
-                }
-            }
-            _ => {
-                salvaged = true;
+            } else {
+                // 旧分组 session/download、扁平键、其他手写段：一律停读不炸。
                 if let Some(l) = log {
-                    l("[串发] routes.json routes 段格式不对, 该段丢弃");
+                    l(&format!("[串发] routes.json routes[{key}] 段已停读(行由 ips 段自动派生)"));
                 }
             }
         }
@@ -160,7 +132,7 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
     Some((doc, salvaged))
 }
 
-/// 落盘：ips 实测数据 + routes 路由键与分类（来自种子）。
+/// 落盘：ips 实测数据 + content 名单（路由行由节点 hosts 自动派生，不落盘）。
 fn encode_routes() -> String {
     let mut parts: Vec<String> = Vec::new();
 
@@ -183,40 +155,18 @@ fn encode_routes() -> String {
         .collect();
     parts.push(format!("  \"ips\": [\n{}\n  ]", nodes.join(",\n")));
 
-    // 路由键按分类分组：每个分类一行数组，手改即生效。
-    let specs = route::routes_snapshot();
-    let mut groups: Vec<String> = Vec::new();
-    for (name, kind) in [
-        ("session", route::Kind::Session),
-        ("content", route::Kind::Content),
-    ] {
-        let keys: Vec<String> = specs
-            .iter()
-            .filter(|r| r.kind == kind)
-            .map(|r| json_of(&r.key))
-            .collect();
-        if keys.is_empty() {
-            continue;
-        }
-        groups.push(format!("    \"{}\": [{}]", name, keys.join(", ")));
+    // routes 只记 content 名单：查到 = 内容域，查不到 = 会话域（行由 ips 段派生）。
+    let keys = route::content_keys_snapshot();
+    if !keys.is_empty() {
+        let list: Vec<String> = keys.iter().map(json_of).collect();
+        parts.push(format!("  \"routes\": {{\n    \"content\": [{}]\n  }}", list.join(", ")));
     }
-    parts.push(format!("  \"routes\": {{\n{}\n  }}", groups.join(",\n")));
 
     format!("{{\n{}\n}}\n", parts.join(",\n"))
 }
 
 fn json_of<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).expect("JSON 序列化不会失败")
-}
-
-/// JSON 分类名 → Kind；写坏的分类按坏行处理，不猜默认值。
-/// 旧盘 download 段兼容：并入 session（下载分诊已硬编码，表内不再有该分类）。
-fn kind_from_str(s: &str) -> Option<route::Kind> {
-    match s {
-        "content" => Some(route::Kind::Content),
-        "session" | "download" => Some(route::Kind::Session),
-        _ => None,
-    }
 }
 
 /// routes.json 写盘互斥。
@@ -255,12 +205,9 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     let parsed = raw
         .as_deref()
         .and_then(|b| parse_routes_tolerant(b, log.as_ref()));
-    let healthy = parsed.as_ref().is_some_and(|(d, salvaged)| {
-        !*salvaged
-            && !d.ips.is_empty()
-            && !d.routes.is_empty()
-            && d.routes.iter().any(|r| !r.key.trim().is_empty())
-    });
+    // 健康 = ips 非空即可：行由节点 hosts 派生，content 名单只是标注，缺了也能装表
+    // （全按会话域对待），不因名单缺失重建抹掉手调节点。
+    let healthy = parsed.as_ref().is_some_and(|(d, salvaged)| !*salvaged && !d.ips.is_empty());
 
     let mut doc = if healthy {
         parsed.expect("healthy 已确认有解析结果").0
@@ -270,8 +217,7 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
             (None, _) => "文件读不到",
             (Some(_), None) => "解析失败",
             (Some(_), Some((_, true))) => "有段写坏",
-            (Some(_), Some((d, false))) if d.ips.is_empty() => "无 ips 节点",
-            (Some(_), Some(_)) => "无有效 routes 段",
+            (Some(_), Some(_)) => "无 ips 节点",
         };
         if let Some(l) = log.as_ref() {
             l(&format!("[串发] routes.json {why}, 按内置种子重建并写盘"));
@@ -284,7 +230,7 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
         let seeds = seed_db();
         TopoDoc {
             ips: seeds.ips,
-            routes: seeds.routes,
+            content: seeds.content,
         }
     };
 
@@ -311,7 +257,7 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
         }
     }
     let need_write = !healthy || dropped > 0;
-    route::install(nodes, doc.routes);
+    route::install(nodes, doc.content);
 
     let mut tab = SerialTab {
         dead: HashMap::new(),
@@ -372,7 +318,7 @@ pub(crate) fn install_seed_routes() {
         .iter()
         .filter_map(|s| build_node(s.clone()).ok())
         .collect();
-    route::install(nodes, seeds.routes);
+    route::install(nodes, seeds.content);
 }
 
 /// 结果回写游标：成功驻留/失败前移/零写盘；内容域不记游标但清死亡退避与 421/超时短冷却。
@@ -381,7 +327,7 @@ pub fn cursor_note(host: &str, ip: &str, ok: bool) {
         return;
     };
     let key = row.key.clone();
-    let track = !row.flags.content;
+    let track = !row.content;
     let Some(circle) = route::dial_targets(host) else {
         return;
     };
@@ -561,7 +507,7 @@ pub async fn serial_dial_skip(
     };
     let key = row.key.clone();
     // 与 cursor_note 同闸：内容域不记游标，退回串发也不写孤儿游标。
-    let track = !row.flags.content;
+    let track = !row.content;
     let mut circle = route::dial_targets(host).unwrap_or_default();
     let total_candidates = circle.len();
     if !skip_ips.is_empty() {
@@ -852,7 +798,7 @@ pub async fn h1_channels(
         }
         tried += 1;
         let t0 = Instant::now();
-        let r = dial::dial_one(&t.ip, &t.verify, true).await; // 全局闸门内 TCP+TLS
+        let r = dial::dial_one_h1(&t.ip, &t.verify).await; // 全局闸门内 TCP+TLS(h1.1)
         release_dial(&t.ip);
         let dt = t0.elapsed().as_millis();
         match r {

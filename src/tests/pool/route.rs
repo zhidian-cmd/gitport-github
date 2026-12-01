@@ -1,6 +1,7 @@
 ﻿use super::*;
 
-/// 造节点：路由行来自种子 routes 段，测试只注入节点（拨号边）。
+/// 造节点：只装注入的节点（行 = 注入 hosts ∪ content 名单，拨号边测试用）；
+/// 需要种子全集行的测试用 install_seed_routes()。
 fn install_nodes(jsons: &[&str]) {
     let nodes: Vec<IpNode> = jsons
         .iter()
@@ -9,23 +10,16 @@ fn install_nodes(jsons: &[&str]) {
             super::super::build_node(spec).expect("节点应可编译")
         })
         .collect();
-    install(nodes, super::super::seed_db().routes);
+    install(nodes, super::super::seed_db().content);
 }
 
-/// 种子 routes 段每一行都必须能通过键校验（防手滑写坏种子静默丢行）。
+/// 种子 content 名单必须能通过键校验（防手滑写坏种子静默丢行）。
 #[test]
 fn route_table_rows_all_valid() {
-    let specs = super::super::seed_db().routes;
-    let rows: Vec<RouteRow> = specs.iter().filter_map(|s| RouteRow::new(&s.key, s.kind).ok()).collect();
-    assert_eq!(rows.len(), specs.len(), "种子路由键有写坏的");
-    assert!(specs.len() >= 25, "路由键数量异常: {}", specs.len());
-    // 明细行必须压得过通配：*.githubusercontent.com 的 content 不得吞掉渲染族。
-    let content_rows: Vec<&str> = specs
-        .iter()
-        .filter(|s| s.kind == Kind::Content)
-        .map(|s| s.key.as_str())
-        .collect();
-    assert_eq!(content_rows, ["*.githubusercontent.com", "githubassets.com"]);
+    let keys = super::super::seed_db().content;
+    let rows: Vec<RouteRow> = keys.iter().filter_map(|k| RouteRow::new(k, true).ok()).collect();
+    assert_eq!(rows.len(), keys.len(), "种子 content 名单有写坏的");
+    assert_eq!(keys, ["*.githubusercontent.com", "githubassets.com"]);
 }
 
 /// 多条命中取最长键：api.github.com 压过 github.com 父域兜底。
@@ -80,7 +74,7 @@ fn key_covers_self_and_subdomains() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    install_nodes(&[]);
+    crate::pool::install_seed_routes();
     assert!(route_for("github.com").is_some(), "裸域");
     assert!(route_for("www.github.com").is_some(), "一级子域");
     assert!(route_for("a.b.github.com").is_some(), "多级子域");
@@ -102,7 +96,7 @@ fn detail_key_beats_parent_wildcard() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    install_nodes(&[]);
+    crate::pool::install_seed_routes();
     assert!(
         !is_content("objects-origin.githubusercontent.com"),
         "资产域明细行压过内容通配"
@@ -122,7 +116,7 @@ fn host_and_key_case_insensitive() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    install_nodes(&[]);
+    crate::pool::install_seed_routes();
     assert!(route_for("api.GITHUB.com").is_some());
     assert!(route_for("GitHub.COM").is_some());
 }
@@ -133,7 +127,7 @@ fn classification_is_hardcoded() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    install_nodes(&[]);
+    crate::pool::install_seed_routes();
     assert!(is_content("a.githubusercontent.com"));
     assert!(is_content("githubassets.com"));
     assert!(!is_content("docs.github.com"), "docs 家族压过 session 通配");
@@ -146,7 +140,7 @@ fn pac_lists_proxy_only() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    install_nodes(&[]);
+    crate::pool::install_seed_routes();
     let (proxy, direct) = pac_lists();
     assert!(direct.is_empty(), "直连列表恒空");
     assert!(
@@ -162,7 +156,7 @@ fn cursor_keys_follow_routes() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    install_nodes(&[]);
+    crate::pool::install_seed_routes();
     let keys = cursor_keys();
     assert!(
         keys.contains(&"codeload.github.com".to_string()),
@@ -182,7 +176,7 @@ fn cursor_keys_follow_routes() {
 /// 坏键在校验期就拒绝：空、缺域名、通配不在开头、带协议/路径。
 #[test]
 fn invalid_rows_are_rejected() {
-    let bad = |key: &str| RouteRow::new(key, Kind::Session).is_err();
+    let bad = |key: &str| RouteRow::new(key, false).is_err();
     assert!(bad(""), "空键");
     assert!(bad("example"), "没有点，不像域名");
     assert!(bad("https://x.com"), "带协议");
@@ -203,7 +197,7 @@ fn latency_note_and_sink_semantics() {
         )
         .unwrap(),
     )
-    .unwrap()], super::super::seed_db().routes);
+    .unwrap()], super::super::seed_db().content);
     set_latency("9.9.9.9", 800);
     set_latency("9.9.9.9", 200);
     assert_eq!(latency_of("9.9.9.9"), 200, "测速直写：后一次覆盖前一次");
@@ -301,7 +295,7 @@ fn render_family_dials_k8s_edge_not_fastly() {
     ];
     for h in FAMILY {
         let row = route_for(h).expect("渲染族应有显式行");
-        assert!(!row.flags.content, "{h} 脱离内容竞速池");
+        assert!(!row.content, "{h} 脱离内容竞速池");
         let targets = dial_targets(h).expect("渲染族应有拨号边");
         assert!(!targets.is_empty(), "{h} 拨号边不应为空");
         for t in &targets {

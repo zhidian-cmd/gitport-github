@@ -230,7 +230,7 @@ fn unreadable_routes_triggers_rebuild_and_write() {
     let rebuilt = std::fs::read_to_string(dir.join("routes.json")).unwrap();
     assert_eq!(rebuilt, first, "重建写盘结果应与种子一致");
     let (doc, _) = parse_routes_tolerant(&rebuilt, None).expect("写回的表应可解析");
-    assert!(!doc.ips.is_empty() && !doc.routes.is_empty());
+    assert!(!doc.ips.is_empty() && !doc.content.is_empty());
 }
 
 #[test]
@@ -248,7 +248,7 @@ fn encode_routes_roundtrip() {
         build_node(spec).unwrap()
     })
     .collect();
-    route::install(nodes, seed_db().routes);
+    route::install(nodes, seed_db().content);
     route::set_latency("1.2.3.4", 111);
     let b = encode_routes();
     // 镜像链不落盘：唯一来源是 settings.json 注册表；路由键与分类落在 routes 段。
@@ -286,21 +286,16 @@ fn encode_routes_roundtrip() {
     assert_eq!(ips[1]["ip"], "5.6.7.8");
     // sni/verify 键已彻底删除：节点只剩 ip/hosts/latency。
     assert!(ips[0].get("sni").is_none() && ips[0].get("verify").is_none(), "{b}");
-    // routes 按分类分组：{"session": [...], "content": [...]}，每分类一行。
+    // routes 段只记 content 名单：查到 = 内容域，查不到 = 会话域（行由 ips 段派生）。
     let routes = back["routes"].as_object().expect("routes 段应是对象");
-    assert!(routes.len() <= 3, "分组键只有分类名: {routes:?}");
-    for (k, v) in routes {
-        assert!(
-            kind_from_str(k).is_some() && v.is_array(),
-            "分组键应是分类名、值应是域名数组: {k}={v}"
-        );
-    }
+    assert_eq!(routes.len(), 1, "只应剩 content 一组: {routes:?}");
+    let content = routes
+        .get("content")
+        .and_then(|v| v.as_array())
+        .expect("content 名单应是域名数组");
     assert!(
-        routes
-            .get("session")
-            .and_then(|v| v.as_array())
-            .is_some_and(|a| a.iter().any(|x| x == "github.com")),
-        "session 组应含 github.com: {routes:?}"
+        content.iter().any(|x| x == "*.githubusercontent.com"),
+        "content 名单应含内容通配: {routes:?}"
     );
     assert!(
         !b.contains("\"key\""),
