@@ -156,7 +156,7 @@ fn pac_lists_proxy_only() {
     assert!(proxy.contains(&"github.com".to_string()));
 }
 
-/// 游标键只跟串发域一一对应：内容域竞速选路不记游标。
+/// 游标键只跟串发域一一对应：内容域/下载域不记游标。
 #[test]
 fn cursor_keys_follow_routes() {
     let _g = crate::pool::TEST_LOCK
@@ -165,8 +165,8 @@ fn cursor_keys_follow_routes() {
     install_nodes(&[]);
     let keys = cursor_keys();
     assert!(
-        keys.contains(&"codeload.github.com".to_string()),
-        "普通串发域占键: {keys:?}"
+        !keys.contains(&"codeload.github.com".to_string()),
+        "下载域归下载门, 总机回退走竞速, 游标无人读不占键: {keys:?}"
     );
     assert!(
         keys.contains(&"docs.github.com".to_string()),

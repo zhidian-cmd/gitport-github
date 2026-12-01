@@ -177,9 +177,9 @@ fn single_channel_reason_separates_rule_from_shortage() {
     assert_ne!(rule, short, "两种原因不能印成同一句话");
 }
 
-/// host 三分类：内容域竞速；会话域单通道；未标即其他（资产域单通道）。
+/// host 三分类：内容域/下载域竞速；会话域单通道串发。
 #[test]
-fn host_classes_split_content_session_and_other() {
+fn host_classes_split_content_session_and_download() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -199,7 +199,6 @@ fn host_classes_split_content_session_and_other() {
     assert_eq!(host_class("github.githubassets.com"), HostClass::Content);
     assert_eq!(host_class("github.io"), HostClass::Session);
     assert_eq!(host_class("githubapp.com"), HostClass::Session);
-    assert_eq!(host_class("codeload.github.com"), HostClass::Session);
 
     assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Content);
     assert_eq!(
@@ -207,15 +206,22 @@ fn host_classes_split_content_session_and_other() {
         HostClass::Content
     );
 
-    // 资产域不标 content：单通道串发。
+    // 下载域：下载门截走，总机回退按内容域对待。
+    assert_eq!(host_class("codeload.github.com"), HostClass::Download);
     assert_eq!(
         host_class("objects.githubusercontent.com"),
-        HostClass::Session
+        HostClass::Download
     );
     assert_eq!(
         host_class("release-assets.githubusercontent.com"),
-        HostClass::Session
+        HostClass::Download
     );
+    assert_eq!(
+        host_class("user-images.githubusercontent.com"),
+        HostClass::Download,
+        "媒体 CDN 明细键压过 content 通配"
+    );
+    assert_eq!(host_class("media.githubusercontent.com"), HostClass::Download);
     // 只去 Fastly 边缘的子域（清单见 docs/CONFIG.md）。
     for h in [
         "docs.github.com",

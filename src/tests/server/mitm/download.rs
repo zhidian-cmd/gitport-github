@@ -2,8 +2,24 @@
 use super::*;
 use crate::server::mitm::download::download_picker::clone_with_range;
 
+/// 装种子路由表（空目录 serial_load 触发种子重建）：门判定查表用。
+/// 守住全局锁到测试结束，防其他测试换表。
+fn install_seed_table() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let dir = std::env::temp_dir().join("gitport_download_gate_seed");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::pool::serial_load(&dir, Vec::new(), None);
+}
+
 #[test]
 fn gate_accepts_only_four_classes() {
+    install_seed_table();
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     // release：大文件域 + /releases/download 路径
     assert!(is_download_class("github.com", "/o/r/releases/download/v1/a.zip"));
     assert!(is_download_class(
@@ -39,6 +55,10 @@ fn gate_accepts_only_four_classes() {
 
 #[test]
 fn gate_admits_only_get_for_download_classes() {
+    install_seed_table();
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let path = "/o/r/releases/download/v1/a.zip";
     assert!(admissible(&http::Method::GET, "github.com", path));
     assert!(!admissible(&http::Method::HEAD, "github.com", path));
@@ -47,6 +67,10 @@ fn gate_admits_only_get_for_download_classes() {
 
 #[test]
 fn release_download_path_shape_not_too_loose() {
+    install_seed_table();
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     assert!(is_download_class(
         "github.com",
         "/cli/cli/releases/download/v2.0.0/gh.zip"

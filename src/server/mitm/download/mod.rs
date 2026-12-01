@@ -53,33 +53,18 @@ fn gates() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
     G.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 四类进门判定（与总机判据对齐，做防御性复核）。
+/// 四类进门判定（路径判定 + 路由表 download 分类，手改 routes.json 即生效）。
 ///
-/// - release：release 资产域直击 或 github.com `/releases/download` 路径
-/// - codeload：`codeload.github.com`
+/// - release：github.com `/releases/download` 路径（github.com 是会话域，
+///   host 级路由表表达不了路径）+ 路由表 download 域直击（302 落点被客户端直发）
+/// - codeload：源码包（路由表 download 分类）
 /// - 视频 / 图片：媒体 CDN（content-type 真伪由响应校验兜住：HTML/≥300 换下家）
 pub(crate) fn is_download_class(host: &str, path: &str) -> bool {
     let h = host.to_ascii_lowercase();
-    // release：资产域直击（302 落点被客户端直发）+ release 下载路径
-    if matches!(
-        h.as_str(),
-        "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
-    ) || picker::is_release_asset_path(&h, path)
-    {
+    if picker::is_release_asset_path(&h, path) {
         return true;
     }
-    // codeload 源码包
-    if h == "codeload.github.com" {
-        return true;
-    }
-    // 图片 / 视频媒体 CDN（头像 avatars 已知小文件，不在此列）
-    matches!(
-        h.as_str(),
-        "user-images.githubusercontent.com"
-            | "private-user-images.githubusercontent.com"
-            | "media.githubusercontent.com"
-            | "camo.githubusercontent.com"
-    )
+    crate::pool::route::is_download(&h)
 }
 
 /// 进门资格：四类 + GET。

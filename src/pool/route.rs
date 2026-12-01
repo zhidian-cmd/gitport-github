@@ -10,12 +10,14 @@ use std::sync::{Arc, Mutex};
 
 /// 路由键分类（内部判定用，不是配置开关）：
 /// - Content：内容域，竞速拨号、游标不记。
+/// - Download：下载域，正常流量被下载门（h1.1 机器人）截走；总机回退时对齐内容域。
 /// - Session：其余（串发 + 复用优先）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Content,
     Session,
+    Download,
 }
 
 /// seeds.json routes 段一条：路由键 + 分类。裸键含自身+子域，`*.` 仅子域，最长键胜。
@@ -36,6 +38,8 @@ fn default_kind() -> Kind {
 pub struct Flags {
     /// 内容域：竞速拨号、游标不记。
     pub content: bool,
+    /// 下载域：下载门截走，总机回退时按内容域对待。
+    pub download: bool,
 }
 
 /// `ips` 块一条：IP + 支持的路由键。
@@ -143,6 +147,7 @@ impl RouteRow {
             key: key.to_string(),
             flags: Flags {
                 content: kind == Kind::Content,
+                download: kind == Kind::Download,
             },
             bare,
             sub_only,
@@ -356,7 +361,12 @@ pub fn is_content(host: &str) -> bool {
     route_for(host).is_some_and(|r| r.flags.content)
 }
 
-/// 游标键只记串发域主键；内容域不占键；settings.lastIp 键序同此表。
+/// 下载域：host 级归下载门接管（github.com 的 /releases/download 路径判定在下载门代码里，host 表表达不了路径）。
+pub fn is_download(host: &str) -> bool {
+    route_for(host).is_some_and(|r| r.flags.download)
+}
+
+/// 游标键只记串发域主键；内容域/下载域不占键；settings.lastIp 键序同此表。
 pub fn cursor_keys() -> Vec<String> {
     let g = lock(&TABLE);
     let Some(t) = g.as_ref() else {
@@ -364,7 +374,7 @@ pub fn cursor_keys() -> Vec<String> {
     };
     t.rows
         .iter()
-        .filter(|r| !r.flags.content)
+        .filter(|r| !(r.flags.content || r.flags.download))
         .map(|r| r.key.clone())
         .collect()
 }
@@ -396,6 +406,8 @@ pub fn routes_snapshot() -> Vec<RouteSpec> {
             key: r.key.clone(),
             kind: if r.flags.content {
                 Kind::Content
+            } else if r.flags.download {
+                Kind::Download
             } else {
                 Kind::Session
             },

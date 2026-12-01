@@ -559,9 +559,9 @@ async fn direct_h1_channel(host: &str) -> Result<Channel, String> {
             });
         }
         drop(tx);
-        while let Some((ip, r)) = rx.recv().await {
+        while let Some((_, r)) = rx.recv().await {
             if let Ok(tls) = r {
-                let up = upstream::h1_from_dialed(host, Dialed::Tls(tls), &ip).await?;
+                let up = upstream::h1_from_dialed(host, Dialed::Tls(tls)).await?;
                 return Ok(Channel { name: None, resolved: None, up, ramp: None });
             }
         }
@@ -569,7 +569,7 @@ async fn direct_h1_channel(host: &str) -> Result<Channel, String> {
     let tls = dial::dial_h1(host, host)
         .await
         .map_err(|e| format!("{host} h1.1 拨号失败: {e}"))?;
-    let up = upstream::h1_from_dialed(host, Dialed::Tls(tls), host).await?;
+    let up = upstream::h1_from_dialed(host, Dialed::Tls(tls)).await?;
     Ok(Channel { name: None, resolved: None, up, ramp: None })
 }
 
@@ -587,7 +587,7 @@ async fn mirror_h1_channel(
         let tls = dial::dial_h1(&bare, &bare)
             .await
             .map_err(|e| format!("{m} h1.1 拨号失败: {e}"))?;
-        let up = upstream::h1_from_dialed(&bare, Dialed::Tls(tls), &bare).await?;
+        let up = upstream::h1_from_dialed(&bare, Dialed::Tls(tls)).await?;
         Ok::<Channel, String>(Channel { name: Some(m), resolved: None, up, ramp: None })
     }
     .await;

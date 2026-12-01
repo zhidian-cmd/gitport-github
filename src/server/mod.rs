@@ -441,10 +441,12 @@ pub fn split_target(target: &str, def: u16) -> (String, u16) {
 pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String), String> {
     // 非 443 不走 IP 表（串发恒拨 443）。
     if port == 443 && pool::route::is_managed(host) {
-        // 按类分流：内容域 TCP 竞速；会话域/其他串发+游标。
-        let dialed = if crate::server::upstream::host_class(host)
-            == crate::server::upstream::HostClass::Content
-        {
+        // 按类分流：内容域/下载域 TCP 竞速；会话域串发+游标。
+        let dialed = if matches!(
+            crate::server::upstream::host_class(host),
+            crate::server::upstream::HostClass::Content
+                | crate::server::upstream::HostClass::Download
+        ) {
             pool::tcp_race_connect(host).await
         } else {
             pool::serial_dial_skip(

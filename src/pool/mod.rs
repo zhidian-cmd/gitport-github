@@ -1,5 +1,4 @@
 ﻿//! 连接池：ips×hosts 二部图为唯一权威；内容域竞速取最速，会话/低频域串发（游标驻留/失败前移），统一走 get_or_build。
-pub mod builder;
 pub mod dial;
 pub mod edges;
 pub mod probe;
@@ -71,25 +70,50 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
         }
     }
 
-    // routes：新格式 {"域名": "分类"} 对象（整段一行）；旧数组格式继续兼容读。
+    // routes：三种格式兼容读 —— 新分组 {"session": [域名...]}、扁平
+    // {"域名": "分类"}、旧数组 [{key, kind}]。坏行丢弃不整段报废。
     if let Some(routes) = obj.get("routes") {
         match routes {
             serde_json::Value::Object(map) => {
-                let mut specs = Vec::with_capacity(map.len());
+                let mut specs: Vec<route::RouteSpec> = Vec::with_capacity(map.len());
+                let mut salvage = |msg: String| {
+                    salvaged = true;
+                    if let Some(l) = log {
+                        l(&format!("[串发] routes.json {msg}, 该行丢弃"));
+                    }
+                };
                 for (key, value) in map {
-                    match value.as_str().and_then(kind_from_str) {
-                        Some(kind) => specs.push(route::RouteSpec {
-                            key: key.clone(),
-                            kind,
-                        }),
-                        None => {
-                            salvaged = true;
-                            if let Some(l) = log {
-                                l(&format!(
-                                    "[串发] routes.json routes[{key}] 分类写坏, 该行丢弃"
-                                ));
+                    match value {
+                        // 分组格式：键是分类名，值是域名数组。
+                        serde_json::Value::Array(hosts) => {
+                            let Some(kind) = kind_from_str(key) else {
+                                salvage(format!("routes[{key}] 分类写坏"));
+                                continue;
+                            };
+                            for h in hosts {
+                                let Some(host) = h.as_str().map(str::trim).filter(|s| !s.is_empty())
+                                else {
+                                    salvage(format!("routes[{key}] 有空域名"));
+                                    continue;
+                                };
+                                if specs.iter().any(|s| s.key == host) {
+                                    salvage(format!("routes[{key}] 重复域名 {host}"));
+                                    continue;
+                                }
+                                specs.push(route::RouteSpec {
+                                    key: host.to_string(),
+                                    kind,
+                                });
                             }
                         }
+                        // 扁平格式：键是域名，值是分类名。
+                        v => match v.as_str().and_then(kind_from_str) {
+                            Some(kind) => specs.push(route::RouteSpec {
+                                key: key.clone(),
+                                kind,
+                            }),
+                            None => salvage(format!("routes[{key}] 分类写坏")),
+                        },
                     }
                 }
                 doc.routes = specs;
@@ -159,12 +183,25 @@ fn encode_routes() -> String {
         .collect();
     parts.push(format!("  \"ips\": [\n{}\n  ]", nodes.join(",\n")));
 
-    // 路由键 → 分类：一个对象、整段一行，手改即生效。
-    let route_specs: Vec<String> = route::routes_snapshot()
-        .iter()
-        .map(|r| format!("{}: {}", json_of(&r.key), json_of(&kind_name(r.kind))))
-        .collect();
-    parts.push(format!("  \"routes\": {{{}}}", route_specs.join(", ")));
+    // 路由键按分类分组：每个分类一行数组，手改即生效。
+    let specs = route::routes_snapshot();
+    let mut groups: Vec<String> = Vec::new();
+    for (name, kind) in [
+        ("session", route::Kind::Session),
+        ("content", route::Kind::Content),
+        ("download", route::Kind::Download),
+    ] {
+        let keys: Vec<String> = specs
+            .iter()
+            .filter(|r| r.kind == kind)
+            .map(|r| json_of(&r.key))
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        groups.push(format!("    \"{}\": [{}]", name, keys.join(", ")));
+    }
+    parts.push(format!("  \"routes\": {{\n{}\n  }}", groups.join(",\n")));
 
     format!("{{\n{}\n}}\n", parts.join(",\n"))
 }
@@ -173,19 +210,12 @@ fn json_of<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).expect("JSON 序列化不会失败")
 }
 
-/// Kind → 种子 JSON 小写分类名。
-fn kind_name(k: route::Kind) -> &'static str {
-    match k {
-        route::Kind::Content => "content",
-        route::Kind::Session => "session",
-    }
-}
-
 /// JSON 分类名 → Kind；写坏的分类按坏行处理，不猜默认值。
 fn kind_from_str(s: &str) -> Option<route::Kind> {
     match s {
         "content" => Some(route::Kind::Content),
         "session" => Some(route::Kind::Session),
+        "download" => Some(route::Kind::Download),
         _ => None,
     }
 }

@@ -286,22 +286,35 @@ fn encode_routes_roundtrip() {
     assert_eq!(ips[1]["ip"], "5.6.7.8");
     // sni/verify 键已彻底删除：节点只剩 ip/hosts/latency。
     assert!(ips[0].get("sni").is_none() && ips[0].get("verify").is_none(), "{b}");
-    // routes 是 {"域名": "分类"} 对象，整段一行；三种分类都落盘。
+    // routes 按分类分组：{"session": [...], "content": [...]}，每分类一行。
     let routes = back["routes"].as_object().expect("routes 段应是对象");
-    assert_eq!(
-        routes.get("github.com").and_then(|v| v.as_str()),
-        Some("session")
+    assert!(routes.len() <= 3, "分组键只有分类名: {routes:?}");
+    for (k, v) in routes {
+        assert!(
+            kind_from_str(k).is_some() && v.is_array(),
+            "分组键应是分类名、值应是域名数组: {k}={v}"
+        );
+    }
+    assert!(
+        routes
+            .get("session")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.iter().any(|x| x == "github.com")),
+        "session 组应含 github.com: {routes:?}"
     );
-    assert!(routes.values().any(|v| v.as_str() == Some("session")));
-    assert!(routes.values().any(|v| v.as_str() == Some("content")));
-    assert!(!b.contains("\"key\""), "旧 key/kind 数组写法不再落盘: {b}");
-    assert_eq!(
-        b.lines()
-            .filter(|l| l.trim_start().starts_with("\"routes\""))
-            .count(),
-        1,
-        "routes 整段必须一行: {b}"
+    assert!(
+        !b.contains("\"key\""),
+        "旧 key/kind 数组写法不再落盘: {b}"
     );
+    for k in routes.keys() {
+        assert_eq!(
+            b.lines()
+                .filter(|l| l.trim_start().starts_with(&format!("\"{k}\"")))
+                .count(),
+            1,
+            "分类 {k} 必须独占一行: {b}"
+        );
+    }
     assert_eq!(
         b.lines()
             .filter(|l| l.trim_start().starts_with("{\"ip\""))
@@ -329,6 +342,38 @@ fn legacy_routes_array_still_readable() {
         std::fs::read_to_string(dir.join("routes.json")).unwrap(),
         raw,
         "旧格式读得到就不写盘"
+    );
+}
+
+#[test]
+fn grouped_routes_format_readable_and_download_classed() {
+    // 新分组格式 {"session": [...]} 照读；download 分组落成下载域。
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    edges::clear_all();
+    let dir = tmpdir();
+    let raw = r#"{
+  "ips": [{"ip": "9.9.9.9", "hosts": ["github.com"]}],
+  "routes": {
+    "session": ["github.com"],
+    "download": ["codeload.github.com"]
+  }
+}"#;
+    std::fs::write(dir.join("routes.json"), raw).unwrap();
+    serial_load(&dir, Vec::new(), None);
+    assert_eq!(
+        target_ips("github.com"),
+        vec!["9.9.9.9".to_string()],
+        "分组格式应能装表"
+    );
+    assert_eq!(
+        crate::server::upstream::host_class("codeload.github.com"),
+        crate::server::upstream::HostClass::Download,
+        "download 分组应落成下载域"
+    );
+    assert_eq!(
+        crate::server::upstream::host_class("api.github.com"),
+        crate::server::upstream::HostClass::Session,
+        "session 分组落成会话域"
     );
 }
 

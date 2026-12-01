@@ -56,17 +56,21 @@ const _: () = assert!(
     "TCP+TLS 拨号合计必须 > DIAL_SLOW_MS(1500), 否则慢成功检测窗失效"
 );
 
-/// host 两类：内容域竞速取最速；其余单通道串发。
+/// host 三类：内容域/下载域竞速取最速；其余单通道串发。
+/// 下载域在总机只是回退路径（正常流量被下载门截走），行为对齐内容域。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HostClass {
     Content,
     Session,
+    Download,
 }
 
-/// 类别由 hosts 标志决定（数据驱动）：content 竞速；其余单通道串发。
+/// 类别由 hosts 标志决定（数据驱动）：content/download 竞速；其余单通道串发。
 pub(crate) fn host_class(host: &str) -> HostClass {
     if pool::route::is_content(host) {
         HostClass::Content
+    } else if pool::route::is_download(host) {
+        HostClass::Download
     } else {
         HostClass::Session
     }
@@ -421,6 +425,7 @@ fn single_channel_reason(class: HostClass) -> String {
     match class {
         HostClass::Session => "单通道串发: 不开第二条".to_string(),
         HostClass::Content => "内容域候选不足: 单通道".to_string(),
+        HostClass::Download => "下载域候选不足: 单通道".to_string(),
     }
 }
 
@@ -626,8 +631,11 @@ pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String
     if targets.is_empty() {
         return Err(format!("{host} 候选 IP 全部在边冷却中, 走 fallback"));
     }
-    // 内容域：多路竞速 + 首包排名，只留最快一条入池；其余单腿串发。
-    if host_class(host) == HostClass::Content {
+    // 内容域/下载域：多路竞速 + 首包排名，只留最快一条入池；其余单腿串发。
+    if matches!(
+        host_class(host),
+        HostClass::Content | HostClass::Download
+    ) {
         return race_build(host, log).await;
     }
     dial_h2_race(host, log).await
@@ -870,18 +878,12 @@ pub fn mirror_client(log: &LogFn) -> &'static LegacyClient<MirrorConnector, BoxB
 }
 pub const MAX_REPLAY_BODY: usize = 1024 * 1024;
 
-// ---- h1.1 通道池：一条 TCP 连接 = 一个 http/1.1 驱动 = 一次一个请求 ----
-// 存货按 IP 记账（同 h2 池形状）；拨号搭建归建连机器人，本文件只接申请。
-// http/1.1 的 SendRequest 不可 Clone：一条通道一个主人，取货即所有权移交。
+// ---- h1.1 通道：一条 TCP 连接 = 一个 http/1.1 驱动 = 一次一个请求 ----
+// 建连与消费都归 download 门（h1.1 优选机器人），本文件只出句柄与开流原语。
 
 /// h1.1 通道句柄：一次只跑一个请求，多条通道各跑各的——独立 TCP 拥塞窗口
-/// 互不连累。Drop 即通知驱动断 IO（归栈的通道持有克隆不受影响）。
+/// 互不连累。Drop 即通知驱动断 IO。
 pub struct H1Upstream {
-    pub ip: String,
-    /// 进程内唯一 ID：驱动结束时按它自摘出池。
-    pub id: u64,
-    /// 建连 host（语义同 h2 通道 owner），取货按它对号。
-    pub owner: Option<String>,
     /// 主动关闭信号：不要了 notify 一下，驱动退出即断 IO。
     pub close: Arc<tokio::sync::Notify>,
     pub(crate) send: hyper::client::conn::http1::SendRequest<BoxBody>,
@@ -918,68 +920,11 @@ pub(crate) async fn stream_on_h1(
     }
 }
 
-static H1_POOL: std::sync::OnceLock<Mutex<HashMap<String, Vec<H1Upstream>>>> =
-    std::sync::OnceLock::new();
-
-fn h1_pool() -> &'static Mutex<HashMap<String, Vec<H1Upstream>>> {
-    H1_POOL.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 入池：建连机器人交货。
-pub fn store_h1(ip: &str, up: H1Upstream) {
-    h1_pool()
-        .lock()
-        .unwrap()
-        .entry(ip.to_string())
-        .or_default()
-        .push(up);
-}
-
-/// 取货：按建连 host 清点库存，取走 n 条（所有权移交调用方）。
-pub fn take_h1_channels(host: &str, n: usize) -> Vec<H1Upstream> {
-    let mut g = h1_pool().lock().unwrap();
-    let mut out = Vec::new();
-    for v in g.values_mut() {
-        let mut i = 0;
-        while i < v.len() && out.len() < n {
-            if v[i].owner.as_deref() == Some(host) {
-                out.push(v.remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        if out.len() >= n {
-            break;
-        }
-    }
-    g.retain(|_, v| !v.is_empty());
-    out
-}
-
-/// 按 IP 清点 h1.1 通道（状态行/测试用，随申请入口待启用）。
-#[allow(dead_code)]
-pub fn h1_count_on_ip(ip: &str) -> usize {
-    h1_pool()
-        .lock()
-        .unwrap()
-        .get(ip)
-        .map(|v| v.len())
-        .unwrap_or(0)
-}
-
-/// 驱动结束自摘。
-fn drop_h1_id(ip: &str, id: u64) {
-    if let Some(v) = h1_pool().lock().unwrap().get_mut(ip) {
-        v.retain(|u| u.id != id);
-    }
-}
-
-/// http/1.1 握手：连接交给驱动任务——断开自摘，notify 即退出断 IO
+/// http/1.1 握手：连接交给驱动任务——关闭信号或服务端断开即退出断 IO
 /// （客户端 http1 无优雅收尾，Drop 即关连接）。
 pub async fn h1_from_dialed(
     host: &str,
     conn_io: Dialed,
-    ip: &str,
 ) -> Result<H1Upstream, String> {
     let (send, mut conn) = tokio::time::timeout(
         Duration::from_secs(crate::config::H1_HANDSHAKE_TIMEOUT_SECS),
@@ -993,37 +938,16 @@ pub async fn h1_from_dialed(
         )
     })?
     .map_err(|e| format!("h1.1 握手失败: {e}"))?;
-    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let close = Arc::new(tokio::sync::Notify::new());
-    let (ip2, id2, close2) = (ip.to_string(), id, close.clone());
+    let close2 = close.clone();
     tokio::spawn(async move {
         tokio::select! {
             _ = close2.notified() => {}
             _ = &mut conn => {}
         }
         drop(conn); // 通知关闭或服务端断开：Drop 即断 IO
-        drop_h1_id(&ip2, id2);
     });
-    Ok(H1Upstream {
-        ip: ip.to_string(),
-        id,
-        owner: Some(host.to_string()),
-        close,
-        send,
-    })
-}
-
-/// h1.1 通道申请入口（download 门尚未接入）：报 host + 数量，先清库存，
-/// 缺口由建连机器人拨号补齐（串发逻辑出最优 IP），取货交清单。池子不拨号
-/// ——拨号是机器人的活。
-#[allow(dead_code)]
-pub async fn request_h1_channels(host: &str, n: usize, log: &LogFn) -> Vec<H1Upstream> {
-    let mut out = take_h1_channels(host, n);
-    if out.len() < n {
-        pool::builder::build_h1_legs(host, n - out.len(), log).await;
-        out.extend(take_h1_channels(host, n - out.len()));
-    }
-    out
+    Ok(H1Upstream { close, send })
 }
 /// 客户端是否接受指定压缩编码：裸 token = 默认接受；q=0/0.0/0.000 = 明确拒绝。
 fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
