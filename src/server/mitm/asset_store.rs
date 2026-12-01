@@ -242,8 +242,11 @@ async fn collect_stall_bounded(
     }
 }
 
-/// 首段口径（压缩表示字节）：首请求既探大小也当 1 号分片。
-const SEGMENT_BYTES: u64 = 256 * 1024;
+/// 首段/段粒度口径（压缩表示字节）：首请求既探大小也当 1 号分片；
+/// 剩余区间按此粒度定段数（向上取整顶格 8），每段等分。
+const SEGMENT_BYTES: u64 = 512 * 1024;
+/// 并发段数上限：h2 多路复用一条通道并发开流，8 段足够覆盖单资产场景。
+const MAX_STRANDS: u64 = 8;
 
 /// content-range 解析：`bytes 0-262143/1234567` → (末偏移, 总长)；起点非 0 或不可读返回 None。
 fn parse_content_range(v: Option<&hyper::header::HeaderValue>) -> Option<(u64, u64)> {
@@ -403,21 +406,14 @@ async fn fetch_and_store(dir: &std::path::Path, log: &LogFn, url: &str) {
                     Err(e) => (log)(&format!("[资产] 独立拉取入库失败({e}), {name}")),
                 }
             } else {
-                // 大资产：首段当 1 号分片，剩余区间外包分片机器人并行拉。
+                // 大资产：首段当 1 号分片，剩余区间 h2 并发分片拉（同一条
+                // 通道多路复用开流，零建连成本；丢包队头阻塞 ~1s 级，后台
+                // 拉取对慢宽容，可接受）。
                 (log)(&format!(
-                    "[资产] 大资产 {name} 总 {total}B, 首段 {}B 在手, 外包分片并行拉",
+                    "[资产] 大资产 {name} 总 {total}B, 首段 {}B 在手, h2 并发分片拉",
                     first.len()
                 ));
-                match super::download::asset_fetch::fetch_remaining(
-                    ASSET_HOST,
-                    url,
-                    total,
-                    super::download::asset_fetch::Segment { start: 0, data: first.to_vec() },
-                    enc.as_deref(),
-                    log,
-                )
-                .await
-                {
+                match fetch_remaining_h2(&up, url, total, first.clone(), enc.as_deref(), log).await {
                     Ok(full) => {
                         let hdrs = replay_headers(&parts.headers, full.len());
                         match persist_blocking(dir, url, &full, &hdrs) {
@@ -426,7 +422,9 @@ async fn fetch_and_store(dir: &std::path::Path, log: &LogFn, url: &str) {
                         }
                     }
                     Err(e) => {
-                        (log)(&format!("[资产] 分片外包放弃({e}), {name} 本次不入库"));
+                        (log)(&format!("[资产] 分片放弃({e}), {name} 本次不入库"));
+                        // 全段皆败大概率通道本身坏了，交池子摘除/换血。
+                        crate::pool::report_failure(&up, ASSET_HOST, fresh);
                     }
                 }
             }
@@ -438,6 +436,140 @@ async fn fetch_and_store(dir: &std::path::Path, log: &LogFn, url: &str) {
             ));
         }
     }
+}
+
+/// 剩余区间 h2 并发分片拉取：段数 = 剩余 ÷ 512KB 向上取整顶格 8，每段等分
+/// 剩余量（不稀碎不浪费）。同一条 h2 通道并发开流——多路复用天然并行，零建
+/// 连成本、零借还管理；每段一次请求流式拉到底，段内不再切小块。断流重试一
+/// 次；任一段两拨皆败或一致性校验不过（段定位漂移 / 总长漂移 / 压缩锚漂移 /
+/// 段长不符），整体放弃 Err，调用方不入库回落单流。
+async fn fetch_remaining_h2(
+    up: &upstream::H2Upstream,
+    url: &str,
+    total: u64,
+    first: Bytes,
+    anchor_enc: Option<&str>,
+    log: &LogFn,
+) -> Result<Vec<u8>, String> {
+    let first_end = first.len() as u64;
+    if first_end >= total {
+        return Err("首段已覆盖全文件, 无需分片".to_string());
+    }
+    let remaining = total - first_end;
+    let strands = ((remaining + SEGMENT_BYTES - 1) / SEGMENT_BYTES).clamp(1, MAX_STRANDS);
+    let span = remaining.div_ceil(strands);
+    (log)(&format!(
+        "[资产分片] {} 剩余 {remaining}B, h2 通道开 {strands} 流并发",
+        url.rsplit('/').next().unwrap_or(url)
+    ));
+
+    // 每段一个 future，同一任务内并发轮询：共享一条 h2 连接多路复用。
+    let mut futs = Vec::with_capacity(strands as usize);
+    let mut offset = first_end;
+    for _ in 0..strands {
+        let end = (offset + span).min(total) - 1;
+        let (a, b) = (offset, end);
+        offset = end + 1;
+        futs.push(pull_range_h2(up, url, a, b, total, anchor_enc, log));
+    }
+    let mut segs = vec![(0u64, first.to_vec())];
+    for r in futures_util::future::join_all(futs).await {
+        match r {
+            Ok(seg) => segs.push(seg),
+            Err(e) => return Err(e),
+        }
+    }
+    crate::server::mitm::download::merge::assemble(segs, total)
+}
+
+/// 单段拉取：失败重试一次，两拨皆败放弃本段（整批随之放弃）。
+async fn pull_range_h2(
+    up: &upstream::H2Upstream,
+    url: &str,
+    a: u64,
+    b: u64,
+    total: u64,
+    anchor_enc: Option<&str>,
+    log: &LogFn,
+) -> Result<(u64, Vec<u8>), String> {
+    let mut why = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            (log)(&format!(
+                "[资产分片] 分片{a}-{b} 首拨失败({why}), 重试一次"
+            ));
+        }
+        match pull_on_h2(up, url, a, b, total, anchor_enc).await {
+            Ok(data) => return Ok((a, data)),
+            Err(e) => why = e,
+        }
+    }
+    Err(format!("分片{a}-{b} 两拨皆败: {why}"))
+}
+
+/// 在 h2 通道上拉 [a,b] 并做全套一致性校验（与首段同一请求口径：AE 锚定同
+/// 一种压缩表示，段才拼得拢）。
+async fn pull_on_h2(
+    up: &upstream::H2Upstream,
+    url: &str,
+    a: u64,
+    b: u64,
+    total: u64,
+    anchor_enc: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let req = hyper::Request::builder()
+        .uri(url)
+        .header("accept", "*/*")
+        .header("user-agent", upstream::BROWSER_UA)
+        .header("accept-encoding", "br")
+        .header("range", &format!("bytes={a}-{b}"))
+        .body(protocol::empty_body())
+        .map_err(|e| format!("请求构造失败({e})"))?;
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(HEAD_STALL_SECS),
+        upstream::h2_send(up, &req, &None::<Bytes>),
+    )
+    .await
+    .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
+    let (parts, body) = resp.into_parts();
+    if parts.status != StatusCode::PARTIAL_CONTENT {
+        return Err(format!("上游 {}, 未按分段交付", parts.status.as_u16()));
+    }
+    // 段定位必须与所求完全一致（防上游中途换版错位）。
+    let cr = parts
+        .headers
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let want_prefix = format!("bytes {a}-{b}/");
+    if !cr.starts_with(&want_prefix) {
+        return Err(format!("段定位漂移: 期望 {want_prefix}…, 实得 {cr:?}"));
+    }
+    // 总长必须与首段探明的标称一致。
+    let got_total = cr
+        .rsplit('/')
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| format!("content-range 总长不可读: {cr:?}"))?;
+    if got_total != total {
+        return Err(format!("总长漂移: 首段 {total}, 本段 {got_total}"));
+    }
+    // 压缩方式必须与首段同锚。
+    let enc = parts
+        .headers
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if enc.as_deref() != anchor_enc {
+        return Err(format!("压缩方式漂移: 首段 {anchor_enc:?}, 本段 {enc:?}"));
+    }
+    let data = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
+        .await
+        .map_err(|e| format!("段收体失败({e})"))?;
+    if data.len() as u64 != b - a + 1 {
+        return Err(format!("段长不符: 期望 {}, 实得 {}", b - a + 1, data.len()));
+    }
+    Ok(data.to_vec())
 }
 
 #[cfg(test)]

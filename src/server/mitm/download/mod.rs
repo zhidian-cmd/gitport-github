@@ -16,7 +16,6 @@
 //!     秒领，存货空快拨）→ 从已交付字节发续传 Range 拼接上位，客户端响应
 //!     从头到尾不断。救援连续失败 3 次放弃，回退客户端断点续传。
 
-pub(crate) mod asset_fetch;
 pub(crate) mod download_picker;
 pub(crate) mod merge;
 pub(crate) mod rack;

@@ -64,36 +64,16 @@ fn settle(g: &mut Rack, ip: &str) {
     }
 }
 
-/// 外借句柄。三种了断二选一：
-///   · give_back——连接健康、响应体收净，完璧归架；
+/// 外借句柄。两种了断二选一：
 ///   · detach——调用方接管连接所有权（门内下载通道），名额即刻核销；
 ///   · 直接 Drop——通道弃置断连并核销名额（错误路径）。
 pub struct RackChan {
-    host: String,
     ip: String,
     up: Option<H1Upstream>,
     settled: bool,
 }
 
 impl RackChan {
-    /// 通道使用（h1.1 一次只跑一个请求）。
-    pub(crate) fn upstream(&mut self) -> &mut H1Upstream {
-        self.up.as_mut().expect("通道已交还/接管")
-    }
-
-    /// 完璧归架：下次借同 host 秒领。
-    pub(crate) fn give_back(mut self) {
-        let Some(up) = self.up.take() else { return };
-        self.settled = true;
-        let mut g = rlock();
-        settle(&mut g, &self.ip);
-        sweep(&mut g);
-        g.stock
-            .entry(self.host.clone())
-            .or_default()
-            .push(Entry { up, ip: self.ip.clone(), touched: Instant::now() });
-    }
-
     /// 接管连接所有权（门内下载等长任务），架内名额即刻核销。
     pub(crate) fn detach(mut self) -> (String, H1Upstream) {
         let up = self.up.take().expect("通道已交还/接管");
@@ -136,7 +116,6 @@ pub(crate) async fn borrow(host: &str, want: usize, window: Duration, log: &LogF
         for e in taken {
             *g.handed.entry(e.ip.clone()).or_default() += 1;
             out.push(RackChan {
-                host: host.to_string(),
                 ip: e.ip,
                 up: Some(e.up),
                 settled: false,
@@ -271,7 +250,6 @@ pub(crate) async fn borrow(host: &str, want: usize, window: Duration, log: &LogF
                 Ok((ip, up)) => {
                     if out.len() < want {
                         out.push(RackChan {
-                            host: host.to_string(),
                             ip,
                             up: Some(up),
                             settled: false,
