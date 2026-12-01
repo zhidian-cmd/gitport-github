@@ -769,7 +769,7 @@ pub async fn get_or_build(
     }
 }
 
-/// 竞速候选准备：滤死亡冷却；调用方须非会话域。
+/// 竞速候选准备：滤死亡冷却，表序输出。
 pub(crate) fn dial_candidates(host: &str) -> Vec<route::NodeIp> {
     let targets = route::dial_targets(host).unwrap_or_default();
     let alive: Vec<route::NodeIp> = targets

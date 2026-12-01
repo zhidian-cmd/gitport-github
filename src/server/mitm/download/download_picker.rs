@@ -355,6 +355,19 @@ const TOPUP_WINDOW: Duration = Duration::from_millis(1500);
 pub(crate) const MAX_CHANNELS: usize = 16;
 /// 存货键容量：下载资产数量有限，纯防胀（超限整盘清空）。
 const STOCK_CAP: usize = 32;
+/// 直连 h1.1 竞速路数：表序第一个 IP 不一定是活 IP（185.199.108.x 常被墙而
+/// 110.x 活着），只拨一个会整条腿冤死，前 N 路并发谁先通谁上位。
+const H1_RACE_N: usize = 4;
+
+/// TCP 层拨号失败判据（进入死亡退避用）：与串发同口径。TLS/ALPN 协商失败
+/// 不算——那是 IP 活着但不肯谈 h1.1，别把它错杀出 h2 候选。
+fn h1_dial_ip_dead(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        TimedOut | ConnectionRefused | ConnectionReset | ConnectionAborted
+    )
+}
 /// 存货闲置回收：超时未动的整键清掉（通道 Drop 即断连）。
 const STOCK_IDLE: Duration = Duration::from_secs(600);
 
@@ -521,12 +534,36 @@ pub(crate) fn retire(key: &str) {
     }
 }
 
-/// 直连 h1.1 通道：路由表候选最优 IP 拨号；表外 host（跟跳落点如 S3）真名 SNI 直拨。
+/// 直连 h1.1 通道：路由表候选按实测延迟升序（未测垫底保表序），前 N 路并发
+/// 竞速谁先拨通用谁，其余连接随 Drop 断连；TCP 拨死的 IP 进死亡退避。表外
+/// host（跟跳落点如 S3）无候选，真名 SNI 直拨。
 async fn direct_h1_channel(host: &str) -> Result<Channel, String> {
-    if let Some(t) = crate::pool::dial_candidates(host).into_iter().next() {
-        if let Ok(tls) = dial::dial_h1(&t.ip, &t.verify).await {
-            let up = upstream::h1_from_dialed(host, Dialed::Tls(tls), &t.ip).await?;
-            return Ok(Channel { name: None, resolved: None, up, ramp: None });
+    let mut cands = crate::pool::dial_candidates(host);
+    cands.sort_by_key(|t| (t.latency == 0, t.latency));
+    if !cands.is_empty() {
+        let n = cands.len().min(H1_RACE_N);
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<(String, std::io::Result<dial::BoringTls>)>(n);
+        for t in cands.iter().take(n) {
+            let ip = t.ip.clone();
+            let verify = t.verify.clone();
+            let tx2 = tx.clone();
+            tokio::spawn(async move {
+                let r = dial::dial_h1(&ip, &verify).await;
+                if let Err(e) = &r {
+                    if h1_dial_ip_dead(e) {
+                        crate::pool::note_dead(&ip);
+                    }
+                }
+                let _ = tx2.send((ip, r)).await;
+            });
+        }
+        drop(tx);
+        while let Some((ip, r)) = rx.recv().await {
+            if let Ok(tls) = r {
+                let up = upstream::h1_from_dialed(host, Dialed::Tls(tls), &ip).await?;
+                return Ok(Channel { name: None, resolved: None, up, ramp: None });
+            }
         }
     }
     let tls = dial::dial_h1(host, host)
