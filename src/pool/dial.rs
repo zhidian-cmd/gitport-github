@@ -365,6 +365,35 @@ pub async fn dial_h1(ip: &str, verify: &str) -> std::io::Result<BoringTls> {
     dial_h1_budget(ip, verify, TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS).await
 }
 
+/// 带 SNI 的 h1.1 拨号原语（镜像腿专用）：SNI=host（CF 多租户靠它选站点，
+/// 缺了直接拒 ClientHello），ALPN 只报 http/1.1；证书仍按 host 校验，票据
+/// 缓存复用。按域名拨（DNS 解析交给系统），端口恒 443。
+pub async fn dial_h1_named(host: &str, tcp_ms: u64, tls_ms: u64) -> std::io::Result<BoringTls> {
+    let mut ssl = client_ssl(host, None)?;
+    ssl.set_hostname(host)
+        .map_err(|e| io_err(format!("SNI 设置失败: {e}")))?;
+    ssl.set_alpn_protos(b"\x08http/1.1")
+        .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
+    apply_cached_session(&mut ssl, host);
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(tcp_ms),
+        TcpStream::connect((host, 443)),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "镜像拨号超时"))??;
+    let _ = tcp.set_nodelay(true);
+    let tls = tls_handshake(ssl, tcp, "镜像 ", tls_ms).await?;
+    // 快速失败：服务器不守约选了别的协议（报价 h1.1 只可能回它或空）。
+    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
+    if !proto.is_empty() && proto != b"http/1.1" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("上游未协商出 http/1.1(得到 {:?})", String::from_utf8_lossy(proto)),
+        ));
+    }
+    Ok(tls)
+}
+
 #[cfg(test)]
 #[path = "../tests/pool/dial.rs"]
 mod tests;

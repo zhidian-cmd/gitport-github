@@ -619,7 +619,8 @@ async fn mirror_h1_channel(
         .trim_start_matches("http://")
         .to_string();
     let r = async {
-        let tls = dial::dial_h1(&bare, &bare)
+        // 镜像腿必须带 SNI（CF 多租户缺 SNI 直接拒 ClientHello）。
+        let tls = dial::dial_h1_named(&bare, crate::config::TCP_CONNECT_TIMEOUT_MS, crate::config::TLS_HANDSHAKE_TIMEOUT_MS)
             .await
             .map_err(|e| format!("{m} h1.1 拨号失败: {e}"))?;
         let up = upstream::h1_from_dialed(&bare, Dialed::Tls(tls)).await?;
