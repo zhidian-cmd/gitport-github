@@ -522,20 +522,14 @@ pub(crate) fn retire(key: &str) {
     }
 }
 
-/// 直连 h1.1 通道：IP 两个来源——表内向通道池点名（机器人查表、读游标、对
-/// 游标 IP 拨 h1.1，串发无并发，收满 want 条或窗到点收多少算多少）；表外
-/// （跟跳落点等未受管 host）查系统 DNS 真名拨（带 SNI）。表内全灭不问系统
-/// DNS：解析出来的还是同一批边缘 IP，没新信息，直接失败交镜像腿/502。
+/// 直连 h1.1 通道：通道架领货（存货秒领、缺了并发补拨，上限死顶 32/IP·128
+/// 总）；表外（跟跳落点等未受管 host）查系统 DNS 真名拨（带 SNI）。表内全灭
+/// 不问系统 DNS：解析出来的还是同一批边缘 IP，没新信息，直接失败交镜像腿/502。
 async fn direct_h1_rally(host: &str, want: usize, window: Duration, log: &LogFn) -> Vec<Channel> {
     let mut out: Vec<Channel> = Vec::new();
-    for conn in crate::pool::h1_channels(host, want, window, Some(log)).await {
-        match conn {
-            Dialed::Tls(tls) => match upstream::h1_from_dialed(host, Dialed::Tls(tls)).await {
-                Ok(up) => out.push(Channel { name: None, resolved: None, up, ramp: None }),
-                Err(e) => (log)(&format!("[直连腿] {host} h1 握手失败: {e}")),
-            },
-            Dialed::Plain(_) => unreachable!("点名通道恒 Tls"),
-        }
+    for chan in super::rack::borrow(host, want, window, log).await {
+        let (_ip, up) = chan.detach();
+        out.push(Channel { name: None, resolved: None, up, ramp: None });
     }
     if out.is_empty() && want > 0 {
         if crate::pool::route::dial_targets(host).is_some() {

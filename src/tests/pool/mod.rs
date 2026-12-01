@@ -403,9 +403,8 @@ fn cursor_park_is_memory_only_and_freezes_order() {
         file_before,
         "游标驻留零写盘"
     );
-    let g = SERIAL.lock().unwrap();
     assert_eq!(
-        g.as_ref().unwrap().cursor.get(&key).map(String::as_str),
+        crate::pool::dial::cursor_of(&key).as_deref(),
         Some(target.as_str()),
         "游标应驻留 target"
     );
@@ -591,24 +590,15 @@ fn cursor_advance_on_failure_then_park_on_success() {
 
     // 失败:记号前移到圈中下一候选
     cursor_note("github.com", &head, false);
-    {
-        let g = SERIAL.lock().unwrap();
-        assert_eq!(
-            g.as_ref().unwrap().cursor.get(&key).map(String::as_str),
-            Some(next.as_str()),
-            "失败后记号应前移到下一候选"
-        );
-    }
+    assert_eq!(
+        crate::pool::dial::cursor_of(&key).as_deref(),
+        Some(next.as_str()),
+        "失败后记号应前移到下一候选"
+    );
 
     // 成功:记号驻留;表序全程未变
     cursor_note("github.com", &next, true);
-    {
-        let g = SERIAL.lock().unwrap();
-        assert_eq!(
-            g.as_ref().unwrap().cursor.get(&key).map(String::as_str),
-            Some(next.as_str())
-        );
-    }
+    assert_eq!(crate::pool::dial::cursor_of(&key).as_deref(), Some(next.as_str()));
     let now = target_ips("github.com");
     assert!(
         now.iter().zip(base.iter()).all(|(a, b)| a == b),
@@ -647,14 +637,11 @@ fn content_host_success_never_parks_cursor_but_clears_edges() {
         .clone();
     edges::mark_reject(&ip, &key);
     cursor_note(host, &ip, true);
-    {
-        let g = SERIAL.lock().unwrap();
-        assert_eq!(
-            g.as_ref().unwrap().cursor.get(&key).map(String::as_str),
-            None,
-            "内容域成功不该落游标(竞速选路无人读)"
-        );
-    }
+    assert_eq!(
+        crate::pool::dial::cursor_of(&key),
+        None,
+        "内容域成功不该落游标(竞速选路无人读)"
+    );
     assert!(!edges::is_bad(&ip, &key), "内容域成功仍要洗白 421 短冷却");
 }
 
@@ -720,16 +707,15 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
     .expect("第二个候选能拨通");
     drop(conn);
     assert_eq!(ip, "127.0.0.2", "被拒的候选应垫底, 活着的那条胜出");
-    {
-        let g = SERIAL.lock().unwrap();
-        let t = g.as_ref().unwrap();
-        assert_eq!(
-            t.cursor.get("github.com").map(String::as_str),
-            Some("127.0.0.2"),
-            "成功必须驻留记号(下次从它起步)"
-        );
-        assert!(t.dead.contains_key("127.0.0.1"), "TCP 层失败应进死亡退避表");
-    }
+    assert_eq!(
+        crate::pool::dial::cursor_of("github.com").as_deref(),
+        Some("127.0.0.2"),
+        "成功必须驻留记号(下次从它起步)"
+    );
+    assert!(
+        crate::pool::dial::dial_cooling("127.0.0.1"),
+        "TCP 层失败应进死亡退避表"
+    );
 
     // 第二次：从驻留记号起步，直接拿 127.0.0.2（不再先撞被拒的那条）。
     let (conn, ip) = serial_dial_skip(

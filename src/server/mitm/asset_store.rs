@@ -1,5 +1,8 @@
 ﻿//! githubassets 资产库：按完整 URL 寻址（一 URL 一文件，无归并），URL 原样回放；只收 js/css/字体，容量 30MB 按年龄淘汰。
 //! 条目 = [4B 头长][头 json(key/status/headers)][体]；取侧校验 key 与 URL 精确相等（FNV 碰撞兜底）。
+//! 拉取三线：h2 发首段请求（br + Range）——响应头免费探明压缩总大小；小资产
+//! 本响应即全文件；大资产首段当 1 号分片，剩余区间外包 download 的分片机器人
+//! 借 h1.1 通道架并行拉，merge 拼装、头手术后入库。任何一段放弃即整体不入库。
 
 use crate::server::protocol::{self, BoxBody};
 use crate::server::upstream;
@@ -239,7 +242,43 @@ async fn collect_stall_bounded(
     }
 }
 
+/// 首段口径（压缩表示字节）：首请求既探大小也当 1 号分片。
+const SEGMENT_BYTES: u64 = 256 * 1024;
+
+/// content-range 解析：`bytes 0-262143/1234567` → (末偏移, 总长)；起点非 0 或不可读返回 None。
+fn parse_content_range(v: Option<&hyper::header::HeaderValue>) -> Option<(u64, u64)> {
+    let s = v?.to_str().ok()?;
+    let rest = s.strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let total = total.trim().parse::<u64>().ok()?;
+    let (a, b) = range.trim().split_once('-')?;
+    let start = a.trim().parse::<u64>().ok()?;
+    let end = b.trim().parse::<u64>().ok()?;
+    (start == 0).then_some((end, total))
+}
+
+/// 回放头手术：拼装成品按完整文件交付——剥 Range 痕迹与分段长度，补全文件长度。
+fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = map
+        .iter()
+        .filter(|(k, _)| {
+            let k = k.as_str();
+            !k.eq_ignore_ascii_case("set-cookie")
+                && !k.eq_ignore_ascii_case("content-range")
+                && !k.eq_ignore_ascii_case("content-length")
+        })
+        .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
+        .collect();
+    out.push(vec!["content-length".to_string(), body_len.to_string()]);
+    out
+}
+
 /// 拉取 + 门检 + 入库，结果只落日志。
+/// 路线：h2 通道发首段请求（br + Range 首段）——响应头免费探明压缩总大小：
+///   · 200（服务器不理 Range）= 整包照旧单流入库；
+///   · 206 且总长装得下首段 = 小资产，本响应即全文件，头手术后入库；
+///   · 206 且总长更大 = 大资产，首段当 1 号分片，剩余区间外包分片机器人
+///     借 download 的 h1.1 通道架并行拉，merge 拼装后头手术入库。
 async fn fetch_and_store(dir: &std::path::Path, log: &LogFn, url: &str) {
     let name = asset_dbg_name(url);
     // ① 通道：池内现成通道或新拨。
@@ -250,11 +289,13 @@ async fn fetch_and_store(dir: &std::path::Path, log: &LogFn, url: &str) {
             return;
         }
     };
-    // ② 请求
+    // ② 请求：br + Range 首段（首请求即探大小，兼作 1 号分片）。
     let req = match hyper::Request::builder()
         .uri(url)
         .header("accept", "*/*")
         .header("user-agent", upstream::BROWSER_UA)
+        .header("accept-encoding", "br")
+        .header("range", &format!("bytes=0-{}", SEGMENT_BYTES - 1))
         .body(protocol::empty_body())
     {
         Ok(r) => r,
@@ -285,45 +326,117 @@ async fn fetch_and_store(dir: &std::path::Path, log: &LogFn, url: &str) {
         }
     };
     let (parts, body) = resp.into_parts();
-    if parts.status != StatusCode::OK {
-        (log)(&format!(
-            "[资产] 独立拉取上游 {}, {name} 不入库回落",
-            parts.status.as_u16()
-        ));
-        return;
-    }
+    // 类型门：白名单外立即回落（200/206 同口径）。
     let ct = parts
         .headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    // 拿到响应头即判类型，白名单外立即回落。
-    if !storable(StatusCode::OK, &ct) {
+    if !content_type_allowed(&ct) {
         (log)(&format!("[资产] 不收录({ct}), {name} 立即回落"));
         return;
     }
-    // ④ 收体（逐帧停滞界）。
-    let collected = match collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
-        .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            (log)(&format!("[资产] 独立拉取收体失败({e}), {name} 本次不入库"));
-            crate::pool::report_failure(&up, ASSET_HOST, fresh);
-            return;
+    match parts.status {
+        // 服务器不理 Range：整包单流入库（头原样）。
+        StatusCode::OK => {
+            let collected = match collect_stall_bounded(
+                body,
+                std::time::Duration::from_secs(BODY_STALL_SECS),
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    (log)(&format!("[资产] 独立拉取收体失败({e}), {name} 本次不入库"));
+                    crate::pool::report_failure(&up, ASSET_HOST, fresh);
+                    return;
+                }
+            };
+            let hdrs: Vec<Vec<String>> = parts
+                .headers
+                .iter()
+                .filter(|(k, _)| !k.as_str().eq_ignore_ascii_case("set-cookie"))
+                .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
+                .collect();
+            match persist_blocking(dir, url, &collected, &hdrs) {
+                Ok(_) => (log)(&format!("[资产] 独立拉取入库 {name} ({}B)", collected.len())),
+                Err(e) => (log)(&format!("[资产] 独立拉取入库失败({e}), {name}")),
+            }
         }
-    };
-    // ⑤ 入库。
-    let hdrs: Vec<Vec<String>> = parts
-        .headers
-        .iter()
-        .filter(|(k, _)| !k.as_str().eq_ignore_ascii_case("set-cookie"))
-        .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
-        .collect();
-    match persist_blocking(dir, url, &collected, &hdrs) {
-        Ok(_) => (log)(&format!("[资产] 独立拉取入库 {name} ({}B)", collected.len())),
-        Err(e) => (log)(&format!("[资产] 独立拉取入库失败({e}), {name}")),
+        // 206：响应头免费探明总大小，按大小分流。
+        StatusCode::PARTIAL_CONTENT => {
+            let Some((seg_end, total)) = parse_content_range(parts.headers.get("content-range"))
+            else {
+                (log)(&format!("[资产] content-range 不可读, {name} 本次不入库"));
+                return;
+            };
+            let enc = parts
+                .headers
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let first =
+                match collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        (log)(&format!("[资产] 首段收体失败({e}), {name} 本次不入库"));
+                        crate::pool::report_failure(&up, ASSET_HOST, fresh);
+                        return;
+                    }
+                };
+            if first.len() as u64 != seg_end + 1 {
+                (log)(&format!(
+                    "[资产] 首段长度不符(要 {}, 得 {}), {name} 本次不入库",
+                    seg_end + 1,
+                    first.len()
+                ));
+                return;
+            }
+            if total <= SEGMENT_BYTES {
+                // 小资产：本响应即全文件，头手术后入库。
+                let hdrs = replay_headers(&parts.headers, first.len());
+                match persist_blocking(dir, url, &first, &hdrs) {
+                    Ok(_) => (log)(&format!("[资产] 独立拉取入库 {name} ({}B)", first.len())),
+                    Err(e) => (log)(&format!("[资产] 独立拉取入库失败({e}), {name}")),
+                }
+            } else {
+                // 大资产：首段当 1 号分片，剩余区间外包分片机器人并行拉。
+                (log)(&format!(
+                    "[资产] 大资产 {name} 总 {total}B, 首段 {}B 在手, 外包分片并行拉",
+                    first.len()
+                ));
+                match super::download::asset_fetch::fetch_remaining(
+                    ASSET_HOST,
+                    url,
+                    total,
+                    super::download::asset_fetch::Segment { start: 0, data: first.to_vec() },
+                    enc.as_deref(),
+                    log,
+                )
+                .await
+                {
+                    Ok(full) => {
+                        let hdrs = replay_headers(&parts.headers, full.len());
+                        match persist_blocking(dir, url, &full, &hdrs) {
+                            Ok(_) => (log)(&format!("[资产] 分片拼装入库 {name} ({}B)", full.len())),
+                            Err(e) => (log)(&format!("[资产] 独立拉取入库失败({e}), {name}")),
+                        }
+                    }
+                    Err(e) => {
+                        (log)(&format!("[资产] 分片外包放弃({e}), {name} 本次不入库"));
+                    }
+                }
+            }
+        }
+        _ => {
+            (log)(&format!(
+                "[资产] 独立拉取上游 {}, {name} 不入库回落",
+                parts.status.as_u16()
+            ));
+        }
     }
 }
 

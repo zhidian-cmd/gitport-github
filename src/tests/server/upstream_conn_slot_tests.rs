@@ -673,7 +673,7 @@ async fn report_failure_moves_cursor_before_blacklisting() {
     let up = mk_up(&head).await;
     crate::pool::report_failure(&up, "github.com", true);
     assert_eq!(
-        crate::pool::cursor_of(&key).as_deref(),
+        crate::pool::dial::cursor_of(&key).as_deref(),
         Some(next.as_str()),
         "失败后游标应挪到下一候选（顺序反了会停在原候选）"
     );
