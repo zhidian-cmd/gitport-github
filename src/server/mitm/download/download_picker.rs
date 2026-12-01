@@ -557,6 +557,8 @@ async fn direct_h1_rally(host: &str, want: usize, log: &LogFn) -> Vec<Channel> {
             });
         }
         drop(tx);
+        // 败因明细：每路死在哪层（TCP/TLS/协议），进日志供诊断（最多记 8 条）。
+        let mut fails: Vec<String> = Vec::new();
         while out.len() < want {
             match rx.recv().await {
                 Some((_, Ok(tls))) => {
@@ -564,12 +566,21 @@ async fn direct_h1_rally(host: &str, want: usize, log: &LogFn) -> Vec<Channel> {
                         out.push(Channel { name: None, resolved: None, up, ramp: None });
                     } // h1 握手失败：这条腿废，等下一位
                 }
-                Some((_, Err(_))) => {}
+                Some((ip, Err(e))) => {
+                    if fails.len() < 8 {
+                        fails.push(format!("{ip} {e}"));
+                    }
+                }
                 None => break, // 全收完
             }
         }
+        let fail_txt = if fails.is_empty() {
+            String::new()
+        } else {
+            format!("\n  败因: {}", fails.join("; "))
+        };
         (log)(&format!(
-            "[直连腿] {host} 全量竞速 {} 路, 收 {} 条(要 {want})",
+            "[直连腿] {host} 全量竞速 {} 路, 收 {} 条(要 {want}){fail_txt}",
             cands.len(),
             out.len()
         ));
@@ -646,6 +657,7 @@ pub(crate) async fn rally(
     let deadline = Instant::now() + BUILD_WINDOW;
     let mut built = Vec::new();
     let mut failed = 0usize;
+    let mut leg_errs: Vec<String> = Vec::new();
     while built.len() + failed < total {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -653,10 +665,22 @@ pub(crate) async fn rally(
         }
         match tokio::time::timeout(left, rx.recv()).await {
             Ok(Some(Ok(ch))) => built.push(ch),
-            Ok(Some(Err(_))) => failed += 1,
+            Ok(Some(Err(e))) => {
+                failed += 1;
+                if leg_errs.len() < 5 {
+                    leg_errs.push(e);
+                }
+            }
             Ok(None) => break,
             Err(_) => break, // 窗耗尽收割
         }
+    }
+    // 建腿失败明细（镜像腿拨号原本全程静默，死没死、为什么死全靠这行）。
+    if !leg_errs.is_empty() {
+        (log)(&format!(
+            "[优选] {host} 建腿失败 {failed}: {}",
+            leg_errs.join("; ")
+        ));
     }
     if built.is_empty() {
         return Vec::new();
@@ -874,9 +898,24 @@ pub(crate) async fn fetch_on_chan(
     // 直连通道：从起点（登记过的跳终点或原 URL）出发，3xx 手动跟跳。
     let mut cur_url = ch.resolved.clone().unwrap_or_else(|| orig_url.to_string());
     let mut hops = 0usize;
+    // 跳转入口不接 Range：github.com /releases/download 带 Range 直接 400，
+    // 剥掉重发一次拿 302；跟到落点后照常带 Range、照常校验 206。
+    let mut entry_range_stripped = false;
     loop {
-        let req = request_for_url(out, &cur_url)?;
+        let mut req = request_for_url(out, &cur_url)?;
+        if entry_range_stripped {
+            req.headers_mut().remove(http::header::RANGE);
+        }
         let resp = stream_on_h1(&mut ch.up, req, MIRROR_HEAD_TIMEOUT).await?;
+        if resp.status() == http::StatusCode::BAD_REQUEST
+            && had_range
+            && hops == 0
+            && !entry_range_stripped
+        {
+            entry_range_stripped = true;
+            (log)(&format!("[优选] 直连入口拒 Range(400), 剥 Range 重试 {cur_url}"));
+            continue;
+        }
         if resp.status().is_redirection() {
             let loc = resp
                 .headers()
