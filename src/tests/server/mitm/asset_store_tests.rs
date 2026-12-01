@@ -72,55 +72,26 @@ fn gates_and_misses() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 资产名提取：JS 族与 CSS module 族；不匹配 = None。
-#[test]
-fn logical_name_families() {
-    let n = |u: &str| asset_logical_name(u).unwrap();
-    assert_eq!(
-        n("https://github.githubassets.com/assets/main-CqlHzPsd.js"),
-        "main"
-    );
-    assert_eq!(
-        n("https://github.githubassets.com/assets/chunk-8-fe01295fba3566d3.js"),
-        "chunk-8",
-        "16 位哈希：名字取到 chunk-8"
-    );
-    assert_eq!(
-        n("https://github.githubassets.com/assets/11446.527c1baea995f0d6.module.css"),
-        "11446.module",
-        "CSS module 族按点分隔的 16 位 hex"
-    );
-    assert_eq!(
-        n("https://github.githubassets.com/assets/blackbird-search.0a233d31de21b466.module.css"),
-        "blackbird-search.module"
-    );
-    assert!(
-        asset_logical_name("https://github.githubassets.com/assets/nohash.js").is_none(),
-        "无哈希段不参与归并"
-    );
-}
-
-/// 同资产新哈希覆盖旧版本；旧哈希 URL 当 miss。
+/// 同名不同哈希各自成文件互不干扰：各 URL 命中各自的字节。
 #[tokio::test]
-async fn same_name_new_hash_overwrites_and_old_url_misses() {
+async fn same_name_different_hash_files_are_independent() {
     let dir = dir_tag("namekey");
     let old = "https://github.githubassets.com/assets/LocalTab-DpwmSdY8.css";
     let new = "https://github.githubassets.com/assets/LocalTab-XY98wv65.css";
     persist_blocking(&dir, old, b"old bytes", &hdrs("text/css")).unwrap();
-    assert!(take(&dir, old).is_some(), "前提：旧版本已入库");
     persist_blocking(&dir, new, b"new bytes", &hdrs("text/css")).unwrap();
-    // 新 URL 命中新字节
-    let hit = take(&dir, new).expect("新版本必须命中");
-    let body = http_body_util::BodyExt::collect(hit.into_body())
+    let hit_old = take(&dir, old).expect("旧 URL 命中旧文件");
+    let hit_new = take(&dir, new).expect("新 URL 命中新文件");
+    let old_body = http_body_util::BodyExt::collect(hit_old.into_body())
         .await
         .unwrap()
         .to_bytes();
-    assert_eq!(body.as_ref(), b"new bytes", "必须是新内容");
-    // 旧 URL key 不匹配 = miss。
-    assert!(
-        take(&dir, old).is_none(),
-        "旧哈希 URL 不得命中新内容（防陈旧占用）"
-    );
+    let new_body = http_body_util::BodyExt::collect(hit_new.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(old_body.as_ref(), b"old bytes", "旧 URL 必须命中旧内容");
+    assert_eq!(new_body.as_ref(), b"new bytes", "新 URL 必须命中新内容");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -1,5 +1,5 @@
-﻿//! githubassets 资产库：按资产名寻址（同资产不同哈希只留最新），URL 原样回放；只收 js/css/字体，容量 20MB 按年龄淘汰。
-//! 条目 = [4B 头长][头 json(key/status/headers)][体]；取侧校验 key 与 URL 精确相等，换哈希即 miss 回源覆盖。
+﻿//! githubassets 资产库：按完整 URL 寻址（一 URL 一文件，无归并），URL 原样回放；只收 js/css/字体，容量 30MB 按年龄淘汰。
+//! 条目 = [4B 头长][头 json(key/status/headers)][体]；取侧校验 key 与 URL 精确相等（FNV 碰撞兜底）。
 
 use crate::server::protocol::{self, BoxBody};
 use crate::server::upstream;
@@ -21,8 +21,8 @@ fn fnv1a(data: &[u8]) -> u64 {
     h
 }
 
-/// 容量上限 20MB；超限按文件年龄从旧到新淘汰。
-const ASSET_MAX_BYTES: u64 = 20 * 1024 * 1024;
+/// 容量上限 30MB；超限按文件年龄从旧到新淘汰。
+const ASSET_MAX_BYTES: u64 = 30 * 1024 * 1024;
 const ASSET_DIR: &str = "assets";
 
 /// 只收 js/css/字体，其余透传不存。
@@ -31,35 +31,9 @@ fn content_type_allowed(ct: &str) -> bool {
     ct.contains("javascript") || ct.contains("css") || ct.contains("font")
 }
 
-/// 资产名（去哈希）：JS `[名字]-[哈希]`（8..=16 位）或 CSS `[名字].[16位hex].module.css`；不匹配按完整 URL 落盘。
-fn asset_logical_name(url: &str) -> Option<String> {
-    let filename = url.rsplit('/').next()?;
-    let dot = filename.rfind('.')?;
-    let stem = &filename[..dot];
-    // CSS module 族：[名字].[16位hex].module.css
-    if let Some(rest) = stem.strip_suffix(".module") {
-        return match rest.rsplit_once('.') {
-            Some((name, hash))
-                if hash.len() == 16 && hash.bytes().all(|c| c.is_ascii_hexdigit()) =>
-            {
-                Some(format!("{name}.module"))
-            }
-            _ => None,
-        };
-    }
-    // JS 族：[名字]-[哈希]
-    let (name, hash) = stem.rsplit_once('-')?;
-    ((8..=16).contains(&hash.len())
-        && hash
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
-    .then(|| name.to_string())
-}
-
 fn asset_path(dir: &std::path::Path, url: &str) -> std::path::PathBuf {
-    // 同名不同哈希共用槽位，新版覆盖旧版。
-    let key = asset_logical_name(url).unwrap_or_else(|| url.to_string());
-    dir.join(ASSET_DIR).join(format!("{:016x}", fnv1a(key.as_bytes())))
+    // 一 URL 一文件：重新部署产生的旧哈希死文件随容量按年龄自然淘汰。
+    dir.join(ASSET_DIR).join(format!("{:016x}", fnv1a(url.as_bytes())))
 }
 
 /// 资产库键：完整 URL（含查询串）。
