@@ -55,9 +55,8 @@ pub async fn ech_config(name: &str) -> std::io::Result<Vec<u8>> {
         return Ok(cfg);
     }
     let cfg = fetch(name).await?;
-    lock_cache()
-        .as_mut()
-        .expect("CACHE 已初始化")
+    let g = &mut *lock_cache();
+    g.get_or_insert_with(HashMap::new)
         .insert(name.to_string(), (Instant::now(), cfg.clone()));
     Ok(cfg)
 }
