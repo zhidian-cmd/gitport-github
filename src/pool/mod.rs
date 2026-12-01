@@ -927,6 +927,8 @@ impl Breaker {
             Instant::now() + Duration::from_secs(self.ttl_secs),
         );
     }
+    /// 测试专用清账（下载门熔断已删，正式代码不再用）。
+    #[cfg(test)]
     pub fn clear(&self, host: &str) {
         self.lock().remove(host);
     }

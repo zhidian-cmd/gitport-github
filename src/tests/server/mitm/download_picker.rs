@@ -270,20 +270,6 @@ fn mirror_chain_host_dedicated() {
     assert_eq!(mirror_chain_host("github.com", "/o/r"), "github.com");
 }
 
-/// 熔断按 host 记账：置位/清除/不串域。
-#[test]
-fn mirror_breaker_open_set_clear_by_host() {
-    let camo = "camo.githubusercontent.com";
-    let media = "media.githubusercontent.com";
-    let b = &crate::server::mitm::download::MIRROR_BREAKER;
-    assert!(!b.open(camo));
-    b.set(camo);
-    assert!(b.open(camo));
-    assert!(!b.open(media), "熔断按 host 记账，不得串到其他归属域");
-    b.clear(camo);
-    assert!(!b.open(camo));
-}
-
 /// 开关语义：mirror_chain 只筛显示开启且未标红的镜像，所有归属域同一规则；
 /// 域不在归属列表（如 raw 普通流量）一律空链。
 #[test]

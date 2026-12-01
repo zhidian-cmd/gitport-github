@@ -36,8 +36,6 @@ use std::time::{Duration, Instant};
 use super::quiet;
 use download_picker as picker;
 
-/// 镜像链熔断 60s（下载门全灭置位，门内成功即清）。
-static MIRROR_BREAKER: crate::pool::Breaker = crate::pool::Breaker::new(60);
 /// 救援静默阈值：完全无数据 3s 才判冻结。独立固定值，与首字节爬坡无关——
 /// 爬坡是"请求发出→首字节"的时延，拿去当稳态帧间隔线会把慢速传输误判成
 /// 阻塞（实测 545ms 爬坡对 550ms 帧间隔曾引发全量误判风暴）。
@@ -90,11 +88,6 @@ pub(in crate::server::mitm) async fn enter(
     if chain.is_empty() {
         return None; // 零镜像配置：download 门不接手，总机直连是唯一正路
     }
-    if MIRROR_BREAKER.open(&chain_host) {
-        // 熔断中：刚全灭过 60s 内，再进也是死，快速失败让客户端早重试。
-        (log)(&format!("[下载门] {host}{path} 链熔断中(60s), 直接失败"));
-        return Some(super::plain_502());
-    }
     // 通道名：剥 Range 的初始 URL。
     let key = format!("https://{host}{path}");
 
@@ -120,7 +113,6 @@ pub(in crate::server::mitm) async fn enter(
                     (log)(&format!(
                         "[下载门] {host}{path} 建连+优选全灭(2.5s 窗), 直接失败"
                     ));
-                    MIRROR_BREAKER.set(&chain_host);
                     return Some(super::plain_502());
                 }
                 let names: Vec<&str> = ranked.iter().map(|c| c.label()).collect();
@@ -150,7 +142,6 @@ pub(in crate::server::mitm) async fn enter(
                         (log)(&format!(
                             "[下载门] {host}{path} 加单补拨全灭(1.5s 窗), 直接失败"
                         ));
-                        MIRROR_BREAKER.set(&chain_host);
                         return Some(super::plain_502());
                     }
                 }
@@ -168,7 +159,6 @@ pub(in crate::server::mitm) async fn enter(
                     }
                     ch.resolved = Some(url);
                 }
-                MIRROR_BREAKER.clear(&chain_host);
                 let serve = wrap_rescuable(resp, ch, &key, out, &chain_host, log, host, &path);
                 return Some(serve);
             }
