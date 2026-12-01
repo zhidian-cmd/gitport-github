@@ -2,6 +2,7 @@
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use boring::ssl::{NameType, Ssl, SslContextBuilder, SslMethod, SslSession, SslVerifyMode};
+use foreign_types::{ForeignType, ForeignTypeRef};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -139,12 +140,17 @@ fn default_ssl_context() -> std::io::Result<&'static boring::ssl::SslContext> {
 }
 
 /// 证书不校验，只出握手上下文。
-fn client_ssl() -> std::io::Result<Ssl> {
+pub(crate) fn client_ssl() -> std::io::Result<Ssl> {
     Ssl::new(default_ssl_context()?).map_err(|e| io_err(format!("Ssl 初始化失败: {e}")))
 }
 
 /// 限时 TLS 握手共用尾：label 进错误文案以区分镜像腿/池腿。
-async fn tls_handshake(ssl: Ssl, tcp: TcpStream, label: &str, tls_ms: u64) -> std::io::Result<BoringTls> {
+pub(crate) async fn tls_handshake(
+    ssl: Ssl,
+    tcp: TcpStream,
+    label: &str,
+    tls_ms: u64,
+) -> std::io::Result<BoringTls> {
     tokio::time::timeout(
         Duration::from_millis(tls_ms),
         tokio_boring::SslStreamBuilder::new(ssl, tcp).connect(),
@@ -170,7 +176,7 @@ async fn tls_connect(tcp: TcpStream) -> std::io::Result<BoringTls> {
 static DIAL_GATE: tokio::sync::OnceCell<Arc<tokio::sync::Semaphore>> =
     tokio::sync::OnceCell::const_new();
 
-async fn gate_acquire() -> tokio::sync::SemaphorePermit<'static> {
+pub(crate) async fn gate_acquire() -> tokio::sync::SemaphorePermit<'static> {
     let gate = DIAL_GATE
         .get_or_init(|| async {
             Arc::new(tokio::sync::Semaphore::new(crate::config::DIAL_GATE_SIZE))
@@ -328,6 +334,40 @@ pub async fn dial_one_h1(ip: &str) -> std::io::Result<Dialed> {
             std::io::ErrorKind::Unsupported,
             format!("上游未协商出 http/1.1(得到 {:?})", String::from_utf8_lossy(proto)),
         ));
+    }
+    Ok(Dialed::Tls(tls))
+}
+
+/// ECH 拨号原语：TCP → 双信封 TLS。真名挂 SNI（BoringSSL 把它锁进加密内层），
+/// 钥匙向 doh 模块要钥匙铺公钥装信封，外层 SNI 自动 = 公钥里的公共名。GFW
+/// 只见外层名。服务器拒收内层视为失败并作废钥匙（下次拨号重拉）；会话缓存
+/// 不参与（ECH 会话与非 ECH 拨号不同族）。
+pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Result<Dialed> {
+    let _permit = gate_acquire().await;
+    let addr = format!("{ip}:{}", dial_port());
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
+        TcpStream::connect(&addr),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP 拨号超时"))??;
+    let _ = tcp.set_nodelay(true);
+
+    let mut ssl = client_ssl()?;
+    ssl.set_hostname(host)
+        .map_err(|e| io_err(format!("ECH 真名设置失败: {e}")))?;
+    let cfg = super::doh::ech_config(ech_name).await?;
+    // SAFETY: 握手前装信封；SSL_set1_ech_config_list 只读这串字节。
+    unsafe {
+        if boring_sys::SSL_set1_ech_config_list(ssl.as_ptr(), cfg.as_ptr(), cfg.len()) != 1 {
+            return Err(io_err("ECH 公钥字节不被接受(格式非法)".to_string()));
+        }
+    }
+    let tls = tls_handshake(ssl, tcp, "ECH ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
+    // 内层必须被接受：拒收时连接是外层身份（公共名），内容必不对版。
+    if unsafe { boring_sys::SSL_ech_accepted(tls.ssl().as_ptr()) } != 1 {
+        super::doh::invalidate(ech_name);
+        return Err(io_err("ECH 内层未被接受(公钥可能过期)".to_string()));
     }
     Ok(Dialed::Tls(tls))
 }

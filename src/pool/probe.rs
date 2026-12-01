@@ -33,13 +33,21 @@ pub fn probe_begin() -> bool {
 
 /// 串发建通道（TCP+TLS，建完即断）→ 写 latency → 落盘 routes.json + 清游标；前置 probe_begin() 为 true。
 pub async fn probe_serial_domains(log: &LogFn) -> String {
-    let targets = route::probe_targets();
+    // ech 节点跳过：无 SNI 探针对 CF 系边缘必败（CF 拒无 SNI 连接），测了全是假红色。
+    let all = route::probe_targets();
+    let skipped = all.iter().filter(|t| t.ech.is_some()).count();
+    let targets: Vec<_> = all.into_iter().filter(|t| t.ech.is_none()).collect();
     if targets.is_empty() {
         return "路由表未装载，无 IP 可测".into();
     }
     (log)(&format!(
-        "[IP 测速] 开始：{} 个 IP 串发建通道（TCP+TLS，建完即断）",
-        targets.len()
+        "[IP 测速] 开始：{} 个 IP 串发建通道（TCP+TLS，建完即断）{}",
+        targets.len(),
+        if skipped > 0 {
+            format!("，跳过 {skipped} 个 ech 节点(无 SNI 探不通)")
+        } else {
+            String::new()
+        }
     ));
     let mut rows = Vec::with_capacity(targets.len());
     let mut ok = 0usize;

@@ -323,3 +323,37 @@ fn render_family_dials_k8s_edge_not_fastly() {
         );
     }
 }
+
+/// ech 标志全链路：JSON → 节点 → 拨号候选；回写不吞标志；空值归 None。
+#[test]
+fn ech_flag_flows_to_targets_and_survives_save() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[
+        r#"{"ip":"172.64.145.17","hosts":["www.pixiv.net"],"ech":"CloudFlare-ECH.com","latency":120}"#,
+        r#"{"ip":"104.18.42.239","hosts":["www.pixiv.net"],"ech":""}"#,
+        r#"{"ip":"3.3.3.3","hosts":["www.pixiv.net"]}"#,
+    ]);
+    let targets = dial_targets("www.pixiv.net").expect("应命中");
+    assert_eq!(targets.len(), 3);
+    assert_eq!(
+        targets.iter().find(|t| t.ip == "172.64.145.17").unwrap().ech,
+        Some("cloudflare-ech.com".into()),
+        "ech 标志应到候选且归一小写"
+    );
+    assert_eq!(
+        targets.iter().find(|t| t.ip == "104.18.42.239").unwrap().ech,
+        None,
+        "空 ech 归 None"
+    );
+    assert_eq!(
+        targets.iter().find(|t| t.ip == "3.3.3.3").unwrap().ech,
+        None,
+        "缺 ech 键归 None"
+    );
+    // 回写：ech 键保留（空值节点不写键）。
+    let saved = super::super::encode_routes();
+    assert!(saved.contains("\"ech\": \"cloudflare-ech.com\""), "回写应带 ech 键: {saved}");
+    assert!(!saved.contains("\"ech\": \"\""), "空 ech 不应写盘: {saved}");
+}

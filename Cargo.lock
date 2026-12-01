@@ -1021,11 +1021,13 @@ version = "0.6.0"
 dependencies = [
  "axum",
  "boring",
+ "boring-sys",
  "brotli",
  "brotli-decompressor",
  "bytes",
  "embed-resource",
  "flate2",
+ "foreign-types",
  "futures-util",
  "h2",
  "http",

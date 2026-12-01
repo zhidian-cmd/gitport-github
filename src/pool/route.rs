@@ -20,6 +20,10 @@ pub struct IpSpec {
     /// 拨号实测毫秒（0 = 未测）；兼容旧 `{IP: 毫秒}` 映射，写盘统一标量。
     #[serde(default, deserialize_with = "deserialize_latency")]
     pub latency: Option<u64>,
+    /// ECH 钥匙铺域名（如 cloudflare-ech.com）：有值 = 本节点走双信封拨号，
+    /// 无值 = 默认无 SNI 路线。回写原样保留。
+    #[serde(default)]
+    pub ech: Option<String>,
 }
 
 /// 旧布局兼容：`{IP: 毫秒}` 单条收编为标量，多条放弃并让拨号重测。
@@ -48,6 +52,8 @@ pub struct IpNode {
     pub hosts: Vec<String>,
     /// 拨号实测毫秒：事件回流更新（原子量）。
     pub latency: AtomicU64,
+    /// ECH 钥匙铺域名：Some = 双信封拨号。
+    pub ech: Option<String>,
 }
 
 impl Clone for IpNode {
@@ -57,6 +63,7 @@ impl Clone for IpNode {
             ips: self.ips.clone(),
             hosts: self.hosts.clone(),
             latency: AtomicU64::new(self.latency.load(Ordering::Relaxed)),
+            ech: self.ech.clone(),
         }
     }
 }
@@ -67,6 +74,8 @@ pub struct NodeIp {
     pub ip: String,
     /// 拨号实测毫秒（0 = 未测）：串发排序用。
     pub latency: u64,
+    /// ECH 钥匙铺域名：Some = 机器人对此 IP 走双信封拨号。
+    pub ech: Option<String>,
 }
 
 /// host 侧路由行；裸键含自身+子域，`*.` 仅子域，最长键胜。
@@ -262,6 +271,7 @@ pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
             out.push(NodeIp {
                 ip: ip.clone(),
                 latency: node.latency.load(Ordering::Relaxed),
+                ech: node.ech.clone(),
             });
         }
     }
@@ -303,6 +313,7 @@ pub fn probe_targets() -> Vec<NodeIp> {
             out.push(NodeIp {
                 ip: ip.clone(),
                 latency: node.latency.load(Ordering::Relaxed),
+                ech: node.ech.clone(),
             });
         }
     }

@@ -782,6 +782,7 @@ fn dial_order_cursor_first_then_latency_asc() {
     let mk = |ip: &str, latency: u64| route::NodeIp {
         ip: ip.into(),
         latency,
+        ech: None,
     };
     let circle = vec![
         mk("1.1.1.1", 0),

@@ -1,5 +1,6 @@
 ﻿//! 连接池：ips×hosts 二部图为唯一权威；内容域竞速取最速，会话/低频域串发（游标驻留/失败前移），统一走 get_or_build。
 pub mod dial;
+pub mod doh;
 pub mod edges;
 pub mod probe;
 pub mod route;
@@ -149,6 +150,9 @@ fn encode_routes() -> String {
             let ms = n.latency.load(Ordering::Relaxed);
             if ms > 0 {
                 fields.push(format!("      \"latency\": {}", ms));
+            }
+            if let Some(ech) = &n.ech {
+                fields.push(format!("      \"ech\": {}", json_of(ech)));
             }
             format!("    {{\n{}\n    }}", fields.join(",\n"))
         })
@@ -306,6 +310,10 @@ fn build_node(spec: route::IpSpec) -> Result<route::IpNode, String> {
         ips: vec![ip],
         hosts,
         latency: AtomicU64::new(spec.latency.unwrap_or(0)),
+        ech: spec
+            .ech
+            .map(|e| e.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty()),
     })
 }
 
@@ -521,7 +529,11 @@ pub async fn serial_dial_skip(
         }
         tried += 1;
         let t0 = Instant::now();
-        let result = dial::dial_one(&p.ip, tls_handshake).await;
+        // ech 行走双信封拨号（真名锁内层）；TLS 腿才可能触发——纯 TCP 隧道腿照旧。
+        let result = match (&p.ech, tls_handshake) {
+            (Some(ech_name), true) => dial::dial_one_ech(&p.ip, host, ech_name).await,
+            _ => dial::dial_one(&p.ip, tls_handshake).await,
+        };
         if tls_handshake {
             release_dial(&p.ip);
         }
