@@ -259,6 +259,26 @@
     {
       "ip": "20.205.243.165",
       "hosts": ["codeload.github.com"]
+    },
+    {
+      "ip": "172.64.145.17",
+      "hosts": ["www.nodeseek.com", "nodeseek.com"],
+      "ech": "cloudflare-ech.com"
+    },
+    {
+      "ip": "104.18.42.239",
+      "hosts": ["www.nodeseek.com", "nodeseek.com"],
+      "ech": "cloudflare-ech.com"
+    },
+    {
+      "ip": "172.64.145.17",
+      "hosts": ["www.pixiv.net", "embed.pixiv.net"],
+      "ech": "cloudflare-ech.com"
+    },
+    {
+      "ip": "104.18.42.239",
+      "hosts": ["www.pixiv.net", "embed.pixiv.net"],
+      "ech": "cloudflare-ech.com"
     }
   ],
   "routes": {
