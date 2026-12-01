@@ -65,11 +65,12 @@ pub(crate) enum HostClass {
     Download,
 }
 
-/// 类别由 hosts 标志决定（数据驱动）：content/download 竞速；其余单通道串发。
+/// 类别判定：content 走表；下载域走硬编码清单（下载域已并入 session，表内
+/// 不再有 download 分类）；其余单通道串发。
 pub(crate) fn host_class(host: &str) -> HostClass {
     if pool::route::is_content(host) {
         HostClass::Content
-    } else if pool::route::is_download(host) {
+    } else if crate::server::mitm::download::is_download_host(host) {
         HostClass::Download
     } else {
         HostClass::Session

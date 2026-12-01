@@ -189,7 +189,6 @@ fn encode_routes() -> String {
     for (name, kind) in [
         ("session", route::Kind::Session),
         ("content", route::Kind::Content),
-        ("download", route::Kind::Download),
     ] {
         let keys: Vec<String> = specs
             .iter()
@@ -211,11 +210,11 @@ fn json_of<T: Serialize>(v: &T) -> String {
 }
 
 /// JSON 分类名 → Kind；写坏的分类按坏行处理，不猜默认值。
+/// 旧盘 download 段兼容：并入 session（下载分诊已硬编码，表内不再有该分类）。
 fn kind_from_str(s: &str) -> Option<route::Kind> {
     match s {
         "content" => Some(route::Kind::Content),
-        "session" => Some(route::Kind::Session),
-        "download" => Some(route::Kind::Download),
+        "session" | "download" => Some(route::Kind::Session),
         _ => None,
     }
 }
@@ -406,17 +405,6 @@ pub fn cursor_note(host: &str, ip: &str, ok: bool) {
             t.cursor.insert(key, next.ip.clone());
         }
     }
-}
-
-/// 读串发游标：该 host 归属键当前驻留的 IP（下载门直连腿串发起步用）。
-pub(crate) fn serial_cursor_ip(host: &str) -> Option<String> {
-    let key = route::route_for(host)?.key.clone();
-    let g = lock(&SERIAL);
-    g.as_ref()?
-        .cursor
-        .get(&key)
-        .cloned()
-        .filter(|s| !s.is_empty())
 }
 
 /// 尝试顺序：游标 IP 优先，其余按延迟升序、未测垫底保持表序；内容域竞速不看。
@@ -819,6 +807,99 @@ pub(crate) fn dial_candidates(host: &str) -> Vec<route::NodeIp> {
         .cloned()
         .collect();
     alive
+}
+
+/// h1.1 点名通道（下载门专用）：按会话游标串发拨 h1.1，一次只拨一条，无并发。
+/// 机器人查表（会话域）→ 读游标 → 对游标 IP 拨 h1.1（无视该 IP 是否已有 h2
+/// 通道）；成功驻留游标/失败前移，TCP 层死进死亡退避、TLS 失败不误杀（与串
+/// 发同口径）。收满 want 条或窗到点即收（收多少算多少），名单走完也算完。
+/// 返回拨好的连接（恒 Tls），调用方负责 h1 握手与包装。
+pub async fn h1_channels(
+    host: &str,
+    want: usize,
+    window: Duration,
+    log: Option<&LogFn>,
+) -> Vec<dial::Dialed> {
+    let deadline = Instant::now() + window;
+    let mut cands = dial_candidates(host);
+    // 游标驻留 IP 置顶，其余保持表序。
+    let start_ip = {
+        let key = route::route_for(host).map(|r| r.key.clone());
+        let g = lock(&SERIAL);
+        key.and_then(|k| {
+            g.as_ref()?
+                .cursor
+                .get(&k)
+                .cloned()
+                .filter(|s| !s.is_empty())
+        })
+    };
+    if let Some(cur) = start_ip {
+        if let Some(pos) = cands.iter().position(|t| t.ip == cur) {
+            let c = cands.remove(pos);
+            cands.insert(0, c);
+        }
+    }
+    let mut out: Vec<dial::Dialed> = Vec::new();
+    let mut tried = 0usize;
+    for t in &cands {
+        if out.len() >= want || Instant::now() >= deadline {
+            break; // 收满或窗到点：收多少算多少
+        }
+        // 同 IP 全进程至多一条腿在拨：被占让位下一个。
+        if !claim_dial(&t.ip) {
+            continue;
+        }
+        tried += 1;
+        let t0 = Instant::now();
+        let r = dial::dial_one(&t.ip, &t.verify, true).await; // 全局闸门内 TCP+TLS
+        release_dial(&t.ip);
+        let dt = t0.elapsed().as_millis();
+        match r {
+            Ok(conn @ dial::Dialed::Tls(_)) => {
+                cursor_note(host, &t.ip, true); // 成功驻留游标+清退避
+                if let Some(log) = log {
+                    log(&format!(
+                        "[串发] {host} 试 {} 成功 {dt}ms [{tried}/{}]",
+                        t.ip,
+                        cands.len()
+                    ));
+                }
+                out.push(conn);
+            }
+            Ok(dial::Dialed::Plain(_)) => unreachable!("tls_handshake=true 恒回 Tls"),
+            Err(e) => {
+                cursor_note(host, &t.ip, false); // 失败前移游标
+                // TCP 层死（含握手超时）进死亡退避；TLS 拒谈不算死。
+                let dead = matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                );
+                if dead {
+                    note_dead(&t.ip);
+                }
+                if let Some(log) = log {
+                    log(&format!(
+                        "[串发] {host} 试 {} 失败({e}) {dt}ms [{tried}/{}]",
+                        t.ip,
+                        cands.len()
+                    ));
+                }
+            }
+        }
+    }
+    if out.len() < want && tried > 0 {
+        if let Some(log) = log {
+            log(&format!(
+                "[串发] {host} h1.1 点名窗到点/名单走完, 收 {} 条(要 {want})",
+                out.len()
+            ));
+        }
+    }
+    out
 }
 
 /// 内容域 TCP 竞速（仅 MITM 关隧道用）：并发拨 TCP，首个通的开管；不认领、不错峰、不建池；会话域不进。

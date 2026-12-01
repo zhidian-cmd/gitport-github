@@ -165,8 +165,8 @@ fn cursor_keys_follow_routes() {
     install_nodes(&[]);
     let keys = cursor_keys();
     assert!(
-        !keys.contains(&"codeload.github.com".to_string()),
-        "下载域归下载门, 总机回退走竞速, 游标无人读不占键: {keys:?}"
+        keys.contains(&"codeload.github.com".to_string()),
+        "下载域已并入 session，占游标键（下载门点名 h1.1 与浏览同游标）: {keys:?}"
     );
     assert!(
         keys.contains(&"docs.github.com".to_string()),

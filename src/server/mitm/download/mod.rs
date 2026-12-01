@@ -51,18 +51,37 @@ fn gates() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
     G.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 四类进门判定（路径判定 + 路由表 download 分类，手改 routes.json 即生效）。
+/// 下载域清单（硬编码，与资产域/缓存判定同风格：行为与 URL 形状强绑定，
+/// 不住路由表）。与 seeds.json 原 download 段一致。
+pub(crate) const DOWNLOAD_HOSTS: [&str; 7] = [
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "user-images.githubusercontent.com",
+    "private-user-images.githubusercontent.com",
+    "media.githubusercontent.com",
+    "camo.githubusercontent.com",
+];
+
+/// host 是否下载域（host 级判定；github.com 的 /releases/download 路径判定
+/// 另见 is_download_class）。总机 host_class 回退分类同用此函数。
+pub(crate) fn is_download_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    DOWNLOAD_HOSTS.contains(&h.as_str())
+}
+
+/// 四类进门判定（路径判定 + 硬编码下载域清单）。
 ///
-/// - release：github.com `/releases/download` 路径（github.com 是会话域，
-///   host 级路由表表达不了路径）+ 路由表 download 域直击（302 落点被客户端直发）
-/// - codeload：源码包（路由表 download 分类）
+/// - release：github.com `/releases/download` 路径（路径判定代码表达）
+///   + 下载域直击（302 落点被客户端直发）
+/// - codeload：源码包（硬编码下载域）
 /// - 视频 / 图片：媒体 CDN（content-type 真伪由响应校验兜住：HTML/≥300 换下家）
 pub(crate) fn is_download_class(host: &str, path: &str) -> bool {
     let h = host.to_ascii_lowercase();
     if picker::is_release_asset_path(&h, path) {
         return true;
     }
-    crate::pool::route::is_download(&h)
+    is_download_host(&h)
 }
 
 /// 进门资格：四类 + GET。

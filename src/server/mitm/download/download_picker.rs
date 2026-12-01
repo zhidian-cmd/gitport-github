@@ -356,15 +356,6 @@ pub(crate) const MAX_CHANNELS: usize = 16;
 /// 存货键容量：下载资产数量有限，纯防胀（超限整盘清空）。
 const STOCK_CAP: usize = 32;
 
-/// TCP 层拨号失败判据（进死亡退避用）：与串发同口径。TLS/ALPN 协商失败
-/// 不算——那是 IP 活着但不肯谈 h1.1，别把它错杀出 h2 候选。
-fn h1_dial_ip_dead(e: &std::io::Error) -> bool {
-    use std::io::ErrorKind::*;
-    matches!(
-        e.kind(),
-        TimedOut | ConnectionRefused | ConnectionReset | ConnectionAborted
-    )
-}
 /// 存货闲置回收：超时未动的整键清掉（通道 Drop 即断连）。
 const STOCK_IDLE: Duration = Duration::from_secs(600);
 
@@ -531,67 +522,19 @@ pub(crate) fn retire(key: &str) {
     }
 }
 
-/// 直连 h1.1 通道串发：游标起步逐个试（一次只拨一条，无并发），成功驻留游标/
-/// 失败前移，TCP 层死进死亡退避（TLS 失败不误杀）；收满 want 条或窗到点即收
-/// （收多少算多少），名单走完也算完。名单已滤坏边与退避中的 IP，游标驻留 IP
-/// 置顶、其余表序。表外 host（跟跳落点如 S3）无候选或全灭：真名 SNI 直拨兜底。
+/// 直连 h1.1 通道：向通道池点名（机器人查表=会话域、读游标、对游标 IP 拨
+/// h1.1，串发无并发，收满 want 条或窗到点收多少算多少），拨好的连接在此做
+/// h1 握手包成通道。表外 host（跟跳落点如 S3）无候选或全灭：真名 SNI 直拨兜底。
 async fn direct_h1_rally(host: &str, want: usize, window: Duration, log: &LogFn) -> Vec<Channel> {
-    let deadline = Instant::now() + window;
-    let mut cands = crate::pool::dial_candidates(host);
-    // 游标驻留 IP 置顶，其余保持表序。
-    if let Some(cur) = crate::pool::serial_cursor_ip(host) {
-        if let Some(pos) = cands.iter().position(|t| t.ip == cur) {
-            let c = cands.remove(pos);
-            cands.insert(0, c);
-        }
-    }
     let mut out: Vec<Channel> = Vec::new();
-    let mut tried = 0usize;
-    for t in &cands {
-        if out.len() >= want || Instant::now() >= deadline {
-            break; // 收满或窗到点：收多少算多少
+    for conn in crate::pool::h1_channels(host, want, window, Some(log)).await {
+        match conn {
+            Dialed::Tls(tls) => match upstream::h1_from_dialed(host, Dialed::Tls(tls)).await {
+                Ok(up) => out.push(Channel { name: None, resolved: None, up, ramp: None }),
+                Err(e) => (log)(&format!("[直连腿] {host} h1 握手失败: {e}")),
+            },
+            Dialed::Plain(_) => unreachable!("点名通道恒 Tls"),
         }
-        // 同 IP 全进程至多一条腿在拨：被占让位下一个。
-        if !crate::pool::claim_dial(&t.ip) {
-            continue;
-        }
-        tried += 1;
-        let t0 = Instant::now();
-        let r = dial::dial_one(&t.ip, &t.verify, true).await; // 全局闸门内 TCP+TLS
-        crate::pool::release_dial(&t.ip);
-        let dt = t0.elapsed().as_millis();
-        match r {
-            Ok(Dialed::Tls(tls)) => {
-                crate::pool::cursor_note(host, &t.ip, true); // 成功驻留游标+清退避
-                (log)(&format!(
-                    "[直连腿] {host} 试 {} 成功 {dt}ms [{tried}/{}]",
-                    t.ip,
-                    cands.len()
-                ));
-                match upstream::h1_from_dialed(host, Dialed::Tls(tls)).await {
-                    Ok(up) => out.push(Channel { name: None, resolved: None, up, ramp: None }),
-                    Err(e) => (log)(&format!("[直连腿] {host} {} h1 握手失败: {e}", t.ip)),
-                }
-            }
-            Ok(Dialed::Plain(_)) => unreachable!("tls_handshake=true 恒回 Tls"),
-            Err(e) => {
-                crate::pool::cursor_note(host, &t.ip, false); // 失败前移游标
-                if h1_dial_ip_dead(&e) {
-                    crate::pool::note_dead(&t.ip); // TCP 层死进退避
-                }
-                (log)(&format!(
-                    "[直连腿] {host} 试 {} 失败({e}) {dt}ms [{tried}/{}]",
-                    t.ip,
-                    cands.len()
-                ));
-            }
-        }
-    }
-    if out.len() < want && tried > 0 {
-        (log)(&format!(
-            "[直连腿] {host} 串发窗到点/名单走完, 收 {} 条(要 {want})",
-            out.len()
-        ));
     }
     if out.is_empty() && want > 0 {
         match dial::dial_h1(host, host).await {
