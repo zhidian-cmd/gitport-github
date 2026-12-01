@@ -255,13 +255,21 @@ fn encode_routes_roundtrip() {
     assert!(!b.contains("\"mirrors\""), "镜像链不再落盘: {b}");
     assert!(!b.contains("\"mirrors_big\""), "大文件链不再落盘: {b}");
     assert!(!b.contains("\"pac\""), "pac 不再落盘: {b}");
-    // 节点条目必须单行
-    for line in b.lines() {
-        let t = line.trim();
-        if t.starts_with("{\"ip\"") && t.matches('{').count() != 1 {
-            panic!("条目被展开成多行: {line:?}");
-        }
-    }
+    // 节点字段分行：ip/hosts 各占一行（latency 有值才写），hosts 数组仍单行。
+    assert_eq!(
+        b.lines()
+            .filter(|l| l.trim_start().starts_with("\"ip\":"))
+            .count(),
+        3,
+        "ip 键每节点一行: {b}"
+    );
+    assert_eq!(
+        b.lines()
+            .filter(|l| l.trim_start().starts_with("\"hosts\":"))
+            .count(),
+        3,
+        "hosts 键每节点一行: {b}"
+    );
     assert!(
         b.contains("\"latency\": 111"),
         "测速值应以标量挂在节点条目里: {b}"
@@ -312,10 +320,10 @@ fn encode_routes_roundtrip() {
     }
     assert_eq!(
         b.lines()
-            .filter(|l| l.trim_start().starts_with("{\"ip\""))
+            .filter(|l| l.trim_start().starts_with("\"latency\":"))
             .count(),
-        3,
-        "每个节点一行: {b}"
+        1,
+        "latency 只挂有值的节点: {b}"
     );
 }
 

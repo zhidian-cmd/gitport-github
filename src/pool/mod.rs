@@ -143,14 +143,14 @@ fn encode_routes() -> String {
         .map(|n| {
             let hosts: Vec<String> = n.hosts.iter().map(json_of).collect();
             let mut fields: Vec<String> = vec![
-                format!("\"ip\": {}", json_of(&n.raw)),
-                format!("\"hosts\": [{}]", hosts.join(", ")),
+                format!("      \"ip\": {}", json_of(&n.raw)),
+                format!("      \"hosts\": [{}]", hosts.join(", ")),
             ];
             let ms = n.latency.load(Ordering::Relaxed);
             if ms > 0 {
-                fields.push(format!("\"latency\": {}", ms));
+                fields.push(format!("      \"latency\": {}", ms));
             }
-            format!("    {{{}}}", fields.join(", "))
+            format!("    {{\n{}\n    }}", fields.join(",\n"))
         })
         .collect();
     parts.push(format!("  \"ips\": [\n{}\n  ]", nodes.join(",\n")));
