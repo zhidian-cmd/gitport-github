@@ -781,7 +781,6 @@ fn dial_order_cursor_first_then_latency_asc() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mk = |ip: &str, latency: u64| route::NodeIp {
         ip: ip.into(),
-        verify: String::new(),
         latency,
     };
     let circle = vec![

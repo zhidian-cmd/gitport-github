@@ -46,7 +46,7 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
     let mut fail = 0usize;
     for t in &targets {
         // 计时起点在拿到闸门名额后；排队不计入延迟。
-        match dial::dial_one_timed(&t.ip, &t.verify, true).await {
+        match dial::dial_one_timed(&t.ip, true).await {
             Ok((_conn, ms, queued_ms)) => {
                 if queued_ms >= 50 {
                     (log)(&format!(

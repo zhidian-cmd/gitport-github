@@ -470,7 +470,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
                 return;
             }
             let t0 = Instant::now();
-            let conn = match pool::dial::dial_one(&node.ip, &node.verify, true).await {
+            let conn = match pool::dial::dial_one(&node.ip, true).await {
                 Ok(c) => c,
                 Err(e) => {
                     pool::release_dial(&node.ip);

@@ -35,12 +35,12 @@ fn boring_test_dir() -> Option<std::path::PathBuf> {
     None
 }
 
-fn official_material() -> Option<(String, String, String)> {
+fn official_material() -> Option<(String, String)> {
     let dir = boring_test_dir()?;
     let cert = std::fs::read_to_string(dir.join("cert.pem")).ok()?;
     let root = std::fs::read_to_string(dir.join("root-ca.pem")).ok()?;
     let key = std::fs::read_to_string(dir.join("key.pem")).ok()?;
-    Some((root.clone(), format!("{cert}{root}"), key))
+    Some((format!("{cert}{root}"), key))
 }
 
 fn acceptor_for(chain_pem: &str, key_pem: &str) -> SslAcceptor {
@@ -86,12 +86,12 @@ fn analyze(buf: &[u8]) -> ClientHelloObs {
 }
 
 async fn handshake_probe(
-    host: &str,
-    material: &(String, String, String),
+    _host: &str,
+    material: &(String, String),
 ) -> std::io::Result<ClientHelloObs> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let (ca_pem, chain_pem, key_pem) = material.clone();
+    let (chain_pem, key_pem) = material.clone();
     let server: tokio::task::JoinHandle<std::io::Result<Option<ClientHelloObs>>> =
         tokio::spawn(async move {
             let (tcp, _) = listener.accept().await?;
@@ -111,8 +111,7 @@ async fn handshake_probe(
             }
         });
     let tcp = TcpStream::connect(addr).await?;
-    let mut ssl = client_ssl(host, Some(&ca_pem))?;
-    ssl.param_mut().set_time(1_577_836_800); // 2020-01-01 00:00:00 UTC
+    let ssl = client_ssl()?;
     let mut tls = tokio_boring::SslStreamBuilder::new(ssl, tcp)
         .connect()
         .await
@@ -139,33 +138,6 @@ async fn no_sni_dial_has_grease() {
     assert!(obs.grease, "Chrome 指纹(GREASE)应存在: {obs:?}");
 }
 
-#[tokio::test]
-async fn wrong_host_fails_verification() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let Some(material) = official_material() else {
-        eprintln!("跳过: 未找到 boring 测试证书目录(编译过 boring 后重试, 或设 BORING_TEST_DIR)");
-        return;
-    };
-    let (ca_pem, chain_pem, key_pem) = material;
-    let server = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.unwrap();
-        let acceptor = acceptor_for(&chain_pem, &key_pem);
-        let _ = tokio_boring::accept(&acceptor, tcp).await;
-    });
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let mut ssl = client_ssl("wrong.example", Some(&ca_pem)).unwrap();
-    ssl.param_mut().set_time(1_577_836_800); // 同上：官方材料过期，回拨验证时间
-    let r = tokio_boring::SslStreamBuilder::new(ssl, tcp)
-        .connect()
-        .await;
-    assert!(
-        r.is_err(),
-        "校验名 wrong.example 与证书 CN=foobar.com 不匹配应失败"
-    );
-    let _ = server.await;
-}
-
 /// 会话恢复：首拨存 ticket、二拨注入必须命中；域名拨号时 set_hostname 供缓存分键，acceptor 复用同一个。
 #[tokio::test]
 async fn session_resumed_on_second_dial() {
@@ -173,7 +145,7 @@ async fn session_resumed_on_second_dial() {
         eprintln!("跳过: 未找到 boring 测试证书目录(编译过 boring 后重试, 或设 BORING_TEST_DIR)");
         return;
     };
-    let (ca_pem, chain_pem, key_pem) = material;
+    let (chain_pem, key_pem) = material;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let acceptor = acceptor_for(&chain_pem, &key_pem);
@@ -188,12 +160,11 @@ async fn session_resumed_on_second_dial() {
         reused
     });
 
-    let sni = "sess-resume-test"; // 独立缓存键；校验名恒为 foobar.com 不受 SNI 影响
+    let sni = "sess-resume-test"; // 独立缓存键
     let first = {
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let mut ssl = client_ssl(OFFICIAL_HOST, Some(&ca_pem)).unwrap();
+        let mut ssl = client_ssl().unwrap();
         ssl.set_hostname(sni).unwrap(); // 域名拨号语义：SNI 供 session 缓存分键
-        ssl.param_mut().set_time(1_577_836_800);
         let mut tls = tokio_boring::SslStreamBuilder::new(ssl, tcp)
             .connect()
             .await
@@ -213,9 +184,8 @@ async fn session_resumed_on_second_dial() {
 
     let second = {
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let mut ssl = client_ssl(OFFICIAL_HOST, Some(&ca_pem)).unwrap();
+        let mut ssl = client_ssl().unwrap();
         ssl.set_hostname(sni).unwrap(); // 域名拨号语义：SNI 供 session 缓存分键
-        ssl.param_mut().set_time(1_577_836_800);
         apply_cached_session(&mut ssl, sni);
         let mut tls = tokio_boring::SslStreamBuilder::new(ssl, tcp)
             .connect()

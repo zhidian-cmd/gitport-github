@@ -1,10 +1,7 @@
-//! 握手执行器：默认不发 ClientHello SNI，证书按目标 host 校验；域名拨镜像由调用方自带 SNI=host。BoringSSL 造 Chrome 指纹。
+//! 握手执行器：按 IP 拨号无 SNI、证书不校验（握上即通）；域名拨镜像由调用方自带 SNI=host。BoringSSL 造 Chrome 指纹。
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use boring::ssl::{NameType, Ssl, SslContextBuilder, SslMethod, SslSession, SslVerifyMode};
-use boring::x509::verify::X509CheckFlags;
-use boring::x509::X509;
-use rustls_native_certs::CertificateResult;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -106,42 +103,11 @@ fn apply_cached_session(ssl: &mut Ssl, mode: &str) {
     }
 }
 
-fn system_root_certs() -> Option<&'static [X509]> {
-    static CERTS: std::sync::OnceLock<Option<Vec<X509>>> = std::sync::OnceLock::new();
-    CERTS
-        .get_or_init(|| {
-            let mut out = Vec::new();
-            let CertificateResult { certs, .. } = rustls_native_certs::load_native_certs();
-            for c in certs {
-                if let Ok(x) = X509::from_der(c.as_ref()) {
-                    out.push(x);
-                }
-            }
-            (!out.is_empty()).then_some(out)
-        })
-        .as_deref()
-}
-
-fn build_ssl_context(roots: Option<Vec<X509>>) -> std::io::Result<boring::ssl::SslContext> {
+fn build_ssl_context() -> std::io::Result<boring::ssl::SslContext> {
     let mut ctx_b = SslContextBuilder::new(SslMethod::tls())
         .map_err(|e| io_err(format!("BoringSSL 上下文初始化失败: {e}")))?;
-    match roots {
-        Some(certs) => {
-            let mut sb = boring::x509::store::X509StoreBuilder::new()
-                .map_err(|e| io_err(format!("根证书 store 初始化失败: {e}")))?;
-            for c in certs {
-                sb.add_cert(c)
-                    .map_err(|e| io_err(format!("根证书载入失败: {e}")))?;
-            }
-            ctx_b.set_cert_store_builder(sb);
-        }
-        None => {
-            ctx_b
-                .set_default_verify_paths()
-                .map_err(|e| io_err(format!("默认证书路径失败: {e}")))?;
-        }
-    }
-    ctx_b.set_verify(SslVerifyMode::PEER);
+    // 证书不校验：TLS 只负责加密，握上即通；对面是谁不再验。
+    ctx_b.set_verify(SslVerifyMode::NONE);
     ctx_b.set_grease_enabled(true); // Chrome GREASE（SSL_CTX_set_grease_enabled）
                                     // ALPN h2,http/1.1（缺 ALPN 会全灭）。
     ctx_b
@@ -167,37 +133,14 @@ fn default_ssl_context() -> std::io::Result<&'static boring::ssl::SslContext> {
     if let Some(ctx) = CTX.get() {
         return Ok(ctx);
     }
-    let built = build_ssl_context(system_root_certs().map(<[X509]>::to_vec))?;
+    let built = build_ssl_context()?;
     let _ = CTX.set(built);
     Ok(CTX.get().expect("上下文刚已写入"))
 }
 
-/// 证书按 verify（目标 host）校验，不发 SNI；ca_pem 为测试信任锚。
-/// 域名拨号（镜像腿）需要 SNI 时由调用方拿到 Ssl 后自行 set_hostname。
-fn client_ssl(verify: &str, ca_pem: Option<&str>) -> std::io::Result<Ssl> {
-    let mut ssl = match ca_pem {
-        None => {
-            Ssl::new(default_ssl_context()?).map_err(|e| io_err(format!("Ssl 初始化失败: {e}")))?
-        }
-        Some(pem) => {
-            let certs = X509::stack_from_pem(pem.as_bytes())
-                .map_err(|e| io_err(format!("CA PEM 解析失败: {e}")))?;
-            let ctx = build_ssl_context(Some(certs))?;
-            Ssl::new(&ctx).map_err(|e| io_err(format!("Ssl 初始化失败: {e}")))?
-        }
-    };
-
-    let param = ssl.param_mut();
-    param.set_hostflags(X509CheckFlags::NO_PARTIAL_WILDCARDS);
-    match verify.parse::<std::net::IpAddr>() {
-        Ok(ip) => param
-            .set_ip(ip)
-            .map_err(|e| io_err(format!("校验 IP 设置失败: {e}")))?,
-        Err(_) => param
-            .set_host(verify)
-            .map_err(|e| io_err(format!("校验名设置失败: {e}")))?,
-    }
-    Ok(ssl)
+/// 证书不校验，只出握手上下文。
+fn client_ssl() -> std::io::Result<Ssl> {
+    Ssl::new(default_ssl_context()?).map_err(|e| io_err(format!("Ssl 初始化失败: {e}")))
 }
 
 /// 限时 TLS 握手共用尾：label 进错误文案以区分镜像腿/池腿。
@@ -211,8 +154,8 @@ async fn tls_handshake(ssl: Ssl, tcp: TcpStream, label: &str, tls_ms: u64) -> st
     .map_err(|e| io_err(format!("{label}TLS 握手失败: {e}")))
 }
 
-async fn tls_connect(verify: &str, tcp: TcpStream) -> std::io::Result<BoringTls> {
-    let ssl = client_ssl(verify, None)?;
+async fn tls_connect(tcp: TcpStream) -> std::io::Result<BoringTls> {
+    let ssl = client_ssl()?;
     let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?;
     let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
     if proto != b"h2" {
@@ -336,12 +279,8 @@ pub fn set_dial_port(p: u16) {
     TEST_DIAL_PORT.store(p, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// 拨一条内核：调用方持闸门名额；TCP → 可选 TLS（无 SNI，按 verify 校验）。
-async fn dial_one_inner(
-    ip: &str,
-    verify: &str,
-    tls_handshake: bool,
-) -> std::io::Result<Dialed> {
+/// 拨一条内核：调用方持闸门名额；TCP → 可选 TLS（无 SNI，证书不校验）。
+async fn dial_one_inner(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> {
     let addr = format!("{ip}:{}", dial_port());
     let tcp = tokio::time::timeout(
         Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
@@ -355,20 +294,20 @@ async fn dial_one_inner(
         return Ok(Dialed::Plain(tcp));
     }
 
-    let tls = tls_connect(verify, tcp).await?;
+    let tls = tls_connect(tcp).await?;
     Ok(Dialed::Tls(tls))
 }
 
 /// 拨一条：TCP → 可选 TLS。带全局闸门，供常规请求走。
-pub async fn dial_one(ip: &str, verify: &str, tls_handshake: bool) -> std::io::Result<Dialed> {
+pub async fn dial_one(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
-    dial_one_inner(ip, verify, tls_handshake).await
+    dial_one_inner(ip, tls_handshake).await
 }
 
 /// 拨一条 h1.1（下载门点名通道专用）：全局闸门内 TCP + TLS，ALPN 只报
 /// http/1.1（dial_one 的 TLS 路径恒协商 h2，点名要的是独立 h1.1 连接）；
-/// 无 SNI，证书按 verify 校验，恒回 Tls。
-pub async fn dial_one_h1(ip: &str, verify: &str) -> std::io::Result<Dialed> {
+/// 无 SNI，证书不校验，恒回 Tls。
+pub async fn dial_one_h1(ip: &str) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     let addr = format!("{ip}:{}", dial_port());
     let tcp = tokio::time::timeout(
@@ -378,7 +317,7 @@ pub async fn dial_one_h1(ip: &str, verify: &str) -> std::io::Result<Dialed> {
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP 拨号超时"))??;
     let _ = tcp.set_nodelay(true);
-    let mut ssl = client_ssl(verify, None)?;
+    let mut ssl = client_ssl()?;
     ssl.set_alpn_protos(b"\x08http/1.1")
         .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
     let tls = tls_handshake(ssl, tcp, "h1.1 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
@@ -394,16 +333,12 @@ pub async fn dial_one_h1(ip: &str, verify: &str) -> std::io::Result<Dialed> {
 }
 
 /// IP 测速专用：返回 (连接, 拨号毫秒, 排队毫秒)；计时从拿到闸门名额后起，排队不计入 latency。
-pub async fn dial_one_timed(
-    ip: &str,
-    verify: &str,
-    tls_handshake: bool,
-) -> std::io::Result<(Dialed, u64, u64)> {
+pub async fn dial_one_timed(ip: &str, tls_handshake: bool) -> std::io::Result<(Dialed, u64, u64)> {
     let t_wait = std::time::Instant::now();
     let _permit = gate_acquire().await;
     let queued_ms = t_wait.elapsed().as_millis() as u64;
     let t0 = std::time::Instant::now();
-    let d = dial_one_inner(ip, verify, tls_handshake).await?;
+    let d = dial_one_inner(ip, tls_handshake).await?;
     Ok((d, t0.elapsed().as_millis() as u64, queued_ms))
 }
 
@@ -417,8 +352,8 @@ pub async fn dial_tls_simple_budget(
     tcp_ms: u64,
     tls_ms: u64,
 ) -> std::io::Result<BoringTls> {
-    let mut ssl = client_ssl(host, None)?;
-    // 域名拨镜像：SNI 带 host 自身（CF 多租户靠它选站点），证书仍按 host 校验。
+    let mut ssl = client_ssl()?;
+    // 域名拨镜像：SNI 带 host 自身（CF 多租户靠它选站点），证书不校验。
     ssl.set_hostname(host)
         .map_err(|e| io_err(format!("SNI 设置失败: {e}")))?;
     // 镜像腿报价 h2 + HTTP/1.1：CF 系多协商出 h2，单连接多路复用（探针 mirror_h2_body_probe）。
@@ -437,10 +372,10 @@ pub async fn dial_tls_simple_budget(
 }
 
 /// 带 SNI 的 h1.1 拨号原语（镜像腿 / 表外系统 DNS 腿共用）：SNI=host（CF
-/// 多租户靠它选站点，缺了直接拒 ClientHello），ALPN 只报 http/1.1；证书仍按
-/// host 校验，票据缓存复用。按域名拨（统一 resolve 入口），端口恒 443。
+/// 多租户靠它选站点，缺了直接拒 ClientHello），ALPN 只报 http/1.1；证书不校验，
+/// 票据缓存复用。按域名拨（统一 resolve 入口），端口恒 443。
 pub async fn dial_h1_named(host: &str, tcp_ms: u64, tls_ms: u64) -> std::io::Result<BoringTls> {
-    let mut ssl = client_ssl(host, None)?;
+    let mut ssl = client_ssl()?;
     ssl.set_hostname(host)
         .map_err(|e| io_err(format!("SNI 设置失败: {e}")))?;
     ssl.set_alpn_protos(b"\x08http/1.1")

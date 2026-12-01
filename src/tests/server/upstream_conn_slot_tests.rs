@@ -293,31 +293,26 @@ async fn probe_content_edges() {
     for last in ["133", "153", "154", "215"] {
         for third in 108..=111 {
             let ip = format!("185.199.{third}.{last}");
-            let verify = if last == "133" || last == "153" {
-                "github.com"
-            } else {
-                "githubassets.com"
-            };
             let dialed = match tokio::time::timeout(
                 Duration::from_secs(12),
-                dial_one(&ip, verify, true),
+                dial_one(&ip, true),
             )
             .await
             {
                 Ok(Ok(d)) => d,
                 Ok(Err(e)) => {
-                    println!("PROBE\t{ip}\t{verify}\tTLS\tERR {e}");
+                    println!("PROBE\t{ip}\tTLS\tERR {e}");
                     continue;
                 }
                 Err(_) => {
-                    println!("PROBE\t{ip}\t{verify}\tTLS\tTIMEOUT");
+                    println!("PROBE\t{ip}\tTLS\tTIMEOUT");
                     continue;
                 }
             };
             let up = match h2_from_dialed("probe", dialed, &ip, &log).await {
                 Ok(u) => u,
                 Err(e) => {
-                    println!("PROBE\t{ip}\t{verify}\th2\tERR {e}");
+                    println!("PROBE\t{ip}\th2\tERR {e}");
                     continue;
                 }
             };
@@ -348,7 +343,7 @@ async fn probe_content_edges() {
                     Ok(Err(e)) => format!("ERR {e}"),
                     Err(_) => "TIMEOUT".to_string(),
                 };
-                println!("PROBE\t{ip}\t{verify}\t{d}{path}\t{s}");
+                println!("PROBE\t{ip}\t{d}{path}\t{s}");
             }
         }
     }
@@ -386,38 +381,23 @@ async fn probe_new_hosts() {
     ];
     let log: crate::util::LogFn = Arc::new(|_: &str| {});
     for host in hosts {
-        // 证书锚点：先按域名本身，再回落基础域。
-        let anchors: Vec<&str> = match host {
-            "api.mcp.github.com" => vec![host, "github.com"],
-            "githubapp.com" => vec!["githubapp.com"],
-            _ => vec![host, "githubusercontent.com"],
-        };
         for ip in ips {
-            let mut chosen: Option<(String, crate::pool::dial::Dialed)> = None;
-            let mut last_err = String::new();
-            for anchor in &anchors {
-                match tokio::time::timeout(
-                    Duration::from_secs(8),
-                    dial_one(ip, anchor, true),
-                )
-                .await
-                {
-                    Ok(Ok(d)) => {
-                        chosen = Some(((*anchor).to_string(), d));
-                        break;
-                    }
-                    Ok(Err(e)) => last_err = e.to_string(),
-                    Err(_) => last_err = "TLS 超时".to_string(),
+            let dialed = match tokio::time::timeout(Duration::from_secs(8), dial_one(ip, true)).await
+            {
+                Ok(Ok(d)) => d,
+                Ok(Err(e)) => {
+                    println!("HOSTPROBE\t{ip}\t{host}\t-\tERR {e}");
+                    continue;
                 }
-            }
-            let Some((anchor, dialed)) = chosen else {
-                println!("HOSTPROBE\t{ip}\t{host}\t-\tERR {last_err}");
-                continue;
+                Err(_) => {
+                    println!("HOSTPROBE\t{ip}\t{host}\t-\tTLS 超时");
+                    continue;
+                }
             };
             let up = match h2_from_dialed(host, dialed, ip, &log).await {
                 Ok(u) => u,
                 Err(e) => {
-                    println!("HOSTPROBE\t{ip}\t{host}\t{anchor}\th2 ERR {e}");
+                    println!("HOSTPROBE\t{ip}\t{host}\t-\th2 ERR {e}");
                     continue;
                 }
             };
@@ -439,7 +419,7 @@ async fn probe_new_hosts() {
                 Ok(Err(e)) => format!("ERR {e}"),
                 Err(_) => "TIMEOUT".to_string(),
             };
-            println!("HOSTPROBE\t{ip}\t{host}\t{anchor}\t{s}");
+            println!("HOSTPROBE\t{ip}\t{host}\t-\t{s}");
         }
     }
 }
@@ -456,9 +436,7 @@ async fn probe_cross_sni_reuse() {
 
     let ip = "140.82.112.21";
     let log: crate::util::LogFn = Arc::new(|_: &str| {});
-    let dialed = dial_one(ip, "api.mcp.github.com", true)
-        .await
-        .expect("api.mcp 握手应成功");
+    let dialed = dial_one(ip, true).await.expect("140.82.21 握手应成功");
     let up = h2_from_dialed("api.mcp.github.com", dialed, ip, &log)
         .await
         .expect("h2 握手");
@@ -484,7 +462,7 @@ async fn probe_cross_sni_reuse() {
     }
 }
 
-/// 一次性探针：验证基线节点（SNI=baidu, verify=actions.githubusercontent.com）是否服务三个域名；cargo test probe_baseline_actions -- --ignored --nocapture
+/// 一次性探针：验证基线节点是否服务三个域名；cargo test probe_baseline_actions -- --ignored --nocapture
 #[tokio::test]
 #[ignore]
 async fn probe_baseline_actions() {
@@ -496,12 +474,7 @@ async fn probe_baseline_actions() {
 
     let log: crate::util::LogFn = Arc::new(|_: &str| {});
     for ip in ["140.82.112.21", "140.82.113.22", "140.82.114.21"] {
-        let dialed = match tokio::time::timeout(
-            Duration::from_secs(8),
-            dial_one(ip, "actions.githubusercontent.com", true),
-        )
-        .await
-        {
+        let dialed = match tokio::time::timeout(Duration::from_secs(8), dial_one(ip, true)).await {
             Ok(Ok(d)) => d,
             Ok(Err(e)) => {
                 println!("BASE\t{ip}\tTLS ERR {e}");

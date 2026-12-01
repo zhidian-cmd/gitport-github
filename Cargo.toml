@@ -24,7 +24,6 @@ path = "src/tests/probe_tcp_info.rs"
 [dependencies]
 tokio = { version = "1", features = ["net", "time", "io-util", "sync", "rt", "rt-multi-thread", "macros"] }
 rustls-pki-types = "1"
-rustls-native-certs = "0.8"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"

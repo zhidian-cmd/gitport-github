@@ -61,12 +61,10 @@ impl Clone for IpNode {
     }
 }
 
-/// 拨号候选：一个具体 IP + 运行时校验名（= 目标 host，代码自动填）+ 拨号实测毫秒。
+/// 拨号候选：一个具体 IP + 拨号实测毫秒。
 #[derive(Clone, Debug)]
 pub struct NodeIp {
     pub ip: String,
-    /// 证书校验名：dial_targets 按目标 host 自动填，非配置键。
-    pub verify: String,
     /// 拨号实测毫秒（0 = 未测）：串发排序用。
     pub latency: u64,
 }
@@ -248,12 +246,11 @@ pub fn route_for(host: &str) -> Option<Hit> {
     Some(Hit { topo, idx })
 }
 
-/// 查询管线：host → 邻接节点展开 IP → 滤黑边 → 去重；verify 空 = 按目标校验；None = 不在表，Some(空) = 全黑。
+/// 查询管线：host → 邻接节点展开 IP → 滤黑边 → 去重；None = 不在表，Some(空) = 全黑。
 pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
     let topo = lock(&TABLE).as_ref()?.clone();
     let row_idx = route_for(host)?.idx;
     let key = &topo.rows[row_idx].key;
-    let host_lower = host.to_ascii_lowercase();
     let mut out: Vec<NodeIp> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for &ni in topo.host_index.get(key).into_iter().flatten() {
@@ -264,7 +261,6 @@ pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
             }
             out.push(NodeIp {
                 ip: ip.clone(),
-                verify: host_lower.clone(), // 无配置锚点：按目标 host 自动校验
                 latency: node.latency.load(Ordering::Relaxed),
             });
         }
@@ -291,30 +287,21 @@ pub fn set_latency(ip: &str, ms: u64) {
     topo.nodes[i].latency.store(ms, Ordering::Relaxed);
 }
 
-/// 测速目标：全部 IP 展开（ip/verify/latency），表序；verify 取节点首个路由键裸域名；不过滤冷却/可用性。
+/// 测速目标：全部 IP 展开（ip/latency），表序；不过滤冷却/可用性。
 pub fn probe_targets() -> Vec<NodeIp> {
     let topo = match lock(&TABLE).as_ref() {
         Some(t) => t.clone(),
         None => return Vec::new(),
     };
-    // 节点主域名：表序首个引用该节点的路由行裸域名。
-    let mut primary: HashMap<usize, String> = HashMap::new();
-    for row in &topo.rows {
-        for &ni in topo.host_index.get(&row.key).into_iter().flatten() {
-            primary.entry(ni).or_insert_with(|| row.bare.clone());
-        }
-    }
     let mut out: Vec<NodeIp> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for (ni, node) in topo.nodes.iter().enumerate() {
+    for node in &topo.nodes {
         for ip in &node.ips {
             if !seen.insert(ip.as_str()) {
                 continue;
             }
-            let primary_host = primary.get(&ni).cloned().unwrap_or_default();
             out.push(NodeIp {
                 ip: ip.clone(),
-                verify: primary_host,
                 latency: node.latency.load(Ordering::Relaxed),
             });
         }

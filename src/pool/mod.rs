@@ -392,35 +392,6 @@ pub struct DialSkip<'a> {
     pub skip_ips: &'a [String],
 }
 
-/// 证书校验失败按小写子串认，仅认校验不过，不认系统根证书缺失。
-fn cert_miss(msg: &str) -> bool {
-    let m = msg.to_ascii_lowercase();
-    [
-        "certificate_verify",
-        "certificate verify",
-        "verify failed",
-        "hostname mismatch",
-    ]
-    .iter()
-    .any(|k| m.contains(*k))
-}
-
-/// 证书校验失败提示：同一 IP 只打一次。verify 恒 = 目标 host（代码自动填）。
-fn log_cert_miss(ip: &str, host: &str, log: Option<&LogFn>) {
-    let Some(log) = log else { return };
-    static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-    {
-        let mut seen = lock(&SEEN);
-        if !seen.insert(ip.to_string()) {
-            return;
-        }
-        if seen.len() >= 512 {
-            seen.clear();
-        }
-    }
-    log(&format!("[串发] {ip} 证书校验失败: 默认证书没覆盖 {host}"));
-}
-
 /// IP 级死亡退避（全局共享）：TCP/h2 失败即退避，60/300/1800s 递增、自动过期。
 pub fn note_dead(ip: &str) {
     let mut g = lock(&SERIAL);
@@ -550,7 +521,7 @@ pub async fn serial_dial_skip(
         }
         tried += 1;
         let t0 = Instant::now();
-        let result = dial::dial_one(&p.ip, &p.verify, tls_handshake).await;
+        let result = dial::dial_one(&p.ip, tls_handshake).await;
         if tls_handshake {
             release_dial(&p.ip);
         }
@@ -600,11 +571,6 @@ pub async fn serial_dial_skip(
                 }
                 // TCP 失败进死亡退避；TLS 失败只前移。
                 let msg = e.to_string();
-                // 证书校验失败：锚点未印在证书上，留提示日志。
-                let cert_bad = msg.contains("TLS") && cert_miss(&msg);
-                if cert_bad {
-                    log_cert_miss(&p.ip, host, log);
-                }
                 let tcp_level = msg.starts_with("TCP")
                     || matches!(
                         e.kind(),
@@ -619,7 +585,7 @@ pub async fn serial_dial_skip(
                 let timed_out = e.kind() == std::io::ErrorKind::TimedOut
                     || msg.contains("超时")
                     || msg.to_lowercase().contains("timed out");
-                if tls_handshake && !tcp_level && !cert_bad && timed_out {
+                if tls_handshake && !tcp_level && timed_out {
                     // 握手超时也记 IP 粒度死亡退避。
                     note_dead(&p.ip);
                 }
@@ -798,7 +764,7 @@ pub async fn h1_channels(
         }
         tried += 1;
         let t0 = Instant::now();
-        let r = dial::dial_one_h1(&t.ip, &t.verify).await; // 全局闸门内 TCP+TLS(h1.1)
+        let r = dial::dial_one_h1(&t.ip).await; // 全局闸门内 TCP+TLS(h1.1)
         release_dial(&t.ip);
         let dt = t0.elapsed().as_millis();
         match r {
@@ -861,7 +827,7 @@ pub async fn tcp_race_connect(host: &str) -> Result<(dial::Dialed, String), Stri
     for node in cands {
         let tx2 = tx.clone();
         tokio::spawn(async move {
-            match dial::dial_one(&node.ip, &node.verify, false).await {
+            match dial::dial_one(&node.ip, false).await {
                 Ok(conn) => {
                     let _ = tx2.send(Ok((conn, node.ip.clone()))).await;
                 }

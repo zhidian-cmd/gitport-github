@@ -714,7 +714,7 @@ async fn dns_direct_fetch(
         let up = if let Some(up) = upstream::cached_h2_in(std::slice::from_ref(&ip)) {
             up
         } else {
-            let conn = match pool::dial::dial_one(&ip, host, true).await {
+            let conn = match pool::dial::dial_one(&ip, true).await {
                 Ok(c) => c,
                 Err(e) => {
                     (log)(&format!("[DNS直连] {host} <- {ip} 拨号失败({e})"));
