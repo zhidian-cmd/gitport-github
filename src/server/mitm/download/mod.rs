@@ -17,6 +17,7 @@
 //!     从头到尾不断。救援连续失败 3 次放弃，回退客户端断点续传。
 
 pub(crate) mod download_picker;
+pub(crate) mod pixiv;
 
 pub(crate) use download_picker::discover_template;
 #[cfg(test)]

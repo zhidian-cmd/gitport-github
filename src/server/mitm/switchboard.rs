@@ -24,6 +24,14 @@ pub(super) async fn dispatch(
     axum::response::Response<BoxBody>,
 > {
     let is_simple = is_simple(out_body.method());
+    // pixiv 裸域：无 SNI 下 h2 会被 421 拒答并触发 IP 冷却连坐，走 download
+    // 科室的 h1.1 直通单间；门全灭直接 502（DNS 备用腿是污染假 IP，永不踏足）。
+    if is_simple && download::pixiv::admissible(host) {
+        return match download::pixiv::enter(log, out_body, host).await {
+            Some(r) => Ok((r, "download")),
+            None => Err(super::plain_502()),
+        };
+    }
     // 下载门：四类 GET 通道池直通；仅零镜像配置不接手回原链路（全灭直接 502）。
     if is_simple {
         if let Some(resp) = download::enter(log, out_body, host, info).await {
