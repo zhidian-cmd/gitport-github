@@ -531,57 +531,65 @@ pub(crate) fn retire(key: &str) {
     }
 }
 
-/// 直连 h1.1 通道批量竞速：路由表候选（坏边、死亡退避中已滤，≤28 路）全
-/// 名单并发拨号，谁先完整握完（TCP+TLS+ALPN h1.1）先收，收满 want 条即停，
-/// 其余在途连接随 Drop 断连；TCP 拨死的输家进死亡退避，TLS 失败不算死
-/// （IP 活着但不肯谈 h1.1，别误杀）。表外 host（跟跳落点如 S3）无候选或
-/// 名单全灭：真名 SNI 直拨兜底一条。
-async fn direct_h1_rally(host: &str, want: usize, log: &LogFn) -> Vec<Channel> {
-    let cands = crate::pool::dial_candidates(host);
-    let mut out: Vec<Channel> = Vec::new();
-    if !cands.is_empty() {
-        let (tx, mut rx) =
-            tokio::sync::mpsc::channel::<(String, std::io::Result<dial::BoringTls>)>(cands.len());
-        for t in &cands {
-            let ip = t.ip.clone();
-            let verify = t.verify.clone();
-            let tx2 = tx.clone();
-            tokio::spawn(async move {
-                let r = dial::dial_h1(&ip, &verify).await;
-                if let Err(e) = &r {
-                    if h1_dial_ip_dead(e) {
-                        crate::pool::note_dead(&ip);
-                    }
-                }
-                let _ = tx2.send((ip, r)).await;
-            });
+/// 直连 h1.1 通道串发：游标起步逐个试（一次只拨一条，无并发），成功驻留游标/
+/// 失败前移，TCP 层死进死亡退避（TLS 失败不误杀）；收满 want 条或窗到点即收
+/// （收多少算多少），名单走完也算完。名单已滤坏边与退避中的 IP，游标驻留 IP
+/// 置顶、其余表序。表外 host（跟跳落点如 S3）无候选或全灭：真名 SNI 直拨兜底。
+async fn direct_h1_rally(host: &str, want: usize, window: Duration, log: &LogFn) -> Vec<Channel> {
+    let deadline = Instant::now() + window;
+    let mut cands = crate::pool::dial_candidates(host);
+    // 游标驻留 IP 置顶，其余保持表序。
+    if let Some(cur) = crate::pool::serial_cursor_ip(host) {
+        if let Some(pos) = cands.iter().position(|t| t.ip == cur) {
+            let c = cands.remove(pos);
+            cands.insert(0, c);
         }
-        drop(tx);
-        // 败因明细：每路死在哪层（TCP/TLS/协议），进日志供诊断（最多记 8 条）。
-        let mut fails: Vec<String> = Vec::new();
-        while out.len() < want {
-            match rx.recv().await {
-                Some((_, Ok(tls))) => {
-                    if let Ok(up) = upstream::h1_from_dialed(host, Dialed::Tls(tls)).await {
-                        out.push(Channel { name: None, resolved: None, up, ramp: None });
-                    } // h1 握手失败：这条腿废，等下一位
+    }
+    let mut out: Vec<Channel> = Vec::new();
+    let mut tried = 0usize;
+    for t in &cands {
+        if out.len() >= want || Instant::now() >= deadline {
+            break; // 收满或窗到点：收多少算多少
+        }
+        // 同 IP 全进程至多一条腿在拨：被占让位下一个。
+        if !crate::pool::claim_dial(&t.ip) {
+            continue;
+        }
+        tried += 1;
+        let t0 = Instant::now();
+        let r = dial::dial_one(&t.ip, &t.verify, true).await; // 全局闸门内 TCP+TLS
+        crate::pool::release_dial(&t.ip);
+        let dt = t0.elapsed().as_millis();
+        match r {
+            Ok(Dialed::Tls(tls)) => {
+                crate::pool::cursor_note(host, &t.ip, true); // 成功驻留游标+清退避
+                (log)(&format!(
+                    "[直连腿] {host} 试 {} 成功 {dt}ms [{tried}/{}]",
+                    t.ip,
+                    cands.len()
+                ));
+                match upstream::h1_from_dialed(host, Dialed::Tls(tls)).await {
+                    Ok(up) => out.push(Channel { name: None, resolved: None, up, ramp: None }),
+                    Err(e) => (log)(&format!("[直连腿] {host} {} h1 握手失败: {e}", t.ip)),
                 }
-                Some((ip, Err(e))) => {
-                    if fails.len() < 8 {
-                        fails.push(format!("{ip} {e}"));
-                    }
+            }
+            Ok(Dialed::Plain(_)) => unreachable!("tls_handshake=true 恒回 Tls"),
+            Err(e) => {
+                crate::pool::cursor_note(host, &t.ip, false); // 失败前移游标
+                if h1_dial_ip_dead(&e) {
+                    crate::pool::note_dead(&t.ip); // TCP 层死进退避
                 }
-                None => break, // 全收完
+                (log)(&format!(
+                    "[直连腿] {host} 试 {} 失败({e}) {dt}ms [{tried}/{}]",
+                    t.ip,
+                    cands.len()
+                ));
             }
         }
-        let fail_txt = if fails.is_empty() {
-            String::new()
-        } else {
-            format!("\n  败因: {}", fails.join("; "))
-        };
+    }
+    if out.len() < want && tried > 0 {
         (log)(&format!(
-            "[直连腿] {host} 全量竞速 {} 路, 收 {} 条(要 {want}){fail_txt}",
-            cands.len(),
+            "[直连腿] {host} 串发窗到点/名单走完, 收 {} 条(要 {want})",
             out.len()
         ));
     }
@@ -645,9 +653,9 @@ pub(crate) async fn rally(
         let log2 = log.clone();
         let tx2 = tx.clone();
         tokio::spawn(async move {
-            let r = match direct_h1_rally(&host, 1, &log2).await.pop() {
+            let r = match direct_h1_rally(&host, 1, BUILD_WINDOW, &log2).await.pop() {
                 Some(c) => Ok(c),
-                None => Err(format!("{host} 直连腿竞速全灭")),
+                None => Err(format!("{host} 直连腿串发全灭")),
             };
             let _ = tx2.send(r).await;
         });
@@ -927,7 +935,7 @@ pub(crate) async fn fetch_on_chan(
             }
             let next = resolve_location(&cur_url, loc)?;
             let target = host_of(&next)?;
-            let mut hop_ch = direct_h1_rally(&target, 1, log)
+            let mut hop_ch = direct_h1_rally(&target, 1, BUILD_WINDOW, log)
                 .await
                 .pop()
                 .ok_or_else(|| format!("{target} 跟跳建腿失败"))?;
@@ -997,7 +1005,7 @@ pub(crate) async fn topup(
         let log2 = log.clone();
         let tx2 = tx.clone();
         tokio::spawn(async move {
-            for ch in direct_h1_rally(&host, direct_n, &log2).await {
+            for ch in direct_h1_rally(&host, direct_n, TOPUP_WINDOW, &log2).await {
                 let _ = tx2.send(Ok(ch)).await;
             }
         });
@@ -1045,9 +1053,9 @@ pub(crate) async fn fast_leg(host: &str, chain_host: &str, log: &LogFn) -> Resul
         let log2 = log.clone();
         let tx2 = tx.clone();
         tokio::spawn(async move {
-            let r = match direct_h1_rally(&host, 1, &log2).await.pop() {
+            let r = match direct_h1_rally(&host, 1, TOPUP_WINDOW, &log2).await.pop() {
                 Some(c) => Ok(c),
-                None => Err(format!("{host} 直连腿竞速全灭")),
+                None => Err(format!("{host} 直连腿串发全灭")),
             };
             let _ = tx2.send(r).await;
         });

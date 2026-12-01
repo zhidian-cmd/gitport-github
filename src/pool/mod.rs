@@ -408,6 +408,17 @@ pub fn cursor_note(host: &str, ip: &str, ok: bool) {
     }
 }
 
+/// 读串发游标：该 host 归属键当前驻留的 IP（下载门直连腿串发起步用）。
+pub(crate) fn serial_cursor_ip(host: &str) -> Option<String> {
+    let key = route::route_for(host)?.key.clone();
+    let g = lock(&SERIAL);
+    g.as_ref()?
+        .cursor
+        .get(&key)
+        .cloned()
+        .filter(|s| !s.is_empty())
+}
+
 /// 尝试顺序：游标 IP 优先，其余按延迟升序、未测垫底保持表序；内容域竞速不看。
 fn dial_order(circle: &[route::NodeIp], start_ip: Option<&str>) -> Vec<usize> {
     let mut order: Vec<usize> = (0..circle.len()).collect();
