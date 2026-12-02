@@ -7,6 +7,7 @@ mod desktop;
 mod fsx;
 mod logger;
 mod pool;
+mod robot;
 mod server;
 mod settings;
 mod util;

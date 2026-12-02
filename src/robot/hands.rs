@@ -356,7 +356,7 @@ pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Resu
     let mut ssl = client_ssl()?;
     ssl.set_hostname(host)
         .map_err(|e| io_err(format!("ECH 真名设置失败: {e}")))?;
-    let cfg = super::doh::ech_config(ech_name).await?;
+    let cfg = super::keys::ech_config(ech_name).await?;
     // SAFETY: 握手前装信封；SSL_set1_ech_config_list 只读这串字节。
     unsafe {
         if boring_sys::SSL_set1_ech_config_list(ssl.as_ptr(), cfg.as_ptr(), cfg.len()) != 1 {
@@ -366,7 +366,7 @@ pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Resu
     let tls = tls_handshake(ssl, tcp, "ECH ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
     // 内层必须被接受：拒收时连接是外层身份（公共名），内容必不对版。
     if unsafe { boring_sys::SSL_ech_accepted(tls.ssl().as_ptr()) } != 1 {
-        super::doh::invalidate(ech_name);
+        super::keys::invalidate(ech_name);
         return Err(io_err("ECH 内层未被接受(公钥可能过期)".to_string()));
     }
     Ok(Dialed::Tls(tls))
@@ -445,8 +445,8 @@ pub async fn dial_h1_named(host: &str, tcp_ms: u64, tls_ms: u64) -> std::io::Res
 // 原居 mod.rs（池子）。纯拨号语义不属池子：h2 机器人与 download 的 h1.1
 // 通道架共用同一份状态——一台 IP 死了大家都看得见，一条游标大家都跟着走。
 
-use super::edges;
-use super::route;
+use crate::pool::edges;
+use crate::pool::route;
 use crate::util::lock;
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -607,5 +607,5 @@ pub(crate) fn dial_candidates(host: &str) -> Vec<route::NodeIp> {
 }
 
 #[cfg(test)]
-#[path = "../tests/pool/dial.rs"]
+#[path = "../tests/robot/hands.rs"]
 mod tests;

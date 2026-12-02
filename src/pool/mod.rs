@@ -1,6 +1,4 @@
 ﻿//! 连接池：ips×hosts 二部图为唯一权威；内容域竞速取最速，会话/低频域串发（游标驻留/失败前移），统一走 get_or_build。
-pub mod dial;
-pub mod doh;
 pub mod edges;
 pub mod probe;
 pub mod route;
@@ -26,8 +24,9 @@ fn seed_db() -> TopoDoc {
     doc
 }
 
-// 公共拨号簿记（游标/死亡退避/拨号认领/候选表）已迁居 dial.rs——纯拨号语义
-// 不属池子，h2 机器人与 download 的 h1.1 通道架共用。此处转发保持调用面稳定。
+// 手（dial→hands）已搬进机器人文件夹（src/robot/）。
+// 过渡转发：老调用面 pool::dial 照常能用，第三刀拆尾巴；keys（原 doh）无人经此调用，不转发。
+pub use crate::robot::hands as dial;
 pub use dial::{clear_cursors, cursor_note, dial_cooling, note_dead};
 pub(crate) use dial::{claim_dial, clear_dead, dial_candidates, release_dial};
 

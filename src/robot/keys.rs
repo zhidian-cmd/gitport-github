@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use super::dial;
+use super::hands;
 
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const TCP_MS: u64 = 3000;
@@ -27,7 +27,7 @@ const SERVERS: [(&str, &str, &str); 2] = [
 static CACHE: Mutex<Option<HashMap<String, (Instant, Vec<u8>)>>> = Mutex::new(None);
 
 fn lock_cache() -> std::sync::MutexGuard<'static, Option<HashMap<String, (Instant, Vec<u8>)>>> {
-    super::lock(&CACHE)
+    crate::util::lock(&CACHE)
 }
 
 fn cache_get(name: &str) -> Option<Vec<u8>> {
@@ -77,19 +77,19 @@ async fn fetch(name: &str) -> std::io::Result<Vec<u8>> {
 
 /// 直连一家 DoH：TCP → TLS(SNI=sni, ALPN h1.1, 证书不校验) → GET → 读到关。
 async fn doh_get(ip: &str, sni: &str, path: &str, name: &str) -> std::io::Result<Vec<u8>> {
-    let _permit = dial::gate_acquire().await;
+    let _permit = hands::gate_acquire().await;
     let addr = format!("{ip}:443");
     let tcp = tokio::time::timeout(Duration::from_millis(TCP_MS), TcpStream::connect(&addr))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "DoH TCP 超时"))??;
     let _ = tcp.set_nodelay(true);
 
-    let mut ssl = dial::client_ssl()?;
+    let mut ssl = hands::client_ssl()?;
     ssl.set_hostname(sni)
         .map_err(|e| std::io::Error::other(format!("DoH SNI 设置失败: {e}")))?;
     ssl.set_alpn_protos(b"\x08http/1.1")
         .map_err(|e| std::io::Error::other(format!("DoH ALPN 配置失败: {e}")))?;
-    let mut tls = dial::tls_handshake(ssl, tcp, "DoH ", TLS_MS).await?;
+    let mut tls = hands::tls_handshake(ssl, tcp, "DoH ", TLS_MS).await?;
 
     let req = format!(
         "GET {path}?name={name}&type=65 HTTP/1.1\r\nHost: {sni}\r\nAccept: application/dns-json\r\nUser-Agent: gitport-doh\r\nConnection: close\r\n\r\n"
@@ -157,5 +157,5 @@ fn ech_from_record(data: &str) -> Result<Option<Vec<u8>>, String> {
 }
 
 #[cfg(test)]
-#[path = "../tests/pool/doh.rs"]
+#[path = "../tests/robot/keys.rs"]
 mod tests;
