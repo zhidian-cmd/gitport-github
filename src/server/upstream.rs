@@ -1,6 +1,5 @@
-﻿//! 上游客户端 + 通道池。角色分工：通道池（本文件）只存货接申请——h2 按 IP
-//! 记账、h1.1 一连接一驱动一次一请求；拨号搭建归建连机器人（pool/builder.rs），
-//! 下载 h1.1 优选机器人归 download/download_picker.rs。h2 取用统一走 pool::get_or_build。
+﻿//! 上游工具房：h2 通道账本（收录/门房/焚毁驱动）+ h2/h1.1 开流原语 + 镜像连接器。
+//! 通道搭建归机器人（src/robot/），统一取用走 pool::get_or_build。
 use super::protocol::{empty_body, BoxBody};
 use crate::pool::{self, dial::Dialed};
 use crate::util::{lock, now_ms, LogFn};
@@ -35,46 +34,17 @@ pub struct H2Upstream {
     pub overflow: bool,
     /// 主动关闭信号：竞速落败腿靠它立刻断开。
     pub close: Arc<tokio::sync::Notify>,
-    send: SendRequest<Bytes>,
+    pub(crate) send: SendRequest<Bytes>,
 }
 
-static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// 通道 id 发号器：进程内唯一，驱动按它自摘出池。
+pub(crate) static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// 一条连接 + 最近使用时刻。
 pub(crate) struct ConnSlot {
     pub(crate) up: H2Upstream,
     /// 该连接最后使用时刻（开流刷新），闲置焚毁计时按它算。
     last_used: u64,
-}
-
-/// 拨号耗时超过此值 = GFW 抖动：记实测延迟，游标挪窝别黏慢 IP。
-const DIAL_SLOW_MS: u64 = 1500;
-
-/// 编译期断言：TCP+TLS 拨号合计 > DIAL_SLOW_MS，否则慢成功检测失效。
-const _: () = assert!(
-    crate::config::TCP_CONNECT_TIMEOUT_MS + crate::config::TLS_HANDSHAKE_TIMEOUT_MS > DIAL_SLOW_MS,
-    "TCP+TLS 拨号合计必须 > DIAL_SLOW_MS(1500), 否则慢成功检测窗失效"
-);
-
-/// host 三类：内容域/下载域竞速取最速；其余单通道串发。
-/// 下载域在总机只是回退路径（正常流量被下载门截走），行为对齐内容域。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum HostClass {
-    Content,
-    Session,
-    Download,
-}
-
-/// 类别判定：content 走表；下载域走硬编码清单（下载域已并入 session，表内
-/// 不再有 download 分类）；其余单通道串发。
-pub(crate) fn host_class(host: &str) -> HostClass {
-    if pool::route::is_content(host) {
-        HostClass::Content
-    } else if crate::server::mitm::download::is_download_host(host) {
-        HostClass::Download
-    } else {
-        HostClass::Session
-    }
 }
 
 static CONN_POOL: std::sync::OnceLock<Mutex<HashMap<String, Vec<ConnSlot>>>> = std::sync::OnceLock::new();
@@ -88,9 +58,6 @@ fn now_secs() -> u64 {
 
 /// 响应头预算超时错误码。
 pub const ERR_BUDGET_TIMEOUT: &str = "响应预算超时";
-
-/// 候选全被其他 host 认领：调用方稍候重查池；真拨失败不走此码。
-pub const ERR_ALL_CLAIMED: &str = "建连候选全被其他 host 认领";
 
 /// 门房：在给定 IP 里按占用率挑最闲的。
 pub(crate) fn pick(ips: &[String]) -> Option<H2Upstream> {
@@ -149,7 +116,7 @@ fn channel_score(inflight: u32, cap: u32) -> f64 {
 }
 
 /// 该 IP 池内现成常编通道（竞速并集排名参赛用）；溢出通道不算。
-fn pooled_normal(ip: &str) -> Option<H2Upstream> {
+pub(crate) fn pooled_normal(ip: &str) -> Option<H2Upstream> {
     let g = lock(conn_pool());
     g.get(ip)?
         .iter()
@@ -269,17 +236,17 @@ fn conn_probe_state(ip: &str, id: u64) -> (u64, u32, bool) {
 }
 
 /// 一条连接 = 一个任务：持续 poll conn，关闭信号或闲置 20s 即焚；断开日志只给会话域。
-struct ConnDriver<T> {
-    ip: String,
-    id: u64,
-    conn: h2::client::Connection<T, Bytes>,
-    session: bool,
+pub(crate) struct ConnDriver<T> {
+    pub(crate) ip: String,
+    pub(crate) id: u64,
+    pub(crate) conn: h2::client::Connection<T, Bytes>,
+    pub(crate) session: bool,
     /// 竞速落败腿：收到即断开，不等闲置超时。
-    close: Arc<tokio::sync::Notify>,
-    log: LogFn,
+    pub(crate) close: Arc<tokio::sync::Notify>,
+    pub(crate) log: LogFn,
 }
 
-fn spawn_conn_driver<T>(d: ConnDriver<T>)
+pub(crate) fn spawn_conn_driver<T>(d: ConnDriver<T>)
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -330,278 +297,6 @@ where
     });
 }
 
-pub async fn h2_from_dialed(
-    host: &str,
-    conn_io: Dialed,
-    ip: &str,
-    log: &LogFn,
-) -> Result<H2Upstream, String> {
-    // h2 窗口顶到 2^31−1（默认 64KB 太窄）：仅是在途额度、不预分配内存，背压靠 release_capacity，连接级须一次给足。
-    let h2_window = i32::MAX as u32; // 2147483647 = h2 MAX_WINDOW_SIZE，三个 builder 的 assert 均通过
-    let mut cb = h2::client::Builder::new();
-    cb.initial_window_size(h2_window) // 流级顶格
-        .initial_connection_window_size(h2_window); // 连接级顶格（所有流共享）
-                                                          // h2 握手限时，防对端装死持有 per-host 拨号锁。
-    let (send, conn) = tokio::time::timeout(
-        std::time::Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
-        cb.handshake(conn_io),
-    )
-    .await
-    .map_err(|_| {
-        format!(
-            "h2 握手超时({}s): {host}",
-            crate::config::H2_HANDSHAKE_TIMEOUT_SECS
-        )
-    })?
-    .map_err(|e| format!("h2 握手失败: {e}"))?;
-    let session = host_class(host) == HostClass::Session;
-    // 流上限用 SETTINGS 下发值，钳到 100（防 h2 回 u32::MAX 使评分失真）。
-    let max_streams = conn.max_concurrent_send_streams().max(1).min(100) as u32;
-    // id 建连时定下，驱动据此精确自摘。
-    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let close = Arc::new(tokio::sync::Notify::new());
-    // 连接交给自己的任务管：帧收发、闲置焚毁、断开自摘。
-    spawn_conn_driver(ConnDriver {
-        ip: ip.to_string(),
-        id,
-        conn,
-        session,
-        close: close.clone(),
-        log: log.clone(),
-    });
-    Ok(H2Upstream {
-        ip: ip.to_string(),
-        id,
-        owner: Some(host.to_string()),
-        max_streams,
-        inflight: Arc::new(AtomicU32::new(0)),
-        overflow: false,
-        close,
-        send,
-    })
-}
-
-/// 单通道拨号：串发选 IP → boring 握手（SNI 骗墙，证书按锚点校验）→ h2。
-pub(crate) async fn h2_dial(
-    host: &str,
-    log: &LogFn,
-    skip_ips: &[String],
-) -> Result<H2Upstream, String> {
-    let t_dial = std::time::Instant::now();
-    let (conn_io, ip) = pool::serial_dial_skip(
-        pool::DialSkip {
-            host,
-            tls_handshake: true,
-            skip_ips,
-        },
-        Some(log),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let dial_ms = t_dial.elapsed().as_millis();
-    // 拨号慢的 IP 游标挪窝（排序基线由设置页 IP 测速刷新）。
-    if dial_ms as u64 >= DIAL_SLOW_MS {
-        pool::cursor_note(host, &ip, false);
-    }
-    let t_h2 = std::time::Instant::now();
-    // h2 谈不成 = IP 建不成通道，进全局死亡退避。
-    let up = h2_from_dialed(host, conn_io, &ip, log)
-        .await
-        .map_err(|e| {
-            pool::note_dead(&ip);
-            e
-        })?;
-    let h2_ms = t_h2.elapsed().as_millis();
-    // 先入库再交付：调用方拿到池里那条；别人已建好则丢弃自己拨的。
-    let up = store_h2(&ip, up);
-    // 分段计时落一行（拨号 vs h2 握手）。
-    (log)(&format!(
-        "[上游] {host} <- {ip} (无SNI直连, h2, 拨{dial_ms}ms+握手{h2_ms}ms)"
-    ));
-    Ok(up)
-}
-
-/// 单通道原因文案。
-fn single_channel_reason(class: HostClass) -> String {
-    match class {
-        HostClass::Session => "单通道串发: 不开第二条".to_string(),
-        HostClass::Content => "内容域候选不足: 单通道".to_string(),
-        HostClass::Download => "下载域候选不足: 单通道".to_string(),
-    }
-}
-
-/// 竞速腿带实测 dial_ms，胜者当场交付并收录池子。
-#[derive(Clone)]
-pub(crate) struct RaceLeg {
-    pub ip: String,
-    pub dial_ms: u64,
-    up: H2Upstream,
-}
-
-/// 内容域竞速：全部候选 IP 一 IP 一腿原地并发，首胜即收，其余当场斩杀。
-const RACE_WINDOW_SECS: u64 = 8;
-
-async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    let cands = pool::dial_candidates(host);
-    if cands.len() < 2 {
-        // 候选不足两条：退回单腿串发。
-        return h2_dial(host, log, &[]).await;
-    }
-    (log)(&format!(
-        "[建连] {host} {} 路竞速(原地并发, 首胜即收)",
-        cands.len()
-    ));
-    // 认领上移父级：认上的 IP 才出生，任务内不碰认领——斩任务不漏锁。
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<RaceLeg, String>>(cands.len());
-    let mut started: Vec<String> = Vec::new();
-    let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    for node in cands {
-        if !pool::claim_dial(&node.ip) {
-            continue; // 同 IP 别的腿在拨，本腿不出场。
-        }
-        started.push(node.ip.clone());
-        let host2 = host.to_string();
-        let log2 = log.clone();
-        let tx2 = tx.clone();
-        handles.push(tokio::spawn(async move {
-            let t0 = Instant::now();
-            let conn = match pool::dial::dial_one(&node.ip, true).await {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx2.send(Err(format!("{} 拨号失败({e})", node.ip))).await;
-                    return;
-                }
-            };
-            let dial_ms = t0.elapsed().as_millis() as u64;
-            let up = match h2_from_dialed(&host2, conn, &node.ip, &log2).await {
-                Ok(u) => u,
-                Err(e) => {
-                    pool::note_dead(&node.ip);
-                    let _ = tx2.send(Err(format!("{} h2 失败({e})", node.ip))).await;
-                    return;
-                }
-            };
-            let _ = tx2
-                .send(Ok(RaceLeg {
-                    ip: node.ip.clone(),
-                    dial_ms,
-                    up,
-                }))
-                .await;
-        }));
-    }
-    drop(tx);
-    // 首胜即收：首个成功腿当场交付，不等排名陪跑。
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(RACE_WINDOW_SECS);
-    let mut winner: Option<RaceLeg> = None;
-    let mut last: Option<String> = None;
-    let mut attempted = 0usize;
-    while winner.is_none() {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(Ok(leg))) => winner = Some(leg),
-            Ok(Some(Err(e))) => {
-                attempted += 1;
-                last = Some(e);
-            }
-            Ok(None) => break, // 全部腿报完（全灭或无人参赛）
-            Err(_) => break,   // 窗到点
-        }
-    }
-    // 斩杀在途任务：输家死在握手半途，通道压根不生成；认领父级统一释放。
-    for h in &handles {
-        h.abort();
-    }
-    // 迟到腿后台收尸：斩令前一刻送达的成品腿当场关闭，绝不入池。
-    tokio::spawn(async move {
-        while let Some(r) = rx.recv().await {
-            if let Ok(leg) = r {
-                leg.up.close.notify_one();
-            }
-        }
-    });
-    for ip in &started {
-        pool::release_dial(ip);
-    }
-    match winner {
-        Some(leg) => {
-            (log)(&format!(
-                "[建连] {host} 竞速首胜: {}(拨{}ms)",
-                leg.ip, leg.dial_ms
-            ));
-            Ok(store_h2(&leg.ip, leg.up))
-        }
-        None => {
-            if attempted == 0 {
-                // 一条都没轮到拨 = 候选全被认领：哨兵让调用方稍候重查池。
-                return Err(ERR_ALL_CLAIMED.to_string());
-            }
-            // 全灭兜底：池内现成通道骑走（他人刚建好的）。
-            for ip in &started {
-                if let Some(up) = pooled_normal(ip) {
-                    (log)(&format!("[建连] {host} 竞速全败, 骑池内现成 {ip}"));
-                    return Ok(up);
-                }
-            }
-            // 真失败：照旧报错，冷却表已记账。
-            Err(last.unwrap_or_else(|| format!("{host} 竞速全败")))
-        }
-    }
-}
-
-/// 串发建连（会话域/低频域恒单腿）：全局认领保证同 IP 同时只一条腿；只建新的不查池。
-async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<H2Upstream, String>>(4);
-    // 单腿串发：候选按游标+延迟序逐个试。
-    tokio::spawn({
-        let host = host.to_string();
-        let log2 = log.clone();
-        async move {
-            let r = h2_dial(&host, &log2, &[]).await;
-            let _ = tx.send(r).await;
-        }
-    });
-    (log)(&format!(
-        "[建连] {host} 单通道({})",
-        single_channel_reason(host_class(host))
-    ));
-    // 等串发结果用绝对硬窗（同 BUILD_WAIT_SECS）；串发独立跑，超窗只影响本请求。
-    let dl = tokio::time::Instant::now() + Duration::from_secs(pool::BUILD_WAIT_SECS);
-    let mut last: Option<String> = None;
-    let won = loop {
-        match tokio::time::timeout_at(dl, rx.recv()).await {
-            Err(_) => {
-                return Err(format!("串发建连硬窗({}s)耗尽, 走兜底", pool::BUILD_WAIT_SECS))
-            }
-            Ok(Some(Ok(up))) => break up,
-            Ok(Some(Err(e))) => last = Some(e),
-            Ok(None) => return Err(last.unwrap_or_else(|| "串发建连全败".into())),
-        }
-    };
-    // 晚成腿已自入库，不等不补。
-    drop(rx);
-    Ok(won)
-}
-
-/// 建连统一入口：串发全灭冷却中快速失败，调用方走兜底。
-pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    if pool::SERIAL_COOL.open(host) {
-        return Err("串发冷却中(全灭后 30s 内), 走兜底".to_string());
-    }
-    let targets =
-        pool::route::dial_targets(host).ok_or_else(|| format!("域名不在路由表({host})"))?;
-    if targets.is_empty() {
-        return Err(format!("{host} 候选 IP 全部在边冷却中, 走 fallback"));
-    }
-    // 内容域/下载域：多路竞速 + 首包排名，只留最快一条入池；其余单腿串发。
-    if matches!(
-        host_class(host),
-        HostClass::Content | HostClass::Download
-    ) {
-        return race_build(host, log).await;
-    }
-    dial_h2_race(host, log).await
-}
-/// 流式直通响应头预算 1800s（30 分钟）：git push 大包收完校验才应答。
 pub const STREAM_HEAD_BUDGET_SECS: u64 = 1800;
 
 /// 镜像/后台拉取恒定浏览器 UA（CF 系镜像拦非浏览器 UA），全仓唯一一份。

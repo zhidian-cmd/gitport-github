@@ -38,34 +38,17 @@ fn breakers_open_set_clear_by_host() {
     // Breaker 行为由 SERIAL_COOL 覆盖验证。
     let raw = "raw.githubusercontent.com";
     let camo = "camo.githubusercontent.com";
-    assert!(!SERIAL_COOL.open(raw));
-    SERIAL_COOL.set(raw);
-    assert!(SERIAL_COOL.open(raw));
+    assert!(!crate::robot::SERIAL_COOL.open(raw));
+    crate::robot::SERIAL_COOL.set(raw);
+    assert!(crate::robot::SERIAL_COOL.open(raw));
     assert!(
-        !SERIAL_COOL.open(camo),
+        !crate::robot::SERIAL_COOL.open(camo),
         "冷却按 host 记账，不得串到同池其他域"
     );
-    SERIAL_COOL.clear(raw);
-    assert!(!SERIAL_COOL.open(raw));
+    crate::robot::SERIAL_COOL.clear(raw);
+    assert!(!crate::robot::SERIAL_COOL.open(raw));
 }
 
-#[test]
-fn breaker_expired_entry_lazily_removed() {
-    // ttl=0：open 必须判 false 并惰性清除过期条目。
-    let b = Breaker::new(0);
-    b.set("expired.example");
-    assert!(!b.open("expired.example"), "过期条目不得判熔断中");
-    assert!(b.lock().is_empty(), "过期条目应被惰性清除");
-    let live = Breaker::new(600);
-    live.set("live.example");
-    assert!(live.open("live.example"));
-    assert!(
-        live.lock().contains_key("live.example"),
-        "活条目应保留在表里"
-    );
-    live.clear("live.example");
-    assert!(!live.open("live.example"));
-}
 
 #[test]
 fn bad_route_row_does_not_wipe_table() {
@@ -369,13 +352,13 @@ fn grouped_routes_format_readable_and_download_classed() {
         "分组格式应能装表"
     );
     assert_eq!(
-        crate::server::upstream::host_class("codeload.github.com"),
-        crate::server::upstream::HostClass::Download,
+        crate::robot::host_class("codeload.github.com"),
+        crate::robot::HostClass::Download,
         "download 分组应落成下载域"
     );
     assert_eq!(
-        crate::server::upstream::host_class("api.github.com"),
-        crate::server::upstream::HostClass::Session,
+        crate::robot::host_class("api.github.com"),
+        crate::robot::HostClass::Session,
         "session 分组落成会话域"
     );
 }
@@ -698,8 +681,8 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
     .unwrap();
     serial_load(&dir, Vec::new(), None);
 
-    let (conn, ip) = serial_dial_skip(
-        DialSkip {
+    let (conn, ip) = crate::robot::serial_dial_skip(
+        crate::robot::DialSkip {
             host: "github.com",
             tls_handshake: false,
             skip_ips: &[],
@@ -721,8 +704,8 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
     );
 
     // 第二次：从驻留记号起步，直接拿 127.0.0.2（不再先撞被拒的那条）。
-    let (conn, ip) = serial_dial_skip(
-        DialSkip {
+    let (conn, ip) = crate::robot::serial_dial_skip(
+        crate::robot::DialSkip {
             host: "github.com",
             tls_handshake: false,
             skip_ips: &[],
@@ -762,26 +745,6 @@ fn seeds_are_new_routes_format() {
         );
     }
     // 路由键与分类来自 seeds.json 的 routes 段，每行合法由 route::tests::route_table_rows_all_valid 钉住。
-}
-
-/// 拨号顺序：游标 IP 优先；其余按实测延迟升序；未测的垫底并保持表序。
-#[test]
-fn dial_order_cursor_first_then_latency_asc() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mk = |ip: &str, latency: u64| route::NodeIp {
-        ip: ip.into(),
-        latency,
-        ech: None,
-    };
-    let circle = vec![
-        mk("1.1.1.1", 0),
-        mk("2.2.2.2", 300),
-        mk("3.3.3.3", 200),
-        mk("4.4.4.4", 100),
-    ];
-    assert_eq!(dial_order(&circle, Some("1.1.1.1")), vec![0, 3, 2, 1]);
-    assert_eq!(dial_order(&circle, None), vec![3, 2, 1, 0]);
-    assert_eq!(dial_order(&circle, Some("3.3.3.3")), vec![2, 3, 1, 0]);
 }
 
 /// 种子/运行表一 IP 一节点；codeload 单独成行，只挂实测能出 zip 的 IP。

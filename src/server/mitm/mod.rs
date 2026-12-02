@@ -327,7 +327,7 @@ async fn stream_passthrough(
             }
         }
         // 缓存腿开流失败必须全新拨号（body 无副本）。
-        match upstream::dial_upstream(host, log).await {
+        match crate::robot::dial_upstream(host, log).await {
             Ok(up) => match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
@@ -406,7 +406,7 @@ fn html_escape(s: &str) -> String {
 
 /// 响应头预算按 host 分类：静态/其他 2s（REQUEST_BUDGET），会话域 4s。
 fn request_budget(host: &str) -> Duration {
-    if upstream::host_class(host) == upstream::HostClass::Session {
+    if crate::robot::host_class(host) == crate::robot::HostClass::Session {
         SESSION_REQUEST_BUDGET
     } else {
         REQUEST_BUDGET
@@ -722,7 +722,7 @@ async fn dns_direct_fetch(
                     continue;
                 }
             };
-            let up = match upstream::h2_from_dialed(host, conn, &ip, log).await {
+            let up = match crate::robot::h2_from_dialed(host, conn, &ip, log).await {
                 Ok(u) => u,
                 Err(e) => {
                     (log)(&format!("[DNS直连] {host} <- {ip} h2 失败({e})"));

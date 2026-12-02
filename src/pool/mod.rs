@@ -1,4 +1,5 @@
-﻿//! 连接池：ips×hosts 二部图为唯一权威；内容域竞速取最速，会话/低频域串发（游标驻留/失败前移），统一走 get_or_build。
+﻿//! 连接池：通道收录/门房分配/闲置焚毁，统一入口 get_or_build；登记处 route.rs 在侧。
+//! 造通道归机器人（src/robot/），本层只存货接申请。
 pub mod edges;
 pub mod probe;
 pub mod route;
@@ -8,7 +9,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 路由表文件名：ips 节点实测数据，手改入口。
@@ -27,11 +28,8 @@ fn seed_db() -> TopoDoc {
 // 手（dial→hands）已搬进机器人文件夹（src/robot/）。
 // 过渡转发：老调用面 pool::dial 照常能用，第三刀拆尾巴；keys（原 doh）无人经此调用，不转发。
 pub use crate::robot::hands as dial;
-pub use dial::{clear_cursors, cursor_note, dial_cooling, note_dead};
-pub(crate) use dial::{claim_dial, clear_dead, dial_candidates, release_dial};
-
-/// 串发全灭冷却 30s：全灭后直接走兜底。
-pub static SERIAL_COOL: Breaker = Breaker::new(30);
+pub use dial::{clear_cursors, cursor_note, note_dead};
+pub(crate) use dial::clear_dead;
 
 /// 测试专用串行锁：路由表/串发表为进程级全局态。
 #[cfg(test)]
@@ -311,209 +309,6 @@ pub(crate) fn install_seed_routes() {
     route::install(nodes, seeds.content);
 }
 
-/// 尝试顺序：游标 IP 优先，其余按延迟升序、未测垫底保持表序；内容域竞速不看。
-fn dial_order(circle: &[route::NodeIp], start_ip: Option<&str>) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..circle.len()).collect();
-    order.sort_by_key(|&i| {
-        let l = circle[i].latency;
-        (if l == 0 { u64::MAX } else { l }, i)
-    });
-    // 游标置顶。
-    if let Some(ip) = start_ip {
-        if let Some(pos) = circle.iter().position(|p| p.ip == ip) {
-            if let Some(at) = order.iter().position(|&j| j == pos) {
-                order.remove(at);
-                order.insert(0, pos);
-            }
-        }
-    }
-    order
-}
-
-/// 串发请求描述：拨哪个 host、怎么拨。
-pub struct DialSkip<'a> {
-    pub host: &'a str,
-    pub tls_handshake: bool,
-    pub skip_ips: &'a [String],
-}
-
-/// 串发日志限速：每 host 每 60s 最多 12 行。
-fn serial_try_allowed(host: &str) -> bool {
-    static Q: LazyLock<Mutex<HashMap<String, (u32, Instant)>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    let mut map = lock(&Q);
-    if map.len() >= 256 {
-        map.clear();
-    }
-    let now = Instant::now();
-    let e = map.entry(host.to_string()).or_insert((0, now));
-    if e.1.elapsed() >= Duration::from_secs(60) {
-        *e = (0, now);
-    }
-    if e.0 >= 12 {
-        return false;
-    }
-    e.0 += 1;
-    true
-}
-
-/// 错误文案截断至 60 字符。
-fn brief_err(msg: &str) -> String {
-    let s = msg.trim();
-    if s.chars().count() <= 60 {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(60).collect::<String>())
-    }
-}
-
-/// 圈式串发：游标起步逐个试，成功驻留/失败前移/全灭冷却 30s；skip_ips 硬排除已占用 IP。
-pub async fn serial_dial_skip(
-    req: DialSkip<'_>,
-    log: Option<&LogFn>,
-) -> Result<(dial::Dialed, String), String> {
-    let DialSkip {
-        host,
-        tls_handshake,
-        skip_ips,
-    } = req;
-    if SERIAL_COOL.open(host) {
-        return Err("串发冷却中(全灭后 30s 内), 快速失败".to_string());
-    }
-    let Some(row) = route::route_for(host) else {
-        return Err(format!("域名不在路由表({host})"));
-    };
-    let key = row.key.clone();
-    // 与 cursor_note 同闸：内容域不记游标，退回串发也不写孤儿游标。
-    let track = !row.content;
-    let mut circle = route::dial_targets(host).unwrap_or_default();
-    let total_candidates = circle.len();
-    if !skip_ips.is_empty() {
-        let filtered: Vec<route::NodeIp> = circle
-            .iter()
-            .filter(|p| !skip_ips.iter().any(|s| s == &p.ip))
-            .cloned()
-            .collect();
-        if !filtered.is_empty() {
-            circle = filtered;
-        }
-    }
-    // 已有通道被 skip 的数量（滤空时保留原表，不计）。
-    let occupied_n = total_candidates - circle.len();
-    if circle.is_empty() {
-        return Err(format!("路由 [{key}] 没有可用候选 IP({host})"));
-    }
-    // 尝试顺序：游标 IP 优先，其余按建连延迟升序、未测垫底。
-    let start_ip = dial::cursor_for(&key);
-    let order = dial_order(&circle, start_ip.as_deref());
-
-    let mut last_err: Option<String> = None;
-    let mut tried = 0usize;
-    let mut dead_skipped = 0usize;
-    let mut claimed_skipped = 0usize;
-    for (oi, &ci) in order.iter().enumerate() {
-        let p = &circle[ci];
-        // 死亡退避：TCP/h2 失败与 TLS 握手超时都记 IP 粒度。
-        if dial_cooling(&p.ip) {
-            dead_skipped += 1;
-            continue;
-        }
-        // TLS 拨号走全局认领（同 IP 至多一条腿）；TCP 隧道腿不认领。
-        if tls_handshake && !claim_dial(&p.ip) {
-            claimed_skipped += 1;
-            continue;
-        }
-        tried += 1;
-        let t0 = Instant::now();
-        // ech 行走双信封拨号（真名锁内层）；TLS 腿才可能触发——纯 TCP 隧道腿照旧。
-        let result = match (&p.ech, tls_handshake) {
-            (Some(ech_name), true) => dial::dial_one_ech(&p.ip, host, ech_name).await,
-            _ => dial::dial_one(&p.ip, tls_handshake).await,
-        };
-        if tls_handshake {
-            release_dial(&p.ip);
-        }
-        let dt = t0.elapsed();
-        // 每次尝试留一行日志（限速）。
-        if let Some(log) = log {
-            if serial_try_allowed(host) {
-                let verdict = match &result {
-                    Ok(_) => "成功".to_string(),
-                    Err(e) => format!("失败({})", brief_err(&e.to_string())),
-                };
-                log(&format!(
-                    "[串发] {host} 试 {} {verdict} {}ms [{tried}/{}]",
-                    p.ip,
-                    dt.as_millis(),
-                    order.len()
-                ));
-            }
-        }
-        match result {
-            Ok(conn) => {
-                // 成功驻留；落盘 settings.last_ip（无变化则 no-op）。
-                if track {
-                    let snap = dial::cursor_commit(&key, &p.ip);
-                    crate::settings::set_last_ips(snap);
-                }
-                return Ok((conn, p.ip.clone()));
-            }
-            Err(e) => {
-                last_err = Some(e.to_string());
-                // 前移到下一候选；物理顺序不动、零写盘（内容域不记）。
-                if track {
-                    let n = order.len();
-                    let next = &circle[order[(oi + 1) % n]];
-                    dial::cursor_advance(&key, &next.ip);
-                }
-                // TCP 失败进死亡退避；TLS 失败只前移。
-                let msg = e.to_string();
-                let tcp_level = msg.starts_with("TCP")
-                    || matches!(
-                        e.kind(),
-                        std::io::ErrorKind::ConnectionRefused
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::ConnectionAborted
-                    );
-                if tcp_level {
-                    note_dead(&p.ip);
-                }
-                // TLS 握手超时 = 节点级死亡退避。
-                let timed_out = e.kind() == std::io::ErrorKind::TimedOut
-                    || msg.contains("超时")
-                    || msg.to_lowercase().contains("timed out");
-                if tls_handshake && !tcp_level && timed_out {
-                    // 握手超时也记 IP 粒度死亡退避。
-                    note_dead(&p.ip);
-                }
-                continue;
-            }
-        }
-    }
-
-    if tried == 0 {
-        // 一条腿都没轮到拨 = 候选全被认领：哨兵让调用方稍候重查池。
-        if claimed_skipped > 0 {
-            return Err(crate::server::upstream::ERR_ALL_CLAIMED.to_string());
-        }
-        return Err(format!(
-            "[{key}] {host} 无可拨候选: 共 {total_candidates} 个, {occupied_n} 个已有通道被跳过, \
-             {dead_skipped} 个死亡冷却"
-        ));
-    }
-    // 绕表全灭：冷却 30s 快速失败（镜像只归下载门，普通流量无镜像兜底）。
-    SERIAL_COOL.set(host);
-    if let Some(log) = log {
-        log(&format!(
-            "[串发] {host} [{key}] 全灭({tried} 试 / {dead_skipped} 冷却中, 累计 {:?}), 冷却 30s 快速失败",
-            last_err.as_deref().unwrap_or("未知")
-        ));
-    }
-    Err(format!(
-        "直连串发全灭: {}",
-        last_err.as_deref().unwrap_or("未知")
-    ))
-}
 
 /* ---------- 通道池统一入口 ---------- */
 
@@ -546,7 +341,6 @@ pub async fn get_or_build(
     host: &str,
     log: &LogFn,
 ) -> Result<(crate::server::upstream::H2Upstream, bool), String> {
-    use crate::server::upstream as chan;
     let Some(targets) = route::dial_targets(host) else {
         return Err(format!("域名不在路由表({host})"));
     };
@@ -584,8 +378,8 @@ pub async fn get_or_build(
         if remain.is_zero() {
             return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s), 走兜底"));
         }
-        match tokio::time::timeout(remain, chan::dial_upstream(host, log)).await {
-            Ok(Err(e)) if e == chan::ERR_ALL_CLAIMED => {
+        match tokio::time::timeout(remain, crate::robot::dial_upstream(host, log)).await {
+            Ok(Err(e)) if e == crate::robot::ERR_ALL_CLAIMED => {
                 // 候选全被别的 host 在拨：松锁，50ms 后重查。
                 drop(_guard);
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -599,57 +393,6 @@ pub async fn get_or_build(
             }
         }
     }
-}
-
-/// 内容域 TCP 竞速（仅 MITM 关隧道用）：并发拨 TCP，首个通的开管；不认领、不错峰、不建池；会话域不进。
-pub async fn tcp_race_connect(host: &str) -> Result<(dial::Dialed, String), String> {
-    if SERIAL_COOL.open(host) {
-        return Err("串发冷却中(全灭后 30s 内), 走兜底".to_string());
-    }
-    let cands = dial_candidates(host);
-    if cands.is_empty() {
-        return Err(format!("{host} 候选 IP 全部在边冷却中, 走兜底"));
-    }
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(dial::Dialed, String), String>>(cands.len());
-    for node in cands {
-        let tx2 = tx.clone();
-        tokio::spawn(async move {
-            match dial::dial_one(&node.ip, false).await {
-                Ok(conn) => {
-                    let _ = tx2.send(Ok((conn, node.ip.clone()))).await;
-                }
-                Err(e) => {
-                    // TCP 失败进死亡退避（同串发判据）。
-                    if msg_is_tcp_dead(&e) {
-                        note_dead(&node.ip);
-                    }
-                    let _ = tx2.send(Err(format!("{} 拨号失败({e})", node.ip))).await;
-                }
-            }
-        });
-    }
-    drop(tx);
-    // 首个通的即胜，其余随 rx drop 自灭。
-    let mut last: Option<String> = None;
-    loop {
-        match rx.recv().await {
-            Some(Ok((conn, ip))) => return Ok((conn, ip)),
-            Some(Err(e)) => last = Some(e),
-            None => {
-                // 全灭冷却 30s（MITM 关模式无镜像豁免，直落系统 DNS）。
-                SERIAL_COOL.set(host);
-                return Err(last.unwrap_or_else(|| format!("{host} TCP 竞速全败")));
-            }
-        }
-    }
-}
-
-/// TCP 层失败判据（同串发）：IP 对谁都死才进死亡退避。
-fn msg_is_tcp_dead(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::ConnectionRefused
-        || e.kind() == std::io::ErrorKind::ConnectionReset
-        || e.kind() == std::io::ErrorKind::ConnectionAborted
-        || e.to_string().starts_with("TCP")
 }
 
 /// 池内挑一条：按占用率取最闲的，不分域名身份。
@@ -673,57 +416,6 @@ pub fn report_failure(up: &crate::server::upstream::H2Upstream, host: &str, fres
 
 // 下载门镜像链已整体挪到 download/mirror.rs：镜像与串发表（IP 通道退避/游标）
 // 无关，mirror::mirror_chain 直接查 settings.json 注册表，不走内存中转。
-
-/// 熔断：按 host 记账，过期惰性清除，硬顶防沉淀。
-pub struct Breaker {
-    ttl_secs: u64,
-    map: std::sync::OnceLock<Mutex<HashMap<String, Instant>>>,
-}
-impl Breaker {
-    pub const fn new(ttl_secs: u64) -> Self {
-        Self {
-            ttl_secs,
-            map: std::sync::OnceLock::new(),
-        }
-    }
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
-        self.map
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-    }
-    pub fn open(&self, host: &str) -> bool {
-        let mut m = self.lock();
-        match m.get(host) {
-            Some(until) if Instant::now() < *until => true,
-            Some(_) => {
-                m.remove(host);
-                false
-            }
-            None => false,
-        }
-    }
-    pub fn set(&self, host: &str) {
-        let mut m = self.lock();
-        const HARD_CAP: usize = 4096;
-        if m.len() >= HARD_CAP {
-            let now = Instant::now();
-            m.retain(|_, until| now < *until);
-            if m.len() >= HARD_CAP {
-                m.clear();
-            }
-        }
-        m.insert(
-            host.to_string(),
-            Instant::now() + Duration::from_secs(self.ttl_secs),
-        );
-    }
-    /// 测试专用清账（下载门熔断已删，正式代码不再用）。
-    #[cfg(test)]
-    pub fn clear(&self, host: &str) {
-        self.lock().remove(host);
-    }
-}
 
 #[cfg(test)]
 #[path = "../tests/pool/dial_tests.rs"]

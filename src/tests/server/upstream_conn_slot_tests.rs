@@ -249,7 +249,8 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
 async fn probe_content_edges() {
     use crate::pool::dial::dial_one;
     use crate::server::protocol::empty_body;
-    use crate::server::upstream::{h2_from_dialed, h2_send};
+    use crate::robot::h2_from_dialed;
+    use crate::server::upstream::h2_send;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -327,7 +328,8 @@ async fn probe_content_edges() {
 async fn probe_new_hosts() {
     use crate::pool::dial::dial_one;
     use crate::server::protocol::empty_body;
-    use crate::server::upstream::{h2_from_dialed, h2_send};
+    use crate::robot::h2_from_dialed;
+    use crate::server::upstream::h2_send;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -402,7 +404,8 @@ async fn probe_new_hosts() {
 async fn probe_cross_sni_reuse() {
     use crate::pool::dial::dial_one;
     use crate::server::protocol::empty_body;
-    use crate::server::upstream::{h2_from_dialed, h2_send};
+    use crate::robot::h2_from_dialed;
+    use crate::server::upstream::h2_send;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -440,7 +443,8 @@ async fn probe_cross_sni_reuse() {
 async fn probe_baseline_actions() {
     use crate::pool::dial::dial_one;
     use crate::server::protocol::empty_body;
-    use crate::server::upstream::{h2_from_dialed, h2_send};
+    use crate::robot::h2_from_dialed;
+    use crate::server::upstream::h2_send;
     use std::sync::Arc;
     use std::time::Duration;
 

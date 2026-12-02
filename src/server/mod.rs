@@ -444,14 +444,14 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
     if port == 443 && pool::route::is_managed(host) {
         // 按类分流：内容域/下载域 TCP 竞速；会话域串发+游标。
         return match if matches!(
-            crate::server::upstream::host_class(host),
-            crate::server::upstream::HostClass::Content
-                | crate::server::upstream::HostClass::Download
+            crate::robot::host_class(host),
+            crate::robot::HostClass::Content
+                | crate::robot::HostClass::Download
         ) {
-            pool::tcp_race_connect(host).await
+            crate::robot::tcp_race_connect(host).await
         } else {
-            pool::serial_dial_skip(
-                pool::DialSkip {
+            crate::robot::serial_dial_skip(
+                crate::robot::DialSkip {
                     host,
                     tls_handshake: false,
                     skip_ips: &[],

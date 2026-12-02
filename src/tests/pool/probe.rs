@@ -1,5 +1,6 @@
 use super::*;
-use crate::pool::{dial_cooling, serial_load};
+use crate::pool::serial_load;
+use crate::robot::hands::dial_cooling;
 use std::sync::Arc;
 
 // 路由表未装载：测速目标为空 → 立即返回且防重入标志复位（不拨号、无网络）。

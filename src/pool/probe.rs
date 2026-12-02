@@ -3,7 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use super::{clear_cursors, clear_dead, dial, msg_is_tcp_dead, note_dead, route};
+use super::{clear_cursors, clear_dead, dial, note_dead, route};
+use crate::robot::msg_is_tcp_dead;
 use crate::util::{lock, LogFn};
 
 pub static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
