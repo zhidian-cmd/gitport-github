@@ -84,7 +84,7 @@ async fn fetch_full(
         .header("user-agent", upstream::BROWSER_UA)
         .header("accept-encoding", "br")
         .header("range", &format!("bytes=0-{}", SEGMENT_BYTES - 1));
-    for cond in ["if-none-match", "if-modified-since"] {
+    for cond in ["if-none-match", "if-modified-since", "referer"] {
         if let Some(v) = req.headers().get(cond) {
             builder = builder.header(cond, v.clone());
         }
