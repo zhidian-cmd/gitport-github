@@ -1,5 +1,5 @@
-//! 总机：URL 级分诊单点；下载四类→download 门，其余→直连+DNS 备用；mitm_http 只管缓冲与善后。
-use super::{dns_direct_fetch, download, gh_defuse, get_direct, mitm_unavailable, UpstreamInfo};
+//! 总机：URL 级分诊单点；下载四类→download 门，其余→直连；mitm_http 只管缓冲与善后。
+use super::{download, gh_defuse, get_direct, mitm_unavailable, UpstreamInfo};
 use super::super::protocol::BoxBody;
 use crate::util::LogFn;
 use bytes::Bytes;
@@ -34,18 +34,11 @@ pub(super) async fn dispatch(
         Ok(r) => r,
         Err(e) => {
             (log)(&format!("[MITM] {host}{path} 上游失败: {e}"));
-            if is_simple {
-                match dns_direct_fetch(log, out_body, host, info, replay).await {
-                    Ok(r) => return Ok((r, "dns")),
-                    Err(de) => {
-                        (log)(&format!("[MITM] {host}{path} DNS 备用直连也失败({de})"));
-                    }
-                }
-            }
+            // 受管域全在表内，系统 DNS 解不出新信息还可能给污染 IP——不问 DNS，直接兜底页。
             return Err(mitm_unavailable(
                 req,
                 host,
-                "直连与 DNS 备用均不可用, 疑似封锁窗口期, 代理正在按表自动重试。",
+                "直连不可用, 疑似封锁窗口期, 代理正在按表自动重试。",
             ));
         }
     };

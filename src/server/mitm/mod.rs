@@ -474,7 +474,8 @@ fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Dura
     }
 }
 
-/// 直连腿：发请求与记账；失败换一条重试一次，再败交上层走 DNS 备用直连。
+/// 直连腿：发请求与记账。重试名额按通道算：复用失败给一次重试，新通道首流失败
+/// 再给一次（失败 IP 已被记账暂缓，串发自动换下一个候选）；三个通道都败才认输。
 pub(super) async fn get_direct(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,
@@ -486,6 +487,7 @@ pub(super) async fn get_direct(
     let budget = request_budget(host);
     let (mut up, mut fresh) = pool::get_or_build(host, log).await?;
     let mut retried = false;
+    let mut fresh_retried = false;
     loop {
         match stream_on(&up, out, body, budget).await {
             Ok((resp, ms)) => {
@@ -520,7 +522,7 @@ pub(super) async fn get_direct(
                 return Ok(meter_body(log, host, &ip, resp));
             }
             Err(e) => {
-                // 通道失败：摘通道+记账，换一条重试一次。
+                // 通道失败：摘通道+记账（新通道失败顺带暂缓该 IP，游标前移）。
                 pool::report_failure(&up, host, fresh);
                 if fresh {
                     (log)(&format!(
@@ -530,11 +532,17 @@ pub(super) async fn get_direct(
                 } else {
                     note_reuse_failure(log, host, &up.ip, &e, budget);
                 }
-                if retried {
+                // 名额按通道算：复用失败烧 retried，新通道失败烧 fresh_retried。
+                let quota_left = if fresh { !fresh_retried } else { !retried };
+                if !quota_left {
                     return Err(e);
                 }
-                retried = true;
-                    (up, fresh) = pool::get_or_build(host, log).await?;
+                if fresh {
+                    fresh_retried = true;
+                } else {
+                    retried = true;
+                }
+                (up, fresh) = pool::get_or_build(host, log).await?;
             }
         }
     }
@@ -691,70 +699,6 @@ code{{font-family:Consolas,monospace;color:#3fb950}}a{{color:#3fb950;text-decora
         .body(protocol::full_body(Bytes::from(html)))
         .unwrap()
 }
-/// 按系统解析真名 SNI 直拨（池表漂移自愈）；仅 GET/HEAD，成功入缓存。
-async fn dns_direct_fetch(
-    log: &LogFn,
-    out: &hyper::Request<BoxBody>,
-    host: &str,
-    info: &UpstreamInfo,
-    body: &Option<Bytes>,
-) -> Result<hyper::Response<BoxBody>, String> {
-    // 地址保险：拒环回/私网，不带会话头直拨本机 443。
-    let addrs = crate::robot::hands::resolve(host, 443)
-        .await
-        .map_err(|e| e.to_string())?;
-    (log)(&format!(
-        "[DNS直连] {host} 系统解析 {} 个候选, 真名 SNI 逐个尝试",
-        addrs.len()
-    ));
-    // 预算按 host 三类算，循环外算一次。
-    let budget = request_budget(host);
-    for addr in addrs.iter().take(4) {
-        let ip = addr.ip().to_string();
-        // 已有通道直接用（一 IP 一通道）。
-        let up = if let Some(up) = crate::pool::ledger::cached_h2_in(std::slice::from_ref(&ip)) {
-            up
-        } else {
-            let conn = match crate::robot::hands::dial_one(&ip, true).await {
-                Ok(c) => c,
-                Err(e) => {
-                    (log)(&format!("[DNS直连] {host} <- {ip} 拨号失败({e})"));
-                    continue;
-                }
-            };
-            let up = match crate::robot::h2_from_dialed(host, conn, &ip, log).await {
-                Ok(u) => u,
-                Err(e) => {
-                    (log)(&format!("[DNS直连] {host} <- {ip} h2 失败({e})"));
-                    continue;
-                }
-            };
-            // 拨完立刻入库。
-            crate::pool::ledger::store_h2(&ip, up)
-        };
-        match stream_on(&up, out, body, budget).await {
-            Ok((resp, ms)) => {
-                *info.lock().unwrap() = ip.clone();
-                (log)(&format!(
-                    "[DNS直连] {host}{} 新连接 {ip}, 成功({ms}ms)",
-                    path_of(out.uri())
-                ));
-                return Ok(resp);
-            }
-            Err(e) => {
-                crate::pool::ledger::drop_h2(&ip);
-                (log)(&format!(
-                    "[DNS直连] {host} <- {ip} 请求失败({e}), 换下个解析 IP"
-                ));
-            }
-        }
-    }
-    Err(format!(
-        "{host} 系统 DNS 直连腿全灭({} 个候选)",
-        addrs.len().min(4)
-    ))
-}
-
 #[cfg(test)]
 #[path = "../../tests/server/mitm/mod.rs"]
 mod tests;
