@@ -181,7 +181,7 @@ async fn miss_dead_upstream_releases_waiters() {
     let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = dead.local_addr().unwrap().port();
     drop(dead);
-    crate::pool::dial::set_dial_port(port);
+    crate::robot::hands::set_dial_port(port);
 
     let url = "https://github.githubassets.com/miss-33334444.js";
     let req = hyper::Request::builder()
@@ -210,7 +210,7 @@ async fn miss_dead_upstream_releases_waiters() {
             .contains_key(url),
         "拉取结束后登记表必须清空该 URL"
     );
-    crate::pool::dial::set_dial_port(0); // 复位，别影响别的测试
+    crate::robot::hands::set_dial_port(0); // 复位，别影响别的测试
     let _ = std::fs::remove_dir_all(&dir);
 }
 

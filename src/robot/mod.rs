@@ -6,7 +6,7 @@ pub mod keys;
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use crate::pool::{route, BUILD_WAIT_SECS};
-use crate::server::upstream::{self, H2Upstream};
+use crate::pool::ledger::{self as ledger, H2Upstream};
 use crate::settings;
 use crate::util::{lock, LogFn};
 use hands::Dialed;
@@ -379,7 +379,7 @@ pub async fn h2_from_dialed(
     ip: &str,
     log: &LogFn,
 ) -> Result<H2Upstream, String> {
-    use upstream::NEXT_ID;
+    use ledger::NEXT_ID;
     // h2 窗口顶到 2^31−1（默认 64KB 太窄）：仅是在途额度、不预分配内存，背压靠 release_capacity，连接级须一次给足。
     let h2_window = i32::MAX as u32; // 2147483647 = h2 MAX_WINDOW_SIZE，三个 builder 的 assert 均通过
     let mut cb = h2::client::Builder::new();
@@ -405,7 +405,7 @@ pub async fn h2_from_dialed(
     let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let close = Arc::new(tokio::sync::Notify::new());
     // 连接交给自己的任务管：帧收发、闲置焚毁、断开自摘。
-    upstream::spawn_conn_driver(upstream::ConnDriver {
+    ledger::spawn_conn_driver(ledger::ConnDriver {
         ip: ip.to_string(),
         id,
         conn,
@@ -460,7 +460,7 @@ pub(crate) async fn h2_dial(
         })?;
     let h2_ms = t_h2.elapsed().as_millis();
     // 先入库再交付：调用方拿到池里那条；别人已建好则丢弃自己拨的。
-    let up = upstream::store_h2(&ip, up);
+    let up = ledger::store_h2(&ip, up);
     // 分段计时落一行（拨号 vs h2 握手）。
     (log)(&format!(
         "[上游] {host} <- {ip} (无SNI直连, h2, 拨{dial_ms}ms+握手{h2_ms}ms)"
@@ -566,7 +566,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
                 "[建连] {host} 竞速首胜: {}(拨{}ms)",
                 leg.ip, leg.dial_ms
             ));
-            Ok(upstream::store_h2(&leg.ip, leg.up))
+            Ok(ledger::store_h2(&leg.ip, leg.up))
         }
         None => {
             if attempted == 0 {
@@ -575,7 +575,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
             }
             // 全灭兜底：池内现成通道骑走（他人刚建好的）。
             for ip in &started {
-                if let Some(up) = upstream::pooled_normal(ip) {
+                if let Some(up) = ledger::pooled_normal(ip) {
                     (log)(&format!("[建连] {host} 竞速全败, 骑池内现成 {ip}"));
                     return Ok(up);
                 }

@@ -1,5 +1,4 @@
 //! 状态行：每 30s 摊开池内通道的占用状态，只打最近有活动的 host。
-use crate::server::upstream;
 use crate::util::LogFn;
 use std::time::Duration;
 
@@ -16,7 +15,7 @@ pub fn start_ticker(log: LogFn) {
 }
 
 fn emit(log: &LogFn) {
-    let channels = upstream::channels_snapshot();
+    let channels = crate::pool::ledger::channels_snapshot();
     for (host, chans) in channels {
         if chans.is_empty() {
             continue;

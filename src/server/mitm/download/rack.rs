@@ -11,7 +11,7 @@
 //!     少算多少。机器人（拨号打手）保持无状态——给什么 IP 拨什么，库存与
 //!     上限是本架自己的账。
 
-use crate::pool::dial;
+use crate::robot::hands as dial;
 use crate::server::upstream::{self, H1Upstream};
 use crate::util::{lock, LogFn};
 use std::collections::HashMap;

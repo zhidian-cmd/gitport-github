@@ -1,6 +1,7 @@
 ﻿//! 连接池：通道收录/门房分配/闲置焚毁，统一入口 get_or_build；登记处 route.rs 在侧。
 //! 造通道归机器人（src/robot/），本层只存货接申请。
 pub mod edges;
+pub mod ledger;
 pub mod probe;
 pub mod route;
 
@@ -25,11 +26,10 @@ fn seed_db() -> TopoDoc {
     doc
 }
 
-// 手（dial→hands）已搬进机器人文件夹（src/robot/）。
-// 过渡转发：老调用面 pool::dial 照常能用，第三刀拆尾巴；keys（原 doh）无人经此调用，不转发。
-pub use crate::robot::hands as dial;
-pub use dial::{clear_cursors, cursor_note, note_dead};
-pub(crate) use dial::clear_dead;
+// 手（dial→hands）已搬进机器人文件夹（src/robot/）：握手执行器、认领簿、游标。
+// 钥匙铺 keys（原 doh）同搬。调用面各自直连 crate::robot::hands。
+pub use crate::robot::hands::{clear_cursors, cursor_note, note_dead};
+pub(crate) use crate::robot::hands::clear_dead;
 
 /// 测试专用串行锁：路由表/串发表为进程级全局态。
 #[cfg(test)]
@@ -256,7 +256,7 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     }
     let need_write = !healthy || dropped > 0;
     route::install(nodes, doc.content);
-    dial::serial_install(&last_ip);
+    crate::robot::hands::serial_install(&last_ip);
     // 只有读不到/内容坏才写盘；健康启动一个字节都不动。
     if need_write {
         write_routes_file(&path);
@@ -340,7 +340,7 @@ fn build_lock(host: &str) -> Arc<tokio::sync::Mutex<()>> {
 pub async fn get_or_build(
     host: &str,
     log: &LogFn,
-) -> Result<(crate::server::upstream::H2Upstream, bool), String> {
+) -> Result<(crate::pool::ledger::H2Upstream, bool), String> {
     let Some(targets) = route::dial_targets(host) else {
         return Err(format!("域名不在路由表({host})"));
     };
@@ -396,14 +396,14 @@ pub async fn get_or_build(
 }
 
 /// 池内挑一条：按占用率取最闲的，不分域名身份。
-fn pick_channel(ips: &[String]) -> Option<crate::server::upstream::H2Upstream> {
-    crate::server::upstream::cached_h2_in(ips)
+fn pick_channel(ips: &[String]) -> Option<crate::pool::ledger::H2Upstream> {
+    crate::pool::ledger::cached_h2_in(ips)
 }
 
 /// 失败上报：摘通道+记账；新拨游标前移+罚边冷却，骑来的旧通道只摘不罚。
-pub fn report_failure(up: &crate::server::upstream::H2Upstream, host: &str, fresh: bool) {
-    use crate::server::upstream as chan;
-    chan::drop_h2_id(&up.ip, up.id);
+pub fn report_failure(up: &crate::pool::ledger::H2Upstream, host: &str, fresh: bool) {
+    use crate::pool::ledger;
+    ledger::drop_h2_id(&up.ip, up.id);
     if !fresh {
         return;
     }

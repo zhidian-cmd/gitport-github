@@ -11,7 +11,8 @@
 //!     爬坡等价（差 ≤400ms）的通道视为同档，窗内按来源均衡发放——每个来源
 //!     提供的通道都被轮到，不闷头耗死一家；
 //!   · 待机：交付后存货保留，门随时加单（切尾/救援/新分片），存货空才补拨。
-use crate::pool::dial::{self, Dialed};
+use crate::robot::hands as dial;
+use crate::robot::hands::Dialed;
 use crate::server::upstream;
 use crate::server::protocol::{self, BoxBody};
 use crate::server::upstream::{stream_on_h1, BROWSER_UA as MIRROR_UA, H1Upstream};

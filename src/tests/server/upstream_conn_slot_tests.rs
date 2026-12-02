@@ -1,4 +1,13 @@
 use super::*;
+use crate::pool::ledger::{
+    cached_h2_in, conn_pool, drop_h2_id, spawn_conn_driver, store_h2, ConnDriver, H2Upstream,
+    NEXT_ID,
+};
+use crate::pool::ledger::now_secs;
+use crate::server::protocol::empty_body;
+use crate::server::upstream::h2_send;
+use crate::util::lock;
+use std::sync::atomic::AtomicU32;
 
 /// 造合法 H2Upstream：本机 duplex 对拉 h2 握手，无真网。
 async fn mk_up(ip: &str) -> H2Upstream {
@@ -247,7 +256,7 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
 #[tokio::test]
 #[ignore]
 async fn probe_content_edges() {
-    use crate::pool::dial::dial_one;
+    use crate::robot::hands::dial_one;
     use crate::server::protocol::empty_body;
     use crate::robot::h2_from_dialed;
     use crate::server::upstream::h2_send;
@@ -326,7 +335,7 @@ async fn probe_content_edges() {
 #[tokio::test]
 #[ignore]
 async fn probe_new_hosts() {
-    use crate::pool::dial::dial_one;
+    use crate::robot::hands::dial_one;
     use crate::server::protocol::empty_body;
     use crate::robot::h2_from_dialed;
     use crate::server::upstream::h2_send;
@@ -402,7 +411,7 @@ async fn probe_new_hosts() {
 #[tokio::test]
 #[ignore]
 async fn probe_cross_sni_reuse() {
-    use crate::pool::dial::dial_one;
+    use crate::robot::hands::dial_one;
     use crate::server::protocol::empty_body;
     use crate::robot::h2_from_dialed;
     use crate::server::upstream::h2_send;
@@ -441,7 +450,7 @@ async fn probe_cross_sni_reuse() {
 #[tokio::test]
 #[ignore]
 async fn probe_baseline_actions() {
-    use crate::pool::dial::dial_one;
+    use crate::robot::hands::dial_one;
     use crate::server::protocol::empty_body;
     use crate::robot::h2_from_dialed;
     use crate::server::upstream::h2_send;
@@ -649,7 +658,7 @@ async fn report_failure_moves_cursor_before_blacklisting() {
     let up = mk_up(&head).await;
     crate::pool::report_failure(&up, "github.com", true);
     assert_eq!(
-        crate::pool::dial::cursor_of(&key).as_deref(),
+        crate::robot::hands::cursor_of(&key).as_deref(),
         Some(next.as_str()),
         "失败后游标应挪到下一候选（顺序反了会停在原候选）"
     );

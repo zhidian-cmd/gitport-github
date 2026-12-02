@@ -2,7 +2,6 @@
 use super::{get_direct, PeekRaw, UpstreamInfo};
 use crate::pool;
 use crate::server::protocol::BoxBody;
-use crate::server::upstream;
 use crate::util::{lock, LogFn};
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -142,7 +141,7 @@ pub(super) async fn gh_defuse(
         if let Some(row) = pool::route::route_for(host) {
             pool::edges::mark_risk(&ip, &row.key);
         }
-        upstream::drop_h2(&ip);
+        crate::pool::ledger::drop_h2(&ip);
         // 垫底后下一轮串发跳过该 IP。
         tried += 1;
         // 垫底+拔连接须在判定前；seen 仅用于日志 IP 链。

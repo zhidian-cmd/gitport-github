@@ -7,7 +7,8 @@ pub mod upstream;
 
 use crate::certgen::Authority;
 use crate::config::{self, HEAD_TIMEOUT_SECS};
-use crate::pool::{self, dial::Dialed};
+use crate::pool;
+use crate::robot::hands::Dialed;
 use crate::util::LogFn;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -465,7 +466,7 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
         };
     }
     // 表外 / 非 443：系统 DNS 来源（统一解析入口，带内网保险）。
-    let addrs = pool::dial::resolve(host, port)
+    let addrs = crate::robot::hands::resolve(host, port)
         .await
         .map_err(|e| e.to_string())?;
     let tcp = tokio::time::timeout(

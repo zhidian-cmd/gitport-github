@@ -41,7 +41,7 @@ async fn plain_http_post_body_forwarded_intact() {
     // 假上游：读满 头 + Content-Length 体，校验体原样、头无混入，然后回 200。
     let up_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up_port = up_ln.local_addr().unwrap().port();
-    crate::pool::dial::set_dial_port(up_port);
+    crate::robot::hands::set_dial_port(up_port);
     let up_task = tokio::spawn(async move {
         let (mut sock, _) = up_ln.accept().await.unwrap();
         let mut raw: Vec<u8> = Vec::new();
@@ -140,7 +140,7 @@ async fn plain_http_post_body_forwarded_intact() {
         String::from_utf8_lossy(&resp)
     );
 
-    crate::pool::dial::set_dial_port(0); // 复位，别影响别的测试
+    crate::robot::hands::set_dial_port(0); // 复位，别影响别的测试
     up_task.await.unwrap();
     ctx.cancel();
     let _ = serve_task.await;
@@ -245,13 +245,13 @@ fn bogon_filter_blocks_loopback_and_private_ranges() {
         "fd00::9",
         "ff02::1",
     ] {
-        assert!(crate::pool::dial::bogon_addr(p(bad)), "{bad} 必须判为保留地址");
+        assert!(crate::robot::hands::bogon_addr(p(bad)), "{bad} 必须判为保留地址");
     }
     // v4-mapped 内网地址折回 v4 判，不因 v6 形状漏过。
-    assert!(crate::pool::dial::bogon_addr(p("::ffff:127.0.0.1")));
-    assert!(crate::pool::dial::bogon_addr(p("::ffff:10.0.0.5")));
+    assert!(crate::robot::hands::bogon_addr(p("::ffff:127.0.0.1")));
+    assert!(crate::robot::hands::bogon_addr(p("::ffff:10.0.0.5")));
     for ok in ["140.82.121.3", "185.199.110.133", "2606:50c0:8000::153"] {
-        assert!(!crate::pool::dial::bogon_addr(p(ok)), "{ok} 是合法 GitHub 边缘地址");
+        assert!(!crate::robot::hands::bogon_addr(p(ok)), "{ok} 是合法 GitHub 边缘地址");
     }
 }
 
@@ -274,7 +274,7 @@ fn bogon_filter_blocks_cgnat_and_reserved_ranges() {
         "2002:0a00:0001::1",           // 6to4 内嵌 10.0.0.1
         "2001:0:808:808:0:0:80ff:fffe", // Teredo 客户端内嵌 127.0.0.1
     ] {
-        assert!(crate::pool::dial::bogon_addr(p(bad)), "{bad} 必须判为内网/保留地址");
+        assert!(crate::robot::hands::bogon_addr(p(bad)), "{bad} 必须判为内网/保留地址");
     }
     for ok in [
         "8.8.8.8",
@@ -282,7 +282,7 @@ fn bogon_filter_blocks_cgnat_and_reserved_ranges() {
         "185.199.110.133",
         "2606:50c0:8000::153",
     ] {
-        assert!(!crate::pool::dial::bogon_addr(p(ok)), "{ok} 是合法公网地址");
+        assert!(!crate::robot::hands::bogon_addr(p(ok)), "{ok} 是合法公网地址");
     }
 }
 

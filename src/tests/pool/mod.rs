@@ -387,7 +387,7 @@ fn cursor_park_is_memory_only_and_freezes_order() {
         "游标驻留零写盘"
     );
     assert_eq!(
-        crate::pool::dial::cursor_of(&key).as_deref(),
+        crate::robot::hands::cursor_of(&key).as_deref(),
         Some(target.as_str()),
         "游标应驻留 target"
     );
@@ -577,14 +577,14 @@ fn cursor_advance_on_failure_then_park_on_success() {
     // 失败:记号前移到圈中下一候选
     cursor_note("github.com", &head, false);
     assert_eq!(
-        crate::pool::dial::cursor_of(&key).as_deref(),
+        crate::robot::hands::cursor_of(&key).as_deref(),
         Some(next.as_str()),
         "失败后记号应前移到下一候选"
     );
 
     // 成功:记号驻留;表序全程未变
     cursor_note("github.com", &next, true);
-    assert_eq!(crate::pool::dial::cursor_of(&key).as_deref(), Some(next.as_str()));
+    assert_eq!(crate::robot::hands::cursor_of(&key).as_deref(), Some(next.as_str()));
     let now = target_ips("github.com");
     assert!(
         now.iter().zip(base.iter()).all(|(a, b)| a == b),
@@ -624,7 +624,7 @@ fn content_host_success_never_parks_cursor_but_clears_edges() {
     edges::mark_reject(&ip, &key);
     cursor_note(host, &ip, true);
     assert_eq!(
-        crate::pool::dial::cursor_of(&key),
+        crate::robot::hands::cursor_of(&key),
         None,
         "内容域成功不该落游标(竞速选路无人读)"
     );
@@ -665,7 +665,7 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         return;
     };
     let port = ln.local_addr().unwrap().port();
-    dial::set_dial_port(port);
+    crate::robot::hands::set_dial_port(port);
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
     std::fs::write(
@@ -694,12 +694,12 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
     drop(conn);
     assert_eq!(ip, "127.0.0.2", "被拒的候选应垫底, 活着的那条胜出");
     assert_eq!(
-        crate::pool::dial::cursor_of("github.com").as_deref(),
+        crate::robot::hands::cursor_of("github.com").as_deref(),
         Some("127.0.0.2"),
         "成功必须驻留记号(下次从它起步)"
     );
     assert!(
-        crate::pool::dial::dial_cooling("127.0.0.1"),
+        crate::robot::hands::dial_cooling("127.0.0.1"),
         "TCP 层失败应进死亡退避表"
     );
 
@@ -716,7 +716,7 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
     .expect("驻留后应直接命中");
     drop(conn);
     assert_eq!(ip, "127.0.0.2");
-    dial::set_dial_port(0); // 复位，别影响别的测试
+    crate::robot::hands::set_dial_port(0); // 复位，别影响别的测试
 }
 
 /// 种子表为二部图格式，新装直接可用。

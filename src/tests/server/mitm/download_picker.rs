@@ -57,7 +57,7 @@ fn mirror_request_strips_identity_and_hop_by_hop() {
 async fn mirror_h2_body_probe() {
     let mut tls = None;
     for attempt in 1..=3 {
-        match crate::pool::dial::dial_tls_simple("gh-proxy.org").await {
+        match crate::robot::hands::dial_tls_simple("gh-proxy.org").await {
             Ok(t) => {
                 tls = Some(t);
                 break;

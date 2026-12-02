@@ -316,12 +316,12 @@ async fn stream_passthrough(
         .map(|t| t.ip)
         .collect::<Vec<_>>();
     let (fut, send, guard, up) = 'conn: {
-        let cached = upstream::cached_h2_in(&ips);
+        let cached = crate::pool::ledger::cached_h2_in(&ips);
         if let Some(up) = cached {
             match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    upstream::drop_h2_id(&up.ip, up.id);
+                    crate::pool::ledger::drop_h2_id(&up.ip, up.id);
                     (log)(&format!("[流式] {host}{path} 缓存连接失效({e}), 新拨重试"));
                 }
             }
@@ -331,7 +331,7 @@ async fn stream_passthrough(
             Ok(up) => match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    upstream::drop_h2_id(&up.ip, up.id);
+                    crate::pool::ledger::drop_h2_id(&up.ip, up.id);
                     (log)(&format!("[流式] {host}{path} 新拨连接握手即死({e})"));
                 }
             },
@@ -496,7 +496,7 @@ pub(super) async fn get_direct(
                     if let Some(row) = pool::route::route_for(host) {
                         pool::edges::mark_reject(&ip, &row.key);
                     }
-                    upstream::drop_h2_id(&ip, id);
+                    crate::pool::ledger::drop_h2_id(&ip, id);
                     (log)(&format!(
                         "[MITM] {host} <- {ip} 被拒(421), 该 IP 冷却 4 小时, 换下一个"
                     ));
@@ -700,7 +700,7 @@ async fn dns_direct_fetch(
     body: &Option<Bytes>,
 ) -> Result<hyper::Response<BoxBody>, String> {
     // 地址保险：拒环回/私网，不带会话头直拨本机 443。
-    let addrs = crate::pool::dial::resolve(host, 443)
+    let addrs = crate::robot::hands::resolve(host, 443)
         .await
         .map_err(|e| e.to_string())?;
     (log)(&format!(
@@ -712,10 +712,10 @@ async fn dns_direct_fetch(
     for addr in addrs.iter().take(4) {
         let ip = addr.ip().to_string();
         // 已有通道直接用（一 IP 一通道）。
-        let up = if let Some(up) = upstream::cached_h2_in(std::slice::from_ref(&ip)) {
+        let up = if let Some(up) = crate::pool::ledger::cached_h2_in(std::slice::from_ref(&ip)) {
             up
         } else {
-            let conn = match pool::dial::dial_one(&ip, true).await {
+            let conn = match crate::robot::hands::dial_one(&ip, true).await {
                 Ok(c) => c,
                 Err(e) => {
                     (log)(&format!("[DNS直连] {host} <- {ip} 拨号失败({e})"));
@@ -730,7 +730,7 @@ async fn dns_direct_fetch(
                 }
             };
             // 拨完立刻入库。
-            upstream::store_h2(&ip, up)
+            crate::pool::ledger::store_h2(&ip, up)
         };
         match stream_on(&up, out, body, budget).await {
             Ok((resp, ms)) => {
@@ -742,7 +742,7 @@ async fn dns_direct_fetch(
                 return Ok(resp);
             }
             Err(e) => {
-                upstream::drop_h2(&ip);
+                crate::pool::ledger::drop_h2(&ip);
                 (log)(&format!(
                     "[DNS直连] {host} <- {ip} 请求失败({e}), 换下个解析 IP"
                 ));

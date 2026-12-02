@@ -265,7 +265,7 @@ fn plain_502() -> axum::response::Response<BoxBody> {
 
 /// 单段拉取：失败重试一次，两拨皆败放弃本段（整批随之放弃）。
 async fn pull_range_h2(
-    up: &upstream::H2Upstream,
+    up: &crate::pool::ledger::H2Upstream,
     url: &str,
     a: u64,
     b: u64,
@@ -290,7 +290,7 @@ async fn pull_range_h2(
 /// 在 h2 通道上拉 [a,b] 并做全套一致性校验（与初片同一请求口径：AE 锚定同
 /// 一种压缩表示，段才拼得拢）。
 async fn pull_on_h2(
-    up: &upstream::H2Upstream,
+    up: &crate::pool::ledger::H2Upstream,
     url: &str,
     a: u64,
     b: u64,
