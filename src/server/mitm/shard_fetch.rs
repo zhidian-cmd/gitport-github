@@ -67,6 +67,12 @@ async fn fetch_full(
     req: &hyper::Request<Incoming>,
 ) -> Result<axum::response::Response<BoxBody>, String> {
     let name = url.rsplit('/').next().unwrap_or(url);
+    // 防盗链域（如 pximg）每次请求都验 Referer——初片与续段都得带。
+    let referer = req
+        .headers()
+        .get("referer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     // ① 通道：池子现款，有就给、没有现场建。
     let (up, _fresh) = crate::pool::get_or_build(
         url.replacen("https://", "", 1)
@@ -144,7 +150,16 @@ async fn fetch_full(
             let end = (offset + remaining.div_ceil(strands)).min(total) - 1;
             let (a, b) = (offset, end);
             offset = end + 1;
-            futs.push(pull_range_h2(&up, url, a, b, total, enc.as_deref(), log));
+            futs.push(pull_range_h2(
+                &up,
+                url,
+                a,
+                b,
+                total,
+                enc.as_deref(),
+                referer.as_deref(),
+                log,
+            ));
         }
         for r in futures_util::future::join_all(futs).await {
             match r {
@@ -256,6 +271,7 @@ async fn pull_range_h2(
     b: u64,
     total: u64,
     anchor_enc: Option<&str>,
+    referer: Option<&str>,
     log: &LogFn,
 ) -> Result<(u64, Vec<u8>), String> {
     let mut why = String::new();
@@ -263,7 +279,7 @@ async fn pull_range_h2(
         if attempt > 0 {
             (log)(&format!("[分片] 段{a}-{b} 首拨失败({why}), 重试一次"));
         }
-        match pull_on_h2(up, url, a, b, total, anchor_enc).await {
+        match pull_on_h2(up, url, a, b, total, anchor_enc, referer).await {
             Ok(data) => return Ok((a, data)),
             Err(e) => why = e,
         }
@@ -280,13 +296,18 @@ async fn pull_on_h2(
     b: u64,
     total: u64,
     anchor_enc: Option<&str>,
+    referer: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let req = hyper::Request::builder()
+    let mut builder = hyper::Request::builder()
         .uri(url)
         .header("accept", "*/*")
         .header("user-agent", upstream::BROWSER_UA)
         .header("accept-encoding", "br")
-        .header("range", &format!("bytes={a}-{b}"))
+        .header("range", &format!("bytes={a}-{b}"));
+    if let Some(r) = referer {
+        builder = builder.header("referer", r);
+    }
+    let req = builder
         .body(protocol::empty_body())
         .map_err(|e| format!("请求构造失败({e})"))?;
     let resp = tokio::time::timeout(

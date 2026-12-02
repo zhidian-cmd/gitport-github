@@ -282,6 +282,6 @@
     }
   ],
   "routes": {
-    "content": ["*.githubusercontent.com", "githubassets.com"]
+    "content": ["*.githubusercontent.com", "githubassets.com", "*.pximg.net"]
   }
 }

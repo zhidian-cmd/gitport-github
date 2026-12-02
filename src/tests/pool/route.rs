@@ -19,7 +19,10 @@ fn route_table_rows_all_valid() {
     let keys = super::super::seed_db().content;
     let rows: Vec<RouteRow> = keys.iter().filter_map(|k| RouteRow::new(k, true).ok()).collect();
     assert_eq!(rows.len(), keys.len(), "种子 content 名单有写坏的");
-    assert_eq!(keys, ["*.githubusercontent.com", "githubassets.com"]);
+    assert_eq!(
+        keys,
+        ["*.githubusercontent.com", "githubassets.com", "*.pximg.net"]
+    );
 }
 
 /// 多条命中取最长键：api.github.com 压过 github.com 父域兜底。
