@@ -1,6 +1,6 @@
-//! 页面缓存：首页骨架落盘 7 天（keep/，键无会话号）；数据与整页 HTML 走内存 15 分钟（带身份标签）；githubassets 按 URL 落盘回放。
+//! 页面缓存：首页骨架落盘 7 天（keep/，键无会话号）；数据与整页 HTML 走内存 15 分钟（带身份标签）。
 //! 闸门页/限流降级页拒存；仓库页零转换直出（防旧 JS 配新数据白屏）。
-use super::{asset_store, BoxBody};
+use super::BoxBody;
 use crate::server::protocol::{self, Incoming};
 use crate::server::upstream;
 use crate::util::{lock, LogFn};
@@ -79,12 +79,6 @@ enum CacheMsg {
         key: String,
         bytes: Bytes,
         status: u16,
-        hdrs: Vec<Vec<String>>,
-    },
-    /// githubassets 资产入库（管家线程落盘）。
-    SaveAsset {
-        url: String,
-        bytes: Bytes,
         hdrs: Vec<Vec<String>>,
     },
     /// 写操作后标过期 keep 快照（SWR）。
@@ -314,10 +308,7 @@ pub(super) async fn cache_put(
     host: &str,
     resp: axum::response::Response<BoxBody>,
 ) -> axum::response::Response<BoxBody> {
-    // ① 资产库：githubassets 白名单条目入库。
-    if host == asset_store::ASSET_HOST {
-        return collect_asset(log, req, resp).await;
-    }
+    // ① 页面缓存准入（原资产库分支已随资产库退役移除）。
     if !cache_eligible(req, host) {
         return resp;
     }
@@ -483,11 +474,6 @@ fn worker_loop(log: LogFn, rx: mpsc::Receiver<CacheTask>) {
                 } => {
                     if let Err(e) = persist_page_entry_blocking(dir, &key, &bytes, status, &hdrs) {
                         (log)(&format!("[缓存] 后台写盘失败({e})，{key} 本次不缓存"));
-                    }
-                }
-                CacheMsg::SaveAsset { url, bytes, hdrs } => {
-                    if let Err(e) = asset_store::persist_blocking(dir, &url, &bytes, &hdrs) {
-                        (log)(&format!("[资产] 后台写盘失败({e})，{url} 本次不入库"));
                     }
                 }
                 CacheMsg::Invalidate { host, path } => {
@@ -1155,75 +1141,6 @@ async fn collect_and_submit_keep(
                 .unwrap()
         }
     }
-}
-
-// ---------- 资产库入库（githubassets → 本地回放；强绑定入口在 asset_store::serve_or_fetch） ----------
-
-/// 资产入库分支：白名单 200 体投管家保存。
-async fn collect_asset<B>(
-    log: &LogFn,
-    req: &hyper::Request<B>,
-    resp: axum::response::Response<BoxBody>,
-) -> axum::response::Response<BoxBody> {
-    let url = asset_store::asset_request_url(req, asset_store::ASSET_HOST);
-    let name = asset_store::asset_dbg_name(&url).to_string();
-    let (mut parts, body) = resp.into_parts();
-    if parts.status != StatusCode::OK {
-        return hyper::Response::from_parts(parts, body);
-    }
-    let ct = parts
-        .headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    // 嗅探读走的前几帧要拼回，否则入库半帧。
-    let mut peek: Vec<u8> = Vec::new();
-    if let Some(p) = parts.extensions.remove::<super::PeekRaw>() {
-        for b in p.0 {
-            peek.extend_from_slice(&b);
-        }
-    }
-    let collected = match http_body_util::BodyExt::collect(body).await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
-            return hyper::Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(protocol::full_body(Bytes::from_static(b"asset collect failed")))
-                .unwrap();
-        }
-    };
-    let bytes = if peek.is_empty() {
-        collected
-    } else {
-        let mut full = Vec::with_capacity(peek.len() + collected.len());
-        full.extend_from_slice(&peek);
-        full.extend_from_slice(&collected);
-        Bytes::from(full)
-    };
-    if asset_store::storable(parts.status, &ct) {
-        let cache_hdrs: Vec<Vec<String>> = parts
-            .headers
-            .iter()
-            .filter(|(k, _)| !k.as_str().eq_ignore_ascii_case("set-cookie"))
-            .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
-            .collect();
-        if worker_send(
-            CacheMsg::SaveAsset {
-                url: url.clone(),
-                bytes: bytes.clone(), // Bytes 浅克隆，跨线程零拷贝
-                hdrs: cache_hdrs,
-            },
-            log,
-        ) && super::quiet::first_time("assetnew", &name)
-        {
-            (log)(&format!(
-                "[资产] 入库 {name} ({})",
-                fmt_size(bytes.len())
-            ));
-        }
-    }
-    hyper::Response::from_parts(parts, protocol::full_body(bytes))
 }
 
 /// keep 条目改标过期：mtime 拨到保质期外；set_times 无需额外状态。

@@ -12,7 +12,6 @@ use hyper_util::rt::TokioExecutor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
- mod asset_store;
  mod defuse;
 pub(crate) mod download;
 mod entry;
@@ -148,15 +147,6 @@ async fn mitm_http(
     }
 
     let info = UpstreamInfo::default();
-    // githubassets 资产只问资产库（命中回放/miss 独立拉取）；失败 None 回落 switchboard。
-    if host == asset_store::ASSET_HOST
-        && req.method() == Method::GET
-        && !req.headers().contains_key("range")
-    {
-        if let Some(resp) = asset_store::serve_or_fetch(&log, &req, &host).await {
-            return write_upstream(&log, resp, "asset", &info, &host, &path_of(req.uri()));
-        }
-    }
     // 页面缓存命中秒回；不加 SWR/ETag 验证。
     if let Some(cached) = page_cache::cache_take(&log, &req, &host) {
         return write_upstream(&log, cached, "cache", &info, &host, &path_of(req.uri()));
