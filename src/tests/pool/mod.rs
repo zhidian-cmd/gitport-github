@@ -495,7 +495,6 @@ fn fresh_install_mirror_lands_in_all_chains() {
         "user-images.githubusercontent.com",
         "private-user-images.githubusercontent.com",
         "media.githubusercontent.com",
-        "camo.githubusercontent.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
     ] {
@@ -508,6 +507,10 @@ fn fresh_install_mirror_lands_in_all_chains() {
     assert!(
         download_picker::mirror_chain("raw.githubusercontent.com").is_empty(),
         "raw 普通流量无镜像概念, 不得灌链"
+    );
+    assert!(
+        download_picker::mirror_chain("camo.githubusercontent.com").is_empty(),
+        "camo 已划归分片拉取器, 不再是门内链域"
     );
     // 清场：正规路径删除，注册表恢复空。
     apply_worker_mirrors(Vec::new()).ok();

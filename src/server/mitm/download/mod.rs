@@ -55,14 +55,13 @@ fn gates() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
 
 /// 下载域清单（硬编码，与资产域/缓存判定同风格：行为与 URL 形状强绑定，
 /// 不住路由表）。与 seeds.json 原 download 段一致。
-pub(crate) const DOWNLOAD_HOSTS: [&str; 7] = [
+pub(crate) const DOWNLOAD_HOSTS: [&str; 6] = [
     "codeload.github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "user-images.githubusercontent.com",
     "private-user-images.githubusercontent.com",
     "media.githubusercontent.com",
-    "camo.githubusercontent.com",
 ];
 
 /// host 是否下载域（host 级判定；github.com 的 /releases/download 路径判定

@@ -29,7 +29,6 @@ const CHAIN_HOSTS: &[&str] = &[
     "user-images.githubusercontent.com",
     "private-user-images.githubusercontent.com",
     "media.githubusercontent.com",
-    "camo.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "objects.githubusercontent.com",
 ];

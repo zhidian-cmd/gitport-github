@@ -299,7 +299,6 @@ fn mirror_chain_filters_enabled_and_gates_hosts() {
     for h in [
         "release-assets.githubusercontent.com",
         "media.githubusercontent.com",
-        "camo.githubusercontent.com",
         "objects.githubusercontent.com",
     ] {
         assert_eq!(

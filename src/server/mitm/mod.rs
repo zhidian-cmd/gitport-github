@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
  mod defuse;
+mod shard_fetch;
 pub(crate) mod download;
 mod entry;
  mod page_cache;
@@ -147,6 +148,16 @@ async fn mitm_http(
     }
 
     let info = UpstreamInfo::default();
+    // 媒体分片接管（模块→下载门→总机直连判序第一环）：资产/图片/视频
+    // 全走分片拉取器；带 Range 的浏览器请求（视频 seek）不接管。
+    let full_path = path_of(req.uri());
+    if req.method() == Method::GET
+        && !req.headers().contains_key("range")
+        && shard_fetch::takes(&host, &full_path)
+    {
+        let resp = shard_fetch::serve(&log, &req, &host).await;
+        return write_upstream(&log, resp, "shard", &info, &host, &full_path);
+    }
     // 页面缓存命中秒回；不加 SWR/ETag 验证。
     if let Some(cached) = page_cache::cache_take(&log, &req, &host) {
         return write_upstream(&log, cached, "cache", &info, &host, &path_of(req.uri()));
