@@ -3,9 +3,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use super::{clear_cursors, clear_dead, note_dead, route};
-use crate::robot::hands as dial;
-use crate::robot::msg_is_tcp_dead;
+use super::hands::{self as dial, clear_cursors, clear_dead, note_dead};
+use super::msg_is_tcp_dead;
+use crate::pool::route;
 use crate::util::{lock, LogFn};
 
 pub static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -103,5 +103,5 @@ fn save_results() {
 }
 
 #[cfg(test)]
-#[path = "../tests/pool/probe.rs"]
+#[path = "../tests/robot/probe.rs"]
 mod tests;

@@ -26,9 +26,9 @@ fn probe_begin_guard_roundtrip() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     assert!(probe_begin(), "首次应获得执行权");
     assert!(!probe_begin(), "进行中再取应失败（防重入）");
-    drop(crate::pool::probe::ProbeGuard);
+    drop(crate::robot::probe::ProbeGuard);
     assert!(probe_begin(), "释放后应可再次获得");
-    drop(crate::pool::probe::ProbeGuard);
+    drop(crate::robot::probe::ProbeGuard);
 }
 
 // 死亡退避清除：note_dead 进表后 clear_dead 移除，dial_cooling 由 true 翻 false。

@@ -2,7 +2,7 @@
 use crate::certgen::Authority;
 use crate::config;
 use crate::logger::Logger;
-use crate::{pool, settings};
+use crate::{pool, robot, settings};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -268,14 +268,14 @@ async fn api_status(State(st): State<Arc<App>>) -> Response {
 
 async fn api_probe_status() -> Response {
     write_json(&serde_json::json!({
-        "running": pool::probe::PROBE_RUNNING.load(std::sync::atomic::Ordering::SeqCst),
-        "report": pool::probe::probe_report(),
+        "running": robot::probe::PROBE_RUNNING.load(std::sync::atomic::Ordering::SeqCst),
+        "report": robot::probe::probe_report(),
     }))
 }
 
 async fn api_probe(State(st): State<Arc<App>>) -> Response {
     let log = st.log_fn();
-    if !pool::probe::probe_begin() {
+    if !robot::probe::probe_begin() {
         return (
             [
                 ("content-type", "text/plain; charset=utf-8"),
@@ -287,9 +287,9 @@ async fn api_probe(State(st): State<Arc<App>>) -> Response {
     }
     tokio::spawn(async move {
         // 护栏：panic/提前返回也复位"进行中"标志。
-        let _done = pool::probe::ProbeGuard;
-        let report = pool::probe::probe_serial_domains(&log).await;
-        pool::probe::set_probe_report(Some(report));
+        let _done = robot::probe::ProbeGuard;
+        let report = robot::probe::probe_serial_domains(&log).await;
+        robot::probe::set_probe_report(Some(report));
     });
     (
         [

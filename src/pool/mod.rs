@@ -2,7 +2,6 @@
 //! 造通道归机器人（src/robot/），本层只存货接申请。
 pub mod edges;
 pub mod ledger;
-pub mod probe;
 pub mod route;
 
 use crate::util::{lock, LogFn};
@@ -28,8 +27,7 @@ fn seed_db() -> TopoDoc {
 
 // 手（dial→hands）已搬进机器人文件夹（src/robot/）：握手执行器、认领簿、游标。
 // 钥匙铺 keys（原 doh）同搬。调用面各自直连 crate::robot::hands。
-pub use crate::robot::hands::{clear_cursors, cursor_note, note_dead};
-pub(crate) use crate::robot::hands::clear_dead;
+pub use crate::robot::hands::cursor_note;
 
 /// 测试专用串行锁：路由表/串发表为进程级全局态。
 #[cfg(test)]
