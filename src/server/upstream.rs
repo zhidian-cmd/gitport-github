@@ -268,7 +268,7 @@ fn conn_probe_state(ip: &str, id: u64) -> (u64, u32, bool) {
     }
 }
 
-/// 一条连接 = 一个任务：持续 poll conn，关闭信号或闲置 10s 即焚；断开日志只给会话域。
+/// 一条连接 = 一个任务：持续 poll conn，关闭信号或闲置 20s 即焚；断开日志只给会话域。
 struct ConnDriver<T> {
     ip: String,
     id: u64,
@@ -310,7 +310,7 @@ where
                 Step::ConnEnd => break 'keep "对端关闭",
                 Step::Close => break 'keep "主动关闭",
                 Step::Sweep => {
-                    // 溢出在途归零即焚，普通通道闲置 10s 即焚（在途非零不算闲置）。
+                    // 溢出在途归零即焚，普通通道闲置 20s 即焚（在途非零不算闲置）。
                     let (idle, inflight, overflow) = conn_probe_state(&ip, id);
                     if overflow && inflight == 0 {
                         break 'keep "溢出通道用毕回收";

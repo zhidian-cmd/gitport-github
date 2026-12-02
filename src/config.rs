@@ -34,8 +34,8 @@ pub const H2_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 /// h1.1 握手限时：同 h2 语义，防对端装死。
 pub const H1_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 
-/// 闲置（无在途流）超 10s 即焚通道；无探活机制。
-pub const CONN_IDLE_RETIRE_SECS: u64 = 10;
+/// 闲置（无在途流）超 20s 即焚通道；无探活机制。
+pub const CONN_IDLE_RETIRE_SECS: u64 = 20;
 /// CONNECT 隧道首字节看门狗 8s：黑洞时代理先判死并垫底。
 pub const TUNNEL_FIRST_BYTE_TIMEOUT_SECS: u64 = 8;
 /// 透明隧道总时长上限 3600s（兜僵死连接）。
