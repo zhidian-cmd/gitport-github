@@ -97,34 +97,6 @@ async fn one_ip_one_channel() {
     let _ = lock(conn_pool()).remove(ip);
 }
 
-/// 竞速排名：按拨号耗时升序。
-#[tokio::test]
-async fn race_ranks_by_dial_ms() {
-    let legs = vec![
-        RaceLeg {
-            ip: "c".into(),
-            dial_ms: 500,
-            up: mk_up("9.9.9.33").await,
-            pooled: false,
-        },
-        RaceLeg {
-            ip: "a".into(),
-            dial_ms: 100,
-            up: mk_up("9.9.9.31").await,
-            pooled: false,
-        },
-        RaceLeg {
-            ip: "b".into(),
-            dial_ms: 300,
-            up: mk_up("9.9.9.32").await,
-            pooled: false,
-        },
-    ];
-    let ranked = rank_legs(legs);
-    let order: Vec<&str> = ranked.iter().map(|l| l.ip.as_str()).collect();
-    assert_eq!(order, vec!["a", "b", "c"], "按拨号耗时升序");
-}
-
 /// 内容域同 IP 只准一条：第二条当场作废、返回池里现成那条；要多通道换 IP 另起。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]

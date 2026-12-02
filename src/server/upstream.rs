@@ -439,13 +439,7 @@ pub(crate) struct RaceLeg {
     pooled: bool,
 }
 
-/// 竞速排名按拨号耗时升序；传输快慢由真实请求记账兜底。
-pub(crate) fn rank_legs(mut legs: Vec<RaceLeg>) -> Vec<RaceLeg> {
-    legs.sort_by_key(|l| l.dial_ms);
-    legs
-}
-
-/// 内容域竞速：全部候选 IP 一 IP 一腿并发拨，取最快一条入池，其余当场关闭。
+/// 内容域竞速：全部候选 IP 一 IP 一腿原地并发，首胜即收，其余当场斩杀。
 const RACE_WINDOW_SECS: u64 = 8;
 
 async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
@@ -454,26 +448,27 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
         // 候选不足两条：退回单腿串发。
         return h2_dial(host, log, &[]).await;
     }
-    (log)(&format!("[建连] {host} {} 路竞速(错峰 50ms)", cands.len()));
-    // 参赛名单快照：收尾并集排名据此认领池内现成通道。
-    let raced: Vec<String> = cands.iter().map(|t| t.ip.clone()).collect();
+    (log)(&format!(
+        "[建连] {host} {} 路竞速(原地并发, 首胜即收)",
+        cands.len()
+    ));
+    // 认领上移父级：认上的 IP 才出生，任务内不碰认领——斩任务不漏锁。
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<RaceLeg, String>>(cands.len());
-    for (li, node) in cands.into_iter().enumerate() {
+    let mut started: Vec<String> = Vec::new();
+    let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    for node in cands {
+        if !pool::claim_dial(&node.ip) {
+            continue; // 同 IP 别的腿在拨，本腿不出场。
+        }
+        started.push(node.ip.clone());
         let host2 = host.to_string();
         let log2 = log.clone();
         let tx2 = tx.clone();
-        tokio::spawn(async move {
-            // 错峰起跑 50ms。
-            tokio::time::sleep(Duration::from_millis(li as u64 * 50)).await;
-            // 全局认领：同 IP 别的腿在拨则本腿不出场（attempted 不计）。
-            if !pool::claim_dial(&node.ip) {
-                return;
-            }
+        handles.push(tokio::spawn(async move {
             let t0 = Instant::now();
             let conn = match pool::dial::dial_one(&node.ip, true).await {
                 Ok(c) => c,
                 Err(e) => {
-                    pool::release_dial(&node.ip);
                     let _ = tx2.send(Err(format!("{} 拨号失败({e})", node.ip))).await;
                     return;
                 }
@@ -482,14 +477,11 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
             let up = match h2_from_dialed(&host2, conn, &node.ip, &log2).await {
                 Ok(u) => u,
                 Err(e) => {
-                    pool::release_dial(&node.ip);
                     pool::note_dead(&node.ip);
                     let _ = tx2.send(Err(format!("{} h2 失败({e})", node.ip))).await;
                     return;
                 }
             };
-            // 拨完即释放认领；入库/关闭由收尾裁决。
-            pool::release_dial(&node.ip);
             let _ = tx2
                 .send(Ok(RaceLeg {
                     ip: node.ip.clone(),
@@ -498,52 +490,30 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
                     pooled: false,
                 }))
                 .await;
-        });
+        }));
     }
     drop(tx);
-    // 收腿：窗口到用手上排名，不等磨蹭腿；每条消息 = 一次真实尝试。
+    // 首胜即收：首个成功腿当场交付，不等排名陪跑。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(RACE_WINDOW_SECS);
-    let mut got: Vec<RaceLeg> = Vec::new();
+    let mut winner: Option<RaceLeg> = None;
     let mut last: Option<String> = None;
     let mut attempted = 0usize;
-    loop {
+    while winner.is_none() {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(Ok(leg))) => {
-                attempted += 1;
-                got.push(leg);
-            }
+            Ok(Some(Ok(leg))) => winner = Some(leg),
             Ok(Some(Err(e))) => {
                 attempted += 1;
                 last = Some(e);
             }
-            Ok(None) => break,
-            Err(_) => break,
+            Ok(None) => break, // 全部腿报完（全灭或无人参赛）
+            Err(_) => break,   // 窗到点
         }
     }
-    // 并集排名：池内现成通道也参赛，耗时读延迟表；同 IP 以自己腿为准。
-    for ip in &raced {
-        if got.iter().any(|l| &l.ip == ip) {
-            continue;
-        }
-        if let Some(up) = pooled_normal(ip) {
-            let ms = { let v = pool::route::latency_of(ip); if v == 0 { u64::MAX } else { v } };
-            got.push(RaceLeg {
-                ip: ip.clone(),
-                dial_ms: ms,
-                up,
-                pooled: true,
-            });
-        }
+    // 斩杀在途任务：输家死在握手半途，通道压根不生成；认领父级统一释放。
+    for h in &handles {
+        h.abort();
     }
-    if got.is_empty() {
-        if attempted == 0 {
-            // 一条都没轮到拨 = 候选全被认领：哨兵让调用方稍候重查池。
-            return Err(ERR_ALL_CLAIMED.to_string());
-        }
-        // 真失败：照旧报错，冷却表已记账。
-        return Err(last.unwrap_or_else(|| format!("{host} 竞速全败")));
-    }
-    // 迟到腿后台收尸：未选中的连接必须关。
+    // 迟到腿后台收尸：斩令前一刻送达的成品腿当场关闭，绝不入池。
     tokio::spawn(async move {
         while let Some(r) = rx.recv().await {
             if let Ok(leg) = r {
@@ -551,41 +521,33 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
             }
         }
     });
-    let mut ranked = rank_legs(got);
-    // 按拨号耗时取最快一条，落败腿关闭。
-    let keep = ranked.len().min(1);
-    let winners: Vec<RaceLeg> = ranked.drain(..keep).collect();
-    // 落败腿：自己的主动关闭不入池；池内的不动。
-    for leg in ranked {
-        if !leg.pooled {
-            leg.up.close.notify_one();
-        }
+    for ip in &started {
+        pool::release_dial(ip);
     }
-    // 入池前先留排名摘要。
-    let summary: Vec<String> = winners
-        .iter()
-        .map(|l| {
-            if l.pooled {
-                format!("池·{}({}ms)", l.ip, l.dial_ms)
-            } else {
-                format!("{}(拨{}ms)", l.ip, l.dial_ms)
+    match winner {
+        Some(leg) => {
+            (log)(&format!(
+                "[建连] {host} 竞速首胜: {}(拨{}ms)",
+                leg.ip, leg.dial_ms
+            ));
+            Ok(store_h2(&leg.ip, leg.up))
+        }
+        None => {
+            if attempted == 0 {
+                // 一条都没轮到拨 = 候选全被认领：哨兵让调用方稍候重查池。
+                return Err(ERR_ALL_CLAIMED.to_string());
             }
-        })
-        .collect();
-    let mut kept: Vec<H2Upstream> = Vec::new();
-    for leg in winners.into_iter() {
-        if leg.pooled {
-            // 现成通道已在池里，直接交付不重复入库。
-            kept.push(leg.up);
-        } else {
-            kept.push(store_h2(&leg.ip, leg.up));
+            // 全灭兜底：池内现成通道骑走（他人刚建好的）。
+            for ip in &started {
+                if let Some(up) = pooled_normal(ip) {
+                    (log)(&format!("[建连] {host} 竞速全败, 骑池内现成 {ip}"));
+                    return Ok(up);
+                }
+            }
+            // 真失败：照旧报错，冷却表已记账。
+            Err(last.unwrap_or_else(|| format!("{host} 竞速全败")))
         }
     }
-    (log)(&format!(
-        "[建连] {host} 竞速取最速: {}",
-        summary.join(" / ")
-    ));
-    Ok(kept.remove(0))
 }
 
 /// 串发建连（会话域/低频域恒单腿）：全局认领保证同 IP 同时只一条腿；只建新的不查池。

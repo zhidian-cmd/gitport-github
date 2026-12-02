@@ -320,17 +320,6 @@ pub fn probe_targets() -> Vec<NodeIp> {
     out
 }
 
-/// 该 IP 的实测拨号毫秒；未测 = 0。
-pub(crate) fn latency_of(ip: &str) -> u64 {
-    let topo = match lock(&TABLE).as_ref() {
-        Some(t) => t.clone(),
-        None => return 0,
-    };
-    node_index_by_ip(&topo, ip)
-        .map(|i| topo.nodes[i].latency.load(Ordering::Relaxed))
-        .unwrap_or(0)
-}
-
 /// 受管（会进代理、有路由行）的域名？
 pub fn is_managed(host: &str) -> bool {
     route_for(host).is_some()

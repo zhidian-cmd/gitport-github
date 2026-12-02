@@ -203,9 +203,16 @@ fn latency_note_and_sink_semantics() {
     .unwrap()], super::super::seed_db().content);
     set_latency("9.9.9.9", 800);
     set_latency("9.9.9.9", 200);
-    assert_eq!(latency_of("9.9.9.9"), 200, "测速直写：后一次覆盖前一次");
+    let lat = |ip: &str| {
+        probe_targets()
+            .iter()
+            .find(|t| t.ip == ip)
+            .map(|t| t.latency)
+            .unwrap_or(0)
+    };
+    assert_eq!(lat("9.9.9.9"), 200, "测速直写：后一次覆盖前一次");
     set_latency("8.8.8.8", 0);
-    assert_eq!(latency_of("8.8.8.8"), 0, "表外 IP no-op 不炸");
+    assert_eq!(lat("8.8.8.8"), 0, "表外 IP no-op 不炸");
     install(vec![], Vec::new()); // 清场
 }
 
