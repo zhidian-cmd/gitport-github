@@ -430,13 +430,12 @@ fn single_channel_reason(class: HostClass) -> String {
     }
 }
 
-/// 竞速腿带实测 dial_ms；池内现成通道也参赛（pooled=true、耗时读延迟表）。
+/// 竞速腿带实测 dial_ms，胜者当场交付并收录池子。
 #[derive(Clone)]
 pub(crate) struct RaceLeg {
     pub ip: String,
     pub dial_ms: u64,
     up: H2Upstream,
-    pooled: bool,
 }
 
 /// 内容域竞速：全部候选 IP 一 IP 一腿原地并发，首胜即收，其余当场斩杀。
@@ -487,7 +486,6 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
                     ip: node.ip.clone(),
                     dial_ms,
                     up,
-                    pooled: false,
                 }))
                 .await;
         }));
