@@ -202,3 +202,41 @@ fn clone_with_range_overrides_range_only() {
     assert_eq!(probe.uri(), out.uri());
     drop(out);
 }
+
+/// 阶段二钉子 6：Range 分类——0-/X- 开放、A-B 有界、无 Range 整拉、多段/畸形不认。
+#[test]
+fn entry_kind_classifies_three_ways() {
+    assert_eq!(classify_entry(None), EntryKind::Whole, "无 Range = 浏览器整拉");
+    assert_eq!(classify_entry(Some("bytes=0-")), EntryKind::Open);
+    assert_eq!(classify_entry(Some("bytes=1024-")), EntryKind::Open);
+    assert_eq!(classify_entry(Some("bytes=0-262143")), EntryKind::Bounded);
+    assert_eq!(classify_entry(Some("bytes=512-1023")), EntryKind::Bounded);
+    // 多段/畸形不认，按整拉兜底。
+    assert_eq!(classify_entry(Some("bytes=0-99,200-299")), EntryKind::Whole);
+    assert_eq!(classify_entry(Some("bytes=-500")), EntryKind::Whole);
+    assert_eq!(classify_entry(Some("bytes=abc-def")), EntryKind::Whole);
+    assert_eq!(classify_entry(Some("garbage")), EntryKind::Whole);
+}
+
+/// 阶段二钉子 7：初片探大小——Content-Range 抄出总大小（现取现用，不进备忘）。
+#[test]
+fn total_parsed_from_content_range() {
+    let total = parse_content_range("bytes 0-262143/1048576").and_then(|(_, _, t)| t);
+    assert_eq!(total, Some(1048576), "总大小从响应头现取");
+    // 后缀区间也认（bytes */T）。
+    let total2 = parse_content_range("bytes */2048").and_then(|(_, _, t)| t);
+    assert_eq!(total2, Some(2048));
+    // 畸形给 None，不 panic。
+    assert!(parse_content_range("nonsense").is_none());
+}
+
+/// 阶段二钉子 9：门槛分流——≤512KB 直通、>512KB 标记派活（阶段二暂直通）。
+#[test]
+fn route_threshold_splits_at_512kb() {
+    assert_eq!(route_for(None), Route::Straight, "未探明走直通");
+    assert_eq!(route_for(Some(0)), Route::Straight);
+    assert_eq!(route_for(Some(512 * 1024)), Route::Straight, "门槛边界含等于");
+    assert_eq!(route_for(Some(512 * 1024 - 1)), Route::Straight);
+    assert_eq!(route_for(Some(512 * 1024 + 1)), Route::Dispatch, "超门槛标记派活");
+    assert_eq!(route_for(Some(10 * 1024 * 1024)), Route::Dispatch);
+}

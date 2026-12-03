@@ -441,6 +441,40 @@ pub async fn dial_h1_named(host: &str, tcp_ms: u64, tls_ms: u64) -> std::io::Res
     Ok(tls)
 }
 
+/// 按 IP 拨 + SNI 指定域名（镜像解析缓存专用）：TCP 直连给定 IP，TLS 握手
+/// 带 SNI=镜像域名（CF 多租户靠它选站点）、ALPN 只报 http/1.1，证书不校验、
+/// 票据按域名复用。域名解析交给调用方（缓存 10 分钟锁同 IP），本原语只认 IP。
+pub async fn dial_h1_at_ip(
+    ip: &str,
+    sni: &str,
+    tcp_ms: u64,
+    tls_ms: u64,
+) -> std::io::Result<BoringTls> {
+    let mut ssl = client_ssl()?;
+    ssl.set_hostname(sni)
+        .map_err(|e| io_err(format!("SNI 设置失败: {e}")))?;
+    ssl.set_alpn_protos(b"\x08http/1.1")
+        .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
+    apply_cached_session(&mut ssl, sni);
+    let addr = format!("{ip}:{}", dial_port());
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(tcp_ms),
+        TcpStream::connect(&addr),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "按 IP 拨号超时"))??;
+    let _ = tcp.set_nodelay(true);
+    let tls = tls_handshake(ssl, tcp, "镜像 ", tls_ms).await?;
+    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
+    if !proto.is_empty() && proto != b"http/1.1" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("上游未协商出 http/1.1(得到 {:?})", String::from_utf8_lossy(proto)),
+        ));
+    }
+    Ok(tls)
+}
+
 // ---------- 公共拨号簿记：游标 / 死亡退避 / 拨号认领 / 候选表 ----------
 // 原居 mod.rs（池子）。纯拨号语义不属池子：h2 机器人与 download 的 h1.1
 // 通道架共用同一份状态——一台 IP 死了大家都看得见，一条游标大家都跟着走。

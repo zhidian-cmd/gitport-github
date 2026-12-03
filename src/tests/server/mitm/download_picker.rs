@@ -315,3 +315,38 @@ fn mirror_chain_filters_enabled_and_gates_hosts() {
     );
     crate::settings::save_worker_mirrors(Vec::new());
 }
+
+/// 阶段二钉子 5：镜像解析缓存——10 分钟内锁同 IP，过期后重新解析。
+#[test]
+fn mirror_dns_cache_pins_ip_until_expiry() {
+    let host = "cache-test.example.invalid";
+    // 清掉可能的历史项。
+    mirror_dns().lock().unwrap().remove(host);
+    assert!(dns_cached(host).is_none(), "初始无缓存");
+
+    // 插一条当前时刻的解析结果。
+    mirror_dns()
+        .lock()
+        .unwrap()
+        .insert(host.to_string(), ("5.6.7.8".to_string(), std::time::Instant::now()));
+    assert_eq!(dns_cached(host).as_deref(), Some("5.6.7.8"), "10 分钟内锁同 IP");
+    assert_eq!(dns_cached(host).as_deref(), Some("5.6.7.8"), "再查仍同 IP（不串味）");
+
+    // 把时刻挪到 11 分钟前：视为过期，不再命中。
+    {
+        let mut g = mirror_dns().lock().unwrap();
+        g.insert(
+            host.to_string(),
+            ("5.6.7.8".to_string(), std::time::Instant::now() - Duration::from_secs(660)),
+        );
+    }
+    assert!(dns_cached(host).is_none(), "过期后须重新解析");
+
+    // 另一个域名不受影响（按域名分键）。
+    mirror_dns()
+        .lock()
+        .unwrap()
+        .insert("other.example.invalid".to_string(), ("9.9.9.9".to_string(), std::time::Instant::now()));
+    assert_eq!(dns_cached("other.example.invalid").as_deref(), Some("9.9.9.9"));
+    mirror_dns().lock().unwrap().clear();
+}

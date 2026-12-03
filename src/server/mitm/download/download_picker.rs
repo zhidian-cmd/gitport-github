@@ -20,10 +20,46 @@ use crate::server::upstream::{stream_on_h1, BROWSER_UA as MIRROR_UA};
 use crate::util::LogFn;
 use http_body_util::BodyExt;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(crate) use super::rack::Channel;
 use super::rack;
+
+/// 镜像解析缓存：域名 → (锁定 IP, 到期时刻)。系统 DNS 每次可能给不同 IP，
+/// 同列通道 10 分钟内锁同一台服务器，速度账才不串味（与钥匙铺缓存同思路）。
+/// 只缓存镜像域名（直连走表内 IP 游标，不进这里）。
+const MIRROR_DNS_TTL: Duration = Duration::from_secs(600);
+fn mirror_dns() -> &'static Mutex<HashMap<String, (String, Instant)>> {
+    static M: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 查缓存；命中且未过期返回锁定的 IP。纯逻辑便于测试。
+fn dns_cached(host: &str) -> Option<String> {
+    let g = mirror_dns().lock().unwrap();
+    match g.get(host) {
+        Some((ip, at)) if at.elapsed() < MIRROR_DNS_TTL => Some(ip.clone()),
+        _ => None,
+    }
+}
+
+/// 解析一次并存缓存：从系统 DNS 结果里取第一个 IPv4，锁 10 分钟。
+/// 返回锁定的 IP；解析失败交 None（腿交空）。
+async fn dns_resolve_and_pin(host: &str) -> Option<String> {
+    let addrs = dial::resolve(host, 443).await.ok()?;
+    let ip = addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())?
+        .ip()
+        .to_string();
+    let mut g = mirror_dns().lock().unwrap();
+    g.retain(|_, (_, at)| at.elapsed() < MIRROR_DNS_TTL);
+    g.insert(host.to_string(), (ip.clone(), Instant::now()));
+    Some(ip)
+}
 
 
 /// 下载门镜像链归属域：媒体 CDN 四域 + release 资产两域。
@@ -424,11 +460,23 @@ async fn mirror_h1_channel(
         .trim_start_matches("http://")
         .to_string();
     let r = async {
-        // 镜像腿必须带 SNI（CF 多租户缺 SNI 直接拒 ClientHello）。
+        // 镜像腿必须带 SNI（CF 多租户缺 SNI 直接拒 ClientHello）。按缓存 IP 拨：
+        // 命中就锁同一台服务器；没命中解析一次存 10 分钟再拨——速度账不串味。
         let t0 = Instant::now();
-        let tls = dial::dial_h1_named(&bare, crate::config::TCP_CONNECT_TIMEOUT_MS, crate::config::TLS_HANDSHAKE_TIMEOUT_MS)
-            .await
-            .map_err(|e| format!("{m} h1.1 拨号失败: {e}"))?;
+        let ip = match dns_cached(&bare) {
+            Some(ip) => ip,
+            None => dns_resolve_and_pin(&bare)
+                .await
+                .ok_or_else(|| format!("{m} 系统 DNS 解析全灭"))?,
+        };
+        let tls = dial::dial_h1_at_ip(
+            &ip,
+            &bare,
+            crate::config::TCP_CONNECT_TIMEOUT_MS,
+            crate::config::TLS_HANDSHAKE_TIMEOUT_MS,
+        )
+        .await
+        .map_err(|e| format!("{m} 按缓存 IP {ip} 拨号失败: {e}"))?;
         let up = upstream::h1_from_dialed(&bare, Dialed::Tls(tls)).await?;
         // 镜像通道由架统一发号、带出生爬坡；拨成后由调用方入架（rally/topup）。
         Ok::<Channel, String>(rack::new_channel(Some(m), bare, up, Some(t0.elapsed())))

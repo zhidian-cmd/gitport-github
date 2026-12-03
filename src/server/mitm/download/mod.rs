@@ -47,6 +47,47 @@ const RESCUE_MAX_ATTEMPTS: u32 = 3;
 /// 救援续传请求预算：含响应头（通道来自存货秒领或快拨，拨号另计）。
 const RESCUE_HEAD_BUDGET: Duration = Duration::from_secs(6);
 
+// ── 入口三分判定（阶段二先建判定层，三路暂都走直通；阶段三接派活循环）──
+/// 初片大小：浏览器无 Range 进门时用它探总大小，兼 1 号片。
+/// 阶段二先定值，阶段三派活循环接下载流时启用（初片 256KB 兼 1 号片）。
+#[allow(dead_code)]
+const PROBE_SEGMENT: u64 = 256 * 1024;
+/// 小文件门槛：总大小 ≤512KB 整条直通，不进派活。
+const STRAIGHT_THRESHOLD: u64 = 512 * 1024;
+
+/// Range 进门分三路：开放（0-/X- 探测或整拉）、有界（A-B 真实片）、
+/// 无 Range（浏览器整拉）；多段/畸形不认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    Open,    // 开放区间：固定直连直通
+    Bounded, // 有界区间：IDM 真实片
+    Whole,   // 无 Range：浏览器整拉
+}
+fn classify_entry(range: Option<&str>) -> EntryKind {
+    let Some(v) = range else { return EntryKind::Whole };
+    match parse_range(v) {
+        // 有起点有终点 = 有界真实片；有起点无终点 = 开放（探测/整拉）。
+        Some((_, Some(_))) => EntryKind::Bounded,
+        Some((_, None)) => EntryKind::Open,
+        // 多段/畸形/后缀都不认——按整拉处理，交给下游原样转发。
+        None => EntryKind::Whole,
+    }
+}
+
+/// 分流判定：总大小未探明（None）走直通探大小；≤512KB 整条直通；
+/// >512KB 标记派活（阶段二暂仍直通，阶段三接线）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    Straight, // 整条直通
+    Dispatch, // 交派活循环（阶段二暂直通）
+}
+fn route_for(total: Option<u64>) -> Route {
+    match total {
+        Some(t) if t > STRAIGHT_THRESHOLD => Route::Dispatch,
+        _ => Route::Straight,
+    }
+}
+
 /// 同资产并发分片共享一次建连+优选，谁先进门谁操盘。
 fn gates() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
     static G: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
@@ -110,6 +151,19 @@ pub(in crate::server::mitm) async fn enter(
     }
     // 通道名：剥 Range 的初始 URL。
     let key = format!("https://{host}{path}");
+
+    // 入口三分判定（阶段二）：开放区间固定直连、无 Range 浏览器整拉、
+    // 有界区间 IDM 真实片。三路当前都走直通（行为不变），判定先就位、
+    // 打点留痕；阶段三把 Bounded/Whole 的大片 route_for=Dispatch 接到派活循环。
+    let kind = classify_entry(out.headers().get("range").and_then(|v| v.to_str().ok()));
+    if quiet::first_time("dl-kind", &key) {
+        // 总大小此刻未探（None）→ route_for 判 Straight；真实分流在拿到响应头后
+        // 由 wrap_rescuable 的 total 承接，阶段三接派活循环时再从那里取。
+        let route = route_for(None);
+        (log)(&format!(
+            "[下载门] {host}{path} 入口判定 {kind:?} 路由 {route:?}（阶段二暂全直通）"
+        ));
+    }
 
     // 同资产并发分片共享一次建连+优选。
     let gate = {
