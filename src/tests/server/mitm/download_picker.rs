@@ -1,5 +1,6 @@
 //! 镜像机器人测试：URL 模板、请求剥头、响应校验、链上竞速与熔断边界。
 use super::*;
+use crate::server::mitm::download::rack::balanced_index;
 use http::Method;
 use std::sync::Arc;
 use std::time::Duration;

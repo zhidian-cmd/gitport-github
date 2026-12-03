@@ -5,23 +5,26 @@
 //!     2.5s 收割窗、提前建完提前收；
 //!   · 优选：每条活通道按 URL 发零字节请求（Range 0-0）量爬坡；第一名出
 //!     结果后只等 200ms 收尾窗，窗内爬完的都收，窗到点没爬完的直接掐断
-//!     （慢腿不值得等、更不值得进存货，真缺通道时补拨现拨），存活者爬升序
+//!     （慢腿不值得等、更不值得进架，真缺通道时补拨现拨），存活者爬升序
 //!     排名；
 //!   · 交付：爬坡序交货（无 Range 要 1 条爬坡最短的；有 Range 每分片领 1 条）；
-//!     爬坡等价（差 ≤400ms）的通道视为同档，窗内按来源均衡发放——每个来源
+//!     爬坡等价（差 ≤200ms）的通道视为同档，窗内按来源均衡发放——每个来源
 //!     提供的通道都被轮到，不闷头耗死一家；
-//!   · 待机：交付后存货保留，门随时加单（切尾/救援/新分片），存货空才补拨。
+//!   · 账户统一：通道不在这里存货，拨成后一律记进通道架（rack），领/还/救援
+//!     补拨全走架，架按完整 URL 分桶——跳后落点只在本文件桶内复用，不串文件。
 use crate::robot::hands as dial;
 use crate::robot::hands::Dialed;
 use crate::server::upstream;
 use crate::server::protocol::{self, BoxBody};
-use crate::server::upstream::{stream_on_h1, BROWSER_UA as MIRROR_UA, H1Upstream};
+use crate::server::upstream::{stream_on_h1, BROWSER_UA as MIRROR_UA};
 use crate::util::LogFn;
 use http_body_util::BodyExt;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+pub(crate) use super::rack::Channel;
+use super::rack;
+
 
 /// 下载门镜像链归属域：媒体 CDN 四域 + release 资产两域。
 /// release 请求归属 release-assets（302 落点），直击时归属 objects 本身；
@@ -351,190 +354,44 @@ const RAMP_TAIL_WINDOW: Duration = Duration::from_millis(200);
 const MIRROR_MAX_HOPS: usize = 1;
 /// 加单补拨收割窗：先建先用，窗内全灭交空。
 const TOPUP_WINDOW: Duration = Duration::from_millis(1500);
-/// 单资产在外通道硬顶（发放+补拨合计），防切尾/救援失控。
-pub(crate) const MAX_CHANNELS: usize = 16;
-/// 存货键容量：下载资产数量有限，纯防胀（超限整盘清空）。
-const STOCK_CAP: usize = 32;
-
-/// 存货闲置回收：超时未动的整键清掉（通道 Drop 即断连）。
-const STOCK_IDLE: Duration = Duration::from_secs(600);
-
-/// 一条 h1.1 下载通道：镜像名（None = 直连）+ 连接句柄。
-/// 直连腿跟跳后 resolved 记跳终点 URL，后续请求直打终点不再重跳。
-/// ramp = 零字节实测爬坡（请求发出→首字节时延）；补拨通道未测 = None。
-pub(crate) struct Channel {
-    pub(crate) name: Option<String>,
-    pub(crate) resolved: Option<String>,
-    pub(crate) up: H1Upstream,
-    pub(crate) ramp: Option<Duration>,
-}
-
-impl Channel {
-    pub(crate) fn label(&self) -> &str {
-        self.name.as_deref().unwrap_or("直连")
-    }
-}
-
-/// 存货条目：爬坡序通道 + 在外计数（发放 +1 / 归栈或销毁 -1）+ 最近动过时刻。
-/// served = 各来源历史发放次数（爬坡等价窗内轮转均衡用）。
-struct StockEntry {
-    chans: Vec<Channel>,
-    handed: usize,
-    touched: Instant,
-    served: HashMap<String, usize>,
-}
-
-fn stock() -> &'static Mutex<HashMap<String, StockEntry>> {
-    static S: OnceLock<Mutex<HashMap<String, StockEntry>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// 闲置回收 + 防胀：超时条目整键清掉，键数超限整盘清空。
-fn sweep(g: &mut HashMap<String, StockEntry>) {
-    g.retain(|_, e| e.touched.elapsed() < STOCK_IDLE || e.handed > 0);
-    if g.len() >= STOCK_CAP {
-        g.clear();
-    }
-}
-
-/// 归栈（分片自然跑完、连接还活着）：插到队尾（爬坡序先耗尽前面的）。
+/// 账户统一后，picker 不再持有任何存货账本：领/还/销毁/查询全走通道架（唯一账本）。
+/// 这里的同名函数只是薄封装，保持门（mod.rs）调用面不变；账、编号、成绩都在 rack。
 pub(crate) fn restock(key: &str, ch: Channel) {
-    let mut g = stock().lock().unwrap();
-    sweep(&mut g);
-    let e = g.entry(key.to_string()).or_insert(StockEntry {
-        chans: Vec::new(),
-        handed: 0,
-        touched: Instant::now(),
-        served: HashMap::new(),
-    });
-    e.touched = Instant::now();
-    e.handed = e.handed.saturating_sub(1);
-    if e.chans.len() < MAX_CHANNELS {
-        e.chans.push(ch);
-    }
-    // 超顶的通道直接 Drop（断连），不入栈。
+    rack::restock(key, ch);
 }
 
-/// 整批入柜（rally 产出的爬坡序清单，原序保留——队首最快，下个领货即得）。
+/// 整批入架（rally 产出的爬坡序清单，原序保留——队首最快，下个领货即得）。
 pub(crate) fn stock_put(key: &str, chans: Vec<Channel>) {
-    if chans.is_empty() {
-        return;
-    }
-    let mut g = stock().lock().unwrap();
-    sweep(&mut g);
-    let e = g.entry(key.to_string()).or_insert(StockEntry {
-        chans: Vec::new(),
-        handed: 0,
-        touched: Instant::now(),
-        served: HashMap::new(),
-    });
-    e.touched = Instant::now();
-    for c in chans {
-        if e.chans.len() < MAX_CHANNELS {
-            e.chans.push(c);
-        }
-        // 超顶的通道直接 Drop（断连），不入柜。
-    }
+    rack::put(key, chans);
 }
 
-/// 爬坡等价窗：与队首爬坡差 ≤200ms 的通道视为同档——首字节时延这点差对
-/// MB 级传输没有感知差，来源不同也不影响体感；窗内按来源均衡发放，窗外
-/// 严格爬坡序（明显更快的先走）。
-const EQUIV_TOL: Duration = Duration::from_millis(200);
-
-/// 等价窗选源（纯逻辑）：ramps 需已按爬坡升序排好（None 殿后），返回应取
-/// 的下标。窗 = 与队首爬坡差 ≤EQUIV_TOL 的前缀；窗内取历史发放最少的来源
-/// （并列取爬坡序靠前的），保证每个来源提供的通道都被均衡消耗；全未测
-/// 爬坡（补拨腿）视为全等价。
-fn balanced_index(
-    ramps: &[Option<Duration>],
-    labels: &[&str],
-    served: &HashMap<String, usize>,
-) -> usize {
-    let win = match ramps.first().copied().flatten() {
-        Some(best) => ramps
-            .iter()
-            .take_while(|r| match *r {
-                Some(d) => *d <= best + EQUIV_TOL,
-                None => false,
-            })
-            .count()
-            .max(1),
-        None => ramps.len(),
-    };
-    let mut pick = 0usize;
-    let mut min_served = usize::MAX;
-    for i in 0..win {
-        let n = served.get(labels[i]).copied().unwrap_or(0);
-        if n < min_served {
-            pick = i;
-            min_served = n;
-        }
-    }
-    pick
-}
-
-/// 领取 n 条（爬坡序 + 等价窗内来源均衡）；只吃存货，不拨号——补拨走 topup。
+/// 领取 n 条（爬坡序 + 等价窗内来源均衡）；只吃架上库存，不拨号——补拨走 topup。
 pub(crate) fn take(key: &str, n: usize) -> Vec<Channel> {
-    let mut g = stock().lock().unwrap();
-    sweep(&mut g);
-    let Some(e) = g.get_mut(key) else {
-        return Vec::new();
-    };
-    e.touched = Instant::now();
-    let mut out = Vec::new();
-    for _ in 0..n {
-        if e.chans.is_empty() {
-            break;
-        }
-        let idx = pick_balanced(e);
-        let ch = e.chans.remove(idx);
-        e.handed += 1;
-        *e.served.entry(ch.label().to_string()).or_insert(0) += 1;
-        out.push(ch);
-    }
-    out
+    rack::take(key, n)
 }
 
-/// 选取前按爬坡重排（归栈插队尾会打乱序，None 爬坡殿后），再走等价窗选源。
-fn pick_balanced(e: &mut StockEntry) -> usize {
-    e.chans.sort_by(|a, b| match (&a.ramp, &b.ramp) {
-        (Some(x), Some(y)) => x.cmp(y),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    let ramps: Vec<Option<Duration>> = e.chans.iter().map(|c| c.ramp).collect();
-    let labels: Vec<&str> = e.chans.iter().map(|c| c.label()).collect();
-    balanced_index(&ramps, &labels, &e.served)
-}
-
-/// 非阻塞取一条闲通道（门内切尾用）：存货空 = None，绝不拨号。
+/// 非阻塞取一条闲通道（救援用）：库存空 = None，绝不拨号。
 pub(crate) fn try_spare(key: &str) -> Option<Channel> {
-    take(key, 1).into_iter().next()
+    rack::try_spare(key)
 }
 
-/// 销毁在外通道（失效/被切/被救援替换）：计数 -1，通道 Drop 即断连。
+/// 销毁在外通道（失效/被切/被救援替换）：架在外计数 -1，通道 Drop 即断连。
 pub(crate) fn retire(key: &str) {
-    if let Some(e) = stock().lock().unwrap().get_mut(key) {
-        e.touched = Instant::now();
-        e.handed = e.handed.saturating_sub(1);
-    }
+    rack::retire(key);
 }
 
 /// 直连 h1.1 通道：通道架领货（存货秒领、缺了并发补拨，上限死顶 32/IP·128
 /// 总）；表外（跟跳落点等未受管 host）查系统 DNS 真名拨（带 SNI）。表内全灭
 /// 不问系统 DNS：解析出来的还是同一批边缘 IP，没新信息，直接失败交镜像腿/502。
-async fn direct_h1_rally(host: &str, want: usize, window: Duration, log: &LogFn) -> Vec<Channel> {
+async fn direct_h1_rally(key: &str, host: &str, want: usize, window: Duration, log: &LogFn) -> Vec<Channel> {
     let mut out: Vec<Channel> = Vec::new();
-    for chan in super::rack::borrow(host, want, window, log).await {
-        let (_ip, up) = chan.detach();
-        out.push(Channel { name: None, resolved: None, up, ramp: None });
-    }
+    // 通道架拨号原语带回身份（编号/IP/出生爬坡）并记列头账；领/还仍由架统一管。
+    out.extend(rack::borrow(key, host, want, window, log).await);
     if out.is_empty() && want > 0 {
         if crate::pool::route::dial_targets(host).is_some() {
             (log)(&format!("[直连腿] {host} 表内 IP 全灭, 直接失败(不问系统 DNS)"));
         } else {
+            let t0 = Instant::now();
             match dial::dial_h1_named(
                 host,
                 crate::config::TCP_CONNECT_TIMEOUT_MS,
@@ -545,7 +402,7 @@ async fn direct_h1_rally(host: &str, want: usize, window: Duration, log: &LogFn)
                 Ok(tls) => match upstream::h1_from_dialed(host, Dialed::Tls(tls)).await {
                     Ok(up) => {
                         (log)(&format!("[直连腿] {host} 表外, 系统 DNS 真名拨号"));
-                        out.push(Channel { name: None, resolved: None, up, ramp: None });
+                        out.push(rack::new_channel(None, host.to_string(), up, Some(t0.elapsed())));
                     }
                     Err(e) => (log)(&format!("[直连腿] {host} 系统 DNS 腿 h1 握手失败: {e}")),
                 },
@@ -568,11 +425,13 @@ async fn mirror_h1_channel(
         .to_string();
     let r = async {
         // 镜像腿必须带 SNI（CF 多租户缺 SNI 直接拒 ClientHello）。
+        let t0 = Instant::now();
         let tls = dial::dial_h1_named(&bare, crate::config::TCP_CONNECT_TIMEOUT_MS, crate::config::TLS_HANDSHAKE_TIMEOUT_MS)
             .await
             .map_err(|e| format!("{m} h1.1 拨号失败: {e}"))?;
         let up = upstream::h1_from_dialed(&bare, Dialed::Tls(tls)).await?;
-        Ok::<Channel, String>(Channel { name: Some(m), resolved: None, up, ramp: None })
+        // 镜像通道由架统一发号、带出生爬坡；拨成后由调用方入架（rally/topup）。
+        Ok::<Channel, String>(rack::new_channel(Some(m), bare, up, Some(t0.elapsed())))
     }
     .await;
     let _ = tx.send(r).await;
@@ -599,10 +458,11 @@ pub(crate) async fn rally(
     }
     {
         let host = host.to_string();
+        let key = orig_url.to_string();
         let log2 = log.clone();
         let tx2 = tx.clone();
         tokio::spawn(async move {
-            let r = match direct_h1_rally(&host, 1, BUILD_WINDOW, &log2).await.pop() {
+            let r = match direct_h1_rally(&key, &host, 1, BUILD_WINDOW, &log2).await.pop() {
                 Some(c) => Ok(c),
                 None => Err(format!("{host} 直连腿串发全灭")),
             };
@@ -884,7 +744,7 @@ pub(crate) async fn fetch_on_chan(
             }
             let next = resolve_location(&cur_url, loc)?;
             let target = host_of(&next)?;
-            let mut hop_ch = direct_h1_rally(&target, 1, BUILD_WINDOW, log)
+            let mut hop_ch = direct_h1_rally(orig_url, &target, 1, BUILD_WINDOW, log)
                 .await
                 .pop()
                 .ok_or_else(|| format!("{target} 跟跳建腿失败"))?;
@@ -927,9 +787,9 @@ fn validate_leg(
     Ok(())
 }
 
-/// 加单补拨（存货空了现场拨）：镜像轮转 + 直连混编 n 条，先建先用；
-/// 未测爬坡 = None，门领货时它们排在存货（已测）之后自然形成先后。
-/// 在外通道顶到硬顶就少拨或不拨。
+/// 加单补拨（库存空了现场拨）：镜像轮转 + 直连混编 n 条，先建先用；
+/// 未测爬坡 = None，门领货时它们排在库存（已测）之后自然形成先后。
+/// 在外通道顶到硬顶就少拨或不拨（上限账在通道架）。
 pub(crate) async fn topup(
     key: &str,
     host: &str,
@@ -937,9 +797,7 @@ pub(crate) async fn topup(
     n: usize,
     log: &LogFn,
 ) -> Vec<Channel> {
-    let budget = MAX_CHANNELS.saturating_sub(
-        stock().lock().unwrap().get(key).map(|e| e.handed).unwrap_or(0),
-    );
+    let budget = 16usize.saturating_sub(rack::borrowed_count(key));
     let n = n.min(budget);
     if n == 0 {
         return Vec::new();
@@ -951,10 +809,11 @@ pub(crate) async fn topup(
     let direct_n = if chain.is_empty() { n } else { n.div_ceil(2) };
     {
         let host = host.to_string();
+        let key = key.to_string();
         let log2 = log.clone();
         let tx2 = tx.clone();
         tokio::spawn(async move {
-            for ch in direct_h1_rally(&host, direct_n, TOPUP_WINDOW, &log2).await {
+            for ch in direct_h1_rally(&key, &host, direct_n, TOPUP_WINDOW, &log2).await {
                 let _ = tx2.send(Ok(ch)).await;
             }
         });
@@ -980,10 +839,8 @@ pub(crate) async fn topup(
             Ok(None) | Err(_) => break,
         }
     }
-    if let Some(e) = stock().lock().unwrap().get_mut(key) {
-        e.touched = Instant::now();
-        e.handed += out.len();
-    }
+    // 拨出并直接交付的通道记在架的在外账（门用完 restock/retire 核销）。
+    rack::note_borrowed(key, out.len());
     out
 }
 
@@ -1002,7 +859,8 @@ pub(crate) async fn fast_leg(host: &str, chain_host: &str, log: &LogFn) -> Resul
         let log2 = log.clone();
         let tx2 = tx.clone();
         tokio::spawn(async move {
-            let r = match direct_h1_rally(&host, 1, TOPUP_WINDOW, &log2).await.pop() {
+            // 救援通道用完即弃、不入架；列头账用 host 占位即可。
+            let r = match direct_h1_rally(&host, &host, 1, TOPUP_WINDOW, &log2).await.pop() {
                 Some(c) => Ok(c),
                 None => Err(format!("{host} 直连腿串发全灭")),
             };
