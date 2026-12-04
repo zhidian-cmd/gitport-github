@@ -75,7 +75,7 @@ fn search_query_normalization() {
             })
             .build()
             .unwrap();
-        page_cache_key(&uri, "github.com", "gzip")
+        page_cache_key(&uri, "github.com")
     };
     let base = mk("/search", Some("q=rust&type=repositories"));
     assert_eq!(
@@ -388,7 +388,7 @@ async fn keys_invalidation_and_pollution() {
     // 写后失效：keep 条目不删，改标过期走 SWR（交旧+后台重拉）；键用生产形态。
     let mk_search = |q: &str| {
         let uri: http::Uri = format!("https://github.com/search?{q}").parse().unwrap();
-        live_cache_key(&uri, "github.com", "gzip", "-html")
+        live_cache_key(&uri, "github.com", "-html")
     };
     let sk = mk_search("q=first");
     let _ = persist_page_entry_blocking(
@@ -429,28 +429,23 @@ async fn keys_invalidation_and_pollution() {
     assert!(sub_expired, "宽前缀应波及全部 /search 骨架");
     assert!(other_expired, "宽前缀应波及全部 /search 骨架");
 
-    // ⑩ keep 键不含身份标签/会话号（骨架是纯壳，跨登录命中）；page_cache_key 已无 cookies 参数
+    // ⑩ keep 键不含身份标签/会话号（骨架是纯壳，跨登录命中），也不含编码标签
+    // （编码不分桶：GitHub 给什么存什么，回放按客户端声明适配）。
     let uri: http::Uri = "https://github.com/settings/profile?tab=x".parse().unwrap();
-    let gz = page_cache_key(&uri, "github.com", "gzip");
-    let id = page_cache_key(&uri, "github.com", "identity");
-    assert!(gz.contains("?tab=x") && gz.ends_with("-gz"), "{gz}");
-    assert!(id.ends_with("-id"), "{id}");
-    assert!(!gz.contains("-cs"), "keep 键不得含身份标签: {gz}");
-    assert_ne!(
-        gz,
-        page_cache_key(&uri, "github.com", "identity"),
-        "编码必须分键"
-    );
+    let k = page_cache_key(&uri, "github.com");
+    assert!(k.contains("?tab=x"), "{k}");
+    assert!(k.ends_with("?tab=x"), "keep 键不得带编码标签: {k}");
+    assert!(!k.contains("-cs"), "keep 键不得含身份标签: {k}");
     // 首页键带 -k（跨会话复用）
     let home_uri: http::Uri = "https://github.com/".parse().unwrap();
-    let home_key = live_cache_key(&home_uri, "github.com", "gzip", "-html");
+    let home_key = live_cache_key(&home_uri, "github.com", "-html");
     assert!(
         home_key.ends_with("-html-k"),
         "首页骨架键必须带 -k: {home_key}"
     );
     // 搜索键 = 归一化查询（p=1 补齐+参数排序）+ 变体 + -k
     let search_uri: http::Uri = "https://github.com/search?q=rust".parse().unwrap();
-    let search_key = live_cache_key(&search_uri, "github.com", "gzip", "-html");
+    let search_key = live_cache_key(&search_uri, "github.com", "-html");
     assert!(
         search_key.contains("q=rust") && search_key.ends_with("-html-k"),
         "{search_key}"
@@ -458,7 +453,7 @@ async fn keys_invalidation_and_pollution() {
 
     // 纯壳化：骨架不分登录/未登录变体，任何会话态读同一份。
     let anon_uri: http::Uri = "https://github.com/".parse().unwrap();
-    let anon_key = live_cache_key(&anon_uri, "github.com", "identity", "-html");
+    let anon_key = live_cache_key(&anon_uri, "github.com", "-html");
     let anon = b"<html><body class=\"logged-out env-production\">results</body></html>";
     let _ = persist_page_entry_blocking(&dir, &anon_key, anon, 200, &test_hdrs());
     assert!(
@@ -466,7 +461,7 @@ async fn keys_invalidation_and_pollution() {
         "纯壳骨架必须能命中（不分登录态）"
     );
 
-    // ⑪b gzip 正文照样按响应实际编码分桶：gzip 响应进 -gz 键，identity 键查不到（不串桶）。
+    // ⑪b 单条目存取：gzip 响应存进无编码键，任何编码档的键查询同键命中。
     let html = b"<html><body>results</body></html>";
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     std::io::Write::write_all(&mut enc, html).unwrap();
@@ -481,15 +476,10 @@ async fn keys_invalidation_and_pollution() {
     let _ = collect_and_submit_keep(&log, &gz_uri, "github.com", false, gz_resp).await;
     // 写盘走异步 worker，等它落盘再查。
     std::thread::sleep(std::time::Duration::from_millis(50));
-    let gz_key = live_cache_key(&gz_uri, "github.com", "gzip", "-html");
-    let id_key = live_cache_key(&gz_uri, "github.com", "identity", "-html");
+    let key = live_cache_key(&gz_uri, "github.com", "-html");
     assert!(
-        page_cache_get(&gz_key).is_some(),
-        "gzip 响应必须按实际编码进 gzip 桶"
-    );
-    assert!(
-        page_cache_get(&id_key).is_none(),
-        "gzip 正文不得串进 identity 桶"
+        page_cache_get(&key).is_some(),
+        "gzip 响应必须进无编码单键（不再分桶）"
     );
 
     // ⑪c 闸门页：按请求 URL 回 200，写入侧与读侧都必须拦（与登录态无关）
@@ -512,7 +502,7 @@ async fn keys_invalidation_and_pollution() {
         .body(protocol::full_body(Bytes::from_static(gate_html)))
         .unwrap();
     let _ = collect_and_submit_keep(&log, &gate_uri, "github.com", false, gate).await;
-    let gate_key = live_cache_key(&gate_uri, "github.com", "identity", "-html");
+    let gate_key = live_cache_key(&gate_uri, "github.com", "-html");
     assert!(page_cache_get(&gate_key).is_none(), "闸门页不得入缓存");
     // 读侧：已存下的闸门页命中时也判 miss
     let old_gate_key = "GET github.com/o/r-old-gate";
@@ -546,7 +536,7 @@ fn survives_manual_cache_delete() {
 fn keep_scope_is_home_and_search_only() {
     let mk = |path: &str, variant: &str| {
         let uri: http::Uri = format!("https://github.com{path}").parse().unwrap();
-        live_cache_key(&uri, "github.com", "gzip", variant)
+        live_cache_key(&uri, "github.com", variant)
     };
     // keep 白名单：首页 + 搜索页
     let home = mk("/", "-html");
@@ -613,7 +603,7 @@ fn split_cookie_headers_still_fingerprint_account() {
 #[test]
 fn asset_cache_is_removed_by_design() {
     // 只钉页面缓存键从不含资产域。
-    let mk = |p: &str| page_cache_key(&p.parse::<http::Uri>().unwrap(), "github.com", "br");
+    let mk = |p: &str| page_cache_key(&p.parse::<http::Uri>().unwrap(), "github.com");
     assert!(
         !mk("/octocat/repo").contains("githubassets"),
         "页面键与资产域无关"
@@ -858,8 +848,8 @@ fn xhr_body_types_cover_json_family_and_ndjson() {
 #[test]
 fn home_keep_lookup_variant_matches_store() {
     let uri: http::Uri = "https://github.com/".parse().unwrap();
-    let lookup = live_cache_key(&uri, "github.com", "gzip", keep_lookup_variant("/", None));
-    let store = live_cache_key(&uri, "github.com", "gzip", "-html");
+    let lookup = live_cache_key(&uri, "github.com", keep_lookup_variant("/", None));
+    let store = live_cache_key(&uri, "github.com", "-html");
     assert_eq!(lookup, store, "首页取侧键必须与存侧键一致，否则骨架永不命中");
     // 搜索页按 Accept 预测保持不变
     assert_eq!(
@@ -870,6 +860,56 @@ fn home_keep_lookup_variant_matches_store() {
         keep_lookup_variant("/search", Some("application/json")),
         "-json"
     );
+}
+
+/// 回放适配（单条目键配套）：浏览器声明 gzip → 压缩体原样回放；
+/// 无压缩声明的客户端（curl）→ 现解压交明文，剥压缩与长度头。
+#[test]
+fn replay_fits_client_encoding() {
+    use hyper::header::{HeaderName, HeaderValue};
+    let html = b"<html><body>plain</body></html>";
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, html).unwrap();
+    let gzbody = gz.finish().unwrap();
+    let mk_hdrs = || {
+        vec![
+            (
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("text/html"),
+            ),
+            (
+                HeaderName::from_static("content-encoding"),
+                HeaderValue::from_static("gzip"),
+            ),
+            (
+                HeaderName::from_static("content-length"),
+                HeaderValue::from_str(&gzbody.len().to_string()).unwrap(),
+            ),
+        ]
+    };
+    // 浏览器：声明 gzip → 原样回放，压缩头保留。
+    let browser = hyper::Request::builder()
+        .header("accept-encoding", "gzip, deflate, br, zstd")
+        .body(())
+        .unwrap();
+    let (h, b) = replay_fit_client(&browser, mk_hdrs(), Bytes::from(gzbody.clone())).unwrap();
+    assert!(
+        h.iter().any(|(k, _)| k.as_str() == "content-encoding"),
+        "声明解得了的客户端必须原样回放压缩体"
+    );
+    assert_eq!(b.as_ref(), gzbody, "压缩字节不得改动");
+    // curl：无压缩声明 → 现解压交明文，压缩/长度头剥掉。
+    let curl = hyper::Request::builder().body(()).unwrap();
+    let (h2, b2) = replay_fit_client(&curl, mk_hdrs(), Bytes::from(gzbody)).unwrap();
+    assert!(
+        !h2.iter().any(|(k, _)| k.as_str() == "content-encoding"),
+        "明文交付不得残留压缩头"
+    );
+    assert!(
+        !h2.iter().any(|(k, _)| k.as_str() == "content-length"),
+        "明文长度已变，旧长度头必须剥掉"
+    );
+    assert_eq!(b2.as_ref(), html, "现解压必须得到原文");
 }
 
 /// 搜索页整页进 "-p" 桶：键带身份、15 分钟 TTL、与 "-j" 互斥；导航只回放完整 HTML。

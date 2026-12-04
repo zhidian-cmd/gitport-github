@@ -164,7 +164,7 @@ pub(super) fn cache_take<B>(
         return None; // 首页以外无磁盘骨架
     }
     let variant = keep_lookup_variant(req.uri().path(), accept);
-    let key = live_cache_key(req.uri(), host, enc, variant);
+    let key = live_cache_key(req.uri(), host, variant);
     let ((status, hdrs, body), swr_expired) = match load_disk_entry_reason(&key) {
             Ok(v) => v,
             Err(reason) => {
@@ -175,6 +175,13 @@ pub(super) fn cache_take<B>(
                 return None;
             }
         };
+    // 回放适配：客户端解不了存的编码就现解压（单条目后唯一可能的口径差）。
+    let Some((hdrs, body)) = replay_fit_client(req, hdrs, body) else {
+        (log)(&format!(
+            "[缓存] 命中失败 {path} (客户端解不了存档编码且现解压失败)"
+        ));
+        return None;
+    };
     // 命中留痕：写盘静默，小正文按字节显示。
     if super::quiet::first_time("cachehit", &path) {
         (log)(&format!("[缓存] 命中 {path} ({}) 本地", fmt_size(body.len())));
@@ -182,7 +189,7 @@ pub(super) fn cache_take<B>(
     // SWR：过期快照交旧 + 后台重拉。
     if swr_expired {
         (log)(&format!("[缓存] 页面快照过期, 交旧 + 后台重拉 {path}"));
-        spawn_page_refetch(log, host, &key, &path, cookies, upstream::encoding_bucket(req));
+        spawn_page_refetch(log, host, &key, &path, cookies);
     }
     Some(rebuild_cached_response(status, &hdrs, body))
 }
@@ -524,6 +531,39 @@ fn rebuild_cached_response(
     resp
 }
 
+/// 回放适配（单条目键的配套）：存的压缩体客户端解得了就原样回放；
+/// 解不了（curl/工具不带压缩声明）→ 现解压交明文并剥压缩与长度头。
+/// 解压失败回 None = 当 miss 交上游。
+fn replay_fit_client<B>(
+    req: &hyper::Request<B>,
+    mut hdrs: Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>,
+    body: Bytes,
+) -> Option<(Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>, Bytes)> {
+    let stored_enc = hdrs
+        .iter()
+        .find(|(k, _)| k.as_str() == "content-encoding")
+        .and_then(|(_, v)| v.to_str().ok())
+        .map(body_encoding)
+        .unwrap_or("identity");
+    let client_ok = match stored_enc {
+        "identity" => true,
+        "gzip" => upstream::accepts_gzip(req),
+        "br" => upstream::accepts_brotli(req),
+        _ => false,
+    };
+    if client_ok {
+        return Some((hdrs, body));
+    }
+    let plain = super::defuse::decompress_partial(&body, stored_enc, PAGE_CACHE_MAX_BODY_BYTES);
+    if plain.is_empty() && !body.is_empty() {
+        return None; // 解压失败，宁回源不塞解不开的体
+    }
+    hdrs.retain(|(k, _)| {
+        k.as_str() != "content-encoding" && k.as_str() != "content-length"
+    });
+    Some((hdrs, Bytes::from(plain)))
+}
+
 // ---------- 内部：目录与 ACL ----------
 
 /// 测试用目录覆盖，生产构建不存在。
@@ -614,24 +654,20 @@ fn keep_lookup_variant(path: &str, accept: Option<&str>) -> &'static str {
     }
 }
 
-/// keep 骨架键 = 方法 + host + 路径查询 + 变体 + 编码标签，不含身份标签（跨会话复用）。
-fn live_cache_key(uri: &http::Uri, host: &str, enc: &str, variant: &str) -> String {
-    format!("{}{variant}-k", page_cache_key(uri, host, enc))
+/// keep 骨架键 = 方法 + host + 路径查询 + 变体。编码不分桶：GitHub 给什么存什么
+/// （单条目），回放按客户端声明的解压能力适配——上游回 gzip、浏览器要 br 的
+/// 口径劈叉再也不会造成取侧永远 miss。
+fn live_cache_key(uri: &http::Uri, host: &str, variant: &str) -> String {
+    format!("{}{variant}-k", page_cache_key(uri, host))
 }
 
-fn page_cache_key(uri: &http::Uri, host: &str, enc: &str) -> String {
+fn page_cache_key(uri: &http::Uri, host: &str) -> String {
     let path = uri.path();
     let q = uri
         .query()
         .map(|q| normalize_query(uri.path(), q))
         .unwrap_or_default();
-    // 编码进键。
-    let enc_tag = match enc {
-        "br" => "-br",
-        "gzip" => "-gz",
-        _ => "-id",
-    };
-    format!("GET {host}{path}{q}{enc_tag}")
+    format!("GET {host}{path}{q}")
 }
 
 /// /search 查询串归一化：补 p=1 + 参数排序；其他路径原样。
@@ -810,14 +846,7 @@ fn page_refresh_done(key: &str) {
 }
 
 /// 过期快照后台重拉：200+完整才覆盖，失败 60s 再试。
-fn spawn_page_refetch(
-    log: &LogFn,
-    host: &str,
-    key: &str,
-    path_q: &str,
-    cookie: Option<&str>,
-    bucket: &'static str,
-) {
+fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: Option<&str>) {
     let g = PAGE_REFRESHING.get_or_init(|| Mutex::new(HashSet::new()));
     if !lock(g).insert(key.to_string()) {
         return; // 同键在途去重
@@ -842,16 +871,13 @@ fn spawn_page_refetch(
                     continue;
                 }
             };
-            // ② 请求：带 cookie + 按桶协商压缩。
+            // ② 请求：带 cookie + 固定协商 gzip（GitHub 对 br 只回明文，
+            //    gzip 是它实际能给的最优档；单条目键下存取同源）。
             let mut b = hyper::Request::builder()
                 .uri(format!("https://{host}{path_q}"))
                 .header("accept", "text/html, */*")
-                .header("user-agent", upstream::BROWSER_UA);
-            b = match bucket {
-                "br" => b.header("accept-encoding", "br"),
-                "gzip" => b.header("accept-encoding", "gzip"),
-                _ => b,
-            };
+                .header("user-agent", upstream::BROWSER_UA)
+                .header("accept-encoding", "gzip");
             if let Some(c) = &cookie {
                 b = b.header("cookie", c);
             }
@@ -911,19 +937,17 @@ fn spawn_page_refetch(
                 }
             };
             let bytes = collected.to_bytes();
-            // ③ 门检：与正常写入共用同一套。
+            // ③ 门检：与正常写入共用同一套。键已与编码无关，存取天然同键。
+            //    明文骨架不收（与存侧守门一致），GitHub 偶发裸体时 60s 后再试。
             let enc = response_encoding(&parts.headers);
-            // 编码档按响应实际编码定。
-            let real_key = format!("https://{host}{path_q}")
-                .parse::<http::Uri>()
-                .map(|uri| live_cache_key(&uri, &host, enc, "-html"))
-                .unwrap_or_else(|_| key.clone());
-            if real_key != key {
-                // 旧键条目删掉，免得被旧编码客户端命中。
-                let stale = entry_dir(&page_cache_dir()).join(page_file_name(&key));
-                let _ = std::fs::remove_file(stale);
+            if enc == "identity" {
+                (log)(&format!(
+                    "[缓存] 页面重拉第 {attempt} 次拿到明文裸体, 不收, 60s 后再试, 旧壳继续"
+                ));
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                continue;
             }
-            if let Some(why) = skeleton_reject_reason(&real_key, &bytes, enc, &parts.headers) {
+            if let Some(why) = skeleton_reject_reason(&key, &bytes, enc, &parts.headers) {
                 (log)(&format!(
                     "[缓存] 页面重拉第 {attempt} 次门检不过({why}), 60s 后再试, 旧壳继续"
                 ));
@@ -933,7 +957,7 @@ fn spawn_page_refetch(
             // ④ 覆盖入库，mtime 复新。
             match write_entry_file(
                 &page_cache_dir(),
-                &real_key,
+                &key,
                 &bytes,
                 http::StatusCode::OK.as_u16(),
                 &hdrs,
@@ -1088,8 +1112,18 @@ async fn collect_and_submit_keep(
             }
             // 门检需先解压。
             let enc = response_encoding(&parts.headers);
-            // 按响应实际编码分桶。
-            let key = live_cache_key(uri, host, enc, "-html");
+            // 单条目键：编码不分桶。守门一行：明文骨架不收——GitHub 对
+            // 不带压缩声明的客户端回 538KB 裸体，收进来既占盘又拖回放带宽
+            // （v6.10 治的就是裸奔）；压缩壳才是要存的东西。
+            if enc == "identity" {
+                let mut rebuilt = hyper::Response::builder()
+                    .status(parts.status)
+                    .body(protocol::full_body(bytes))
+                    .unwrap();
+                *rebuilt.headers_mut() = parts.headers;
+                return rebuilt;
+            }
+            let key = live_cache_key(uri, host, "-html");
             // Set-Cookie 只从缓存元数据剔除。
             let cache_hdrs: Vec<Vec<String>> = parts
                 .headers
