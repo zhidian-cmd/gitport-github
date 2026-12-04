@@ -190,6 +190,11 @@ async fn guide_img(Path(file): Path<String>) -> Response {
     }
 }
 /// 分流 PAC：host 名单来自路由表。
+///
+/// 统计信标拉黑名单：DNS 污染域直连会挂死拖住页面转圈（analytics.google.com
+/// 实测超时），PAC 命中回必败代理（127.0.0.1:9 拒连），浏览器瞬间失败不拖页。
+const PAC_BLOCKED: &[&str] = &["google-analytics.com", "analytics.google.com"];
+
 fn pac_script() -> String {
     let (proxy_hosts, direct_hosts) = crate::pool::route::pac_lists();
     let domains = if settings::github_pac() {
@@ -208,12 +213,22 @@ fn pac_script() -> String {
         .map(|d| format!("'{d}'"))
         .collect::<Vec<_>>()
         .join(",");
+    let block_list = PAC_BLOCKED
+        .iter()
+        .map(|d| format!("'{d}'"))
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
         "// GitPort GitHub 分流 PAC —— 由工作台按开关动态生成, 勿手改\n\
 function FindProxyForURL(url, host) {{\n\
   var h = (host + '').toLowerCase();\n\
   var dl = [{direct_list}];\n\
   for (var i = 0; i < dl.length; i++) {{ if (h === dl[i]) return 'DIRECT'; }}\n\
+  var bl = [{block_list}];\n\
+  for (var i = 0; i < bl.length; i++) {{\n\
+    var d = bl[i];\n\
+    if (h === d || (h.length > d.length && h.lastIndexOf('.' + d) === h.length - d.length - 1)) return 'PROXY 127.0.0.1:9';\n\
+  }}\n\
   if (fpMatch(h)) return '{proxy}; DIRECT';\n\
   return 'DIRECT';\n\
 }}\n\
