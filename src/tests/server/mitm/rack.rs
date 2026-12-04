@@ -1,5 +1,5 @@
-//! 通道架账本测试（阶段一 5 个钉子）：来源快照、点名领、速度回写衰减、
-//! 列头账、账户统一。用本机 duplex 对拉 h1.1 握手造真通道，无真网。
+//! 通道架账本测试（5 个钉子：来源快照、点名领、速度回写衰减、列头账、账户统一）；
+//! 本机 duplex 对拉 h1.1 握手造真通道，无真网。
 
 use super::*;
 use crate::server::protocol::BoxBody;
@@ -51,7 +51,7 @@ fn fake_chan(key: &str, name: Option<&str>, id_hint: u64) -> Channel {
     c
 }
 
-/// 钉子 1：来源快照——镜像/直连各归各列，缺席来源不出现（不报虚假列）。
+/// 来源快照：镜像/直连各归各列，缺席来源不报虚假空列。
 #[test]
 fn snapshot_groups_by_source_and_omits_absent() {
     let key = uniq("snapshot");
@@ -70,7 +70,7 @@ fn snapshot_groups_by_source_and_omits_absent() {
     assert!(absent.is_empty(), "没账的文件报空矩阵");
 }
 
-/// 钉子 2：点名领——按编号精确领指定那条，领走在外数 +1；归还/弃置都核销。
+/// 点名领：按编号精确领指定通道，领走在计数 +1，归还/弃置核销。
 #[test]
 fn take_by_id_picks_exact_and_settles() {
     let key = uniq("byid");
@@ -103,7 +103,7 @@ fn take_by_id_picks_exact_and_settles() {
     assert_eq!(borrowed_count(&key), 0, "弃置核销在外数");
 }
 
-/// 钉子 3：速度回写 + 30 秒衰减——回写成绩进快照，旧成绩读出来按窗缩水。
+/// 速度回写 + 30 秒衰减：回写成绩进快照，旧成绩读出按窗缩水。
 #[test]
 fn write_speed_decays_over_window() {
     let key = uniq("speed");
@@ -134,7 +134,7 @@ fn write_speed_decays_over_window() {
     assert_eq!(zero, 0, "超 30 秒衰减到 0");
 }
 
-/// 钉子 4：列头账——建连估计随拨号成绩更新，历史平均速度随派活更新，缺席列头能报数。
+/// 列头账：建连估计随拨号成绩更新，均速随派活更新，缺席列头能报数。
 #[test]
 fn column_head_tracks_dial_and_hist_speed() {
     let key = uniq("head");
@@ -160,7 +160,7 @@ fn column_head_tracks_dial_and_hist_speed() {
     assert!(snap.iter().all(|v| v.source != "never-seen"), "没交往过的来源不列出来");
 }
 
-/// 钉子 5：账户统一——镜像通道入架后从架领出，架是唯一账本。
+/// 账户统一：镜像通道入架后从架领出，架是唯一账本。
 #[test]
 fn unified_account_mirror_in_and_out() {
     let key = uniq("unified");

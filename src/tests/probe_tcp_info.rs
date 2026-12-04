@@ -1,8 +1,5 @@
-//! 独立探针（手动运行）：用 WSAIoctl(SIO_TCP_INFO) 从内核直接索要 TCP 指标，
-//! 验证 (BytesInFlight / RTT) ≈ 应用层实测速度。
-//!
+//! 独立探针（手动运行，带 #[ignore]）：WSAIoctl(SIO_TCP_INFO) 索要 TCP 指标，验证 (BytesInFlight / RTT) ≈ 实测速度。
 //! 运行：cargo test --test probe_tcp_info -- --ignored --nocapture
-//! 带 #[ignore]，不参与主项目 `cargo test`。
 #![cfg(windows)]
 
 use std::os::windows::io::AsRawSocket;

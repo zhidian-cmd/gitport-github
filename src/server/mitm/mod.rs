@@ -381,6 +381,7 @@ async fn stream_passthrough(
 fn is_telemetry(host: &str, path: &str) -> bool {
     host == "collector.github.com"
         || host == "alive.github.com"
+        || host == "ads.pixiv.net"
         || (host == "api.github.com" && path.starts_with("/_private/browser/"))
 }
 

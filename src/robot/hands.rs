@@ -310,9 +310,7 @@ pub async fn dial_one(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> 
     dial_one_inner(ip, tls_handshake).await
 }
 
-/// 拨一条 h1.1（下载门点名通道专用）：全局闸门内 TCP + TLS，ALPN 只报
-/// http/1.1（dial_one 的 TLS 路径恒协商 h2，点名要的是独立 h1.1 连接）；
-/// 无 SNI，证书不校验，恒回 Tls。
+/// 拨一条 h1.1（点名通道专用）：闸门内 TCP + TLS，ALPN 只报 http/1.1，无 SNI 不验证书。
 pub async fn dial_one_h1(ip: &str) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     let addr = format!("{ip}:{}", dial_port());
@@ -338,10 +336,8 @@ pub async fn dial_one_h1(ip: &str) -> std::io::Result<Dialed> {
     Ok(Dialed::Tls(tls))
 }
 
-/// ECH 拨号原语：TCP → 双信封 TLS。真名挂 SNI（BoringSSL 把它锁进加密内层），
-/// 钥匙向 doh 模块要钥匙铺公钥装信封，外层 SNI 自动 = 公钥里的公共名。GFW
-/// 只见外层名。服务器拒收内层视为失败并作废钥匙（下次拨号重拉）；会话缓存
-/// 不参与（ECH 会话与非 ECH 拨号不同族）。
+/// ECH 拨号原语：TCP → 双信封 TLS，真名锁进加密内层，外层 SNI = 公钥公共名（GFW 只见外层）；
+/// 服务器拒收内层即作废钥匙重拉；不参与会话缓存。
 pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     let addr = format!("{ip}:{}", dial_port());
@@ -411,9 +407,7 @@ pub async fn dial_tls_simple_budget(
     tls_handshake(ssl, tcp, "镜像 ", tls_ms).await
 }
 
-/// 带 SNI 的 h1.1 拨号原语（镜像腿 / 表外系统 DNS 腿共用）：SNI=host（CF
-/// 多租户靠它选站点，缺了直接拒 ClientHello），ALPN 只报 http/1.1；证书不校验，
-/// 票据缓存复用。按域名拨（统一 resolve 入口），端口恒 443。
+/// 带 SNI 的 h1.1 拨号原语（镜像/表外腿共用）：SNI=host、ALPN 只报 http/1.1、不验证书、票据复用。
 pub async fn dial_h1_named(host: &str, tcp_ms: u64, tls_ms: u64) -> std::io::Result<BoringTls> {
     let mut ssl = client_ssl()?;
     ssl.set_hostname(host)
@@ -441,9 +435,7 @@ pub async fn dial_h1_named(host: &str, tcp_ms: u64, tls_ms: u64) -> std::io::Res
     Ok(tls)
 }
 
-/// 按 IP 拨 + SNI 指定域名（镜像解析缓存专用）：TCP 直连给定 IP，TLS 握手
-/// 带 SNI=镜像域名（CF 多租户靠它选站点）、ALPN 只报 http/1.1，证书不校验、
-/// 票据按域名复用。域名解析交给调用方（缓存 10 分钟锁同 IP），本原语只认 IP。
+/// 按 IP 拨 + SNI 指定域名（镜像解析缓存专用）：SNI=sni、ALPN http/1.1、不验证书；解析归调用方。
 pub async fn dial_h1_at_ip(
     ip: &str,
     sni: &str,
@@ -476,8 +468,7 @@ pub async fn dial_h1_at_ip(
 }
 
 // ---------- 公共拨号簿记：游标 / 死亡退避 / 拨号认领 / 候选表 ----------
-// 原居 mod.rs（池子）。纯拨号语义不属池子：h2 机器人与 download 的 h1.1
-// 通道架共用同一份状态——一台 IP 死了大家都看得见，一条游标大家都跟着走。
+// h2 机器人与 h1.1 通道架共用同一份状态：一台 IP 死了大家都看得见。
 
 use crate::pool::edges;
 use crate::pool::route;

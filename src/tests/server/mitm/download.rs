@@ -2,82 +2,68 @@
 use super::*;
 use crate::server::mitm::download::download_picker::clone_with_range;
 
-/// 装种子路由表（空目录 serial_load 触发种子重建）：门判定查表用。
-/// 守住全局锁到测试结束，防其他测试换表。
-fn install_seed_table() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let dir = std::env::temp_dir().join("gitport_download_gate_seed");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    crate::pool::serial_load(&dir, Vec::new(), None);
-}
-
+/// 总机资格判定：GET + 认得的 Range 才归门；无 Range / HEAD / 畸形 /
+/// 多段 / 后缀 Range 一律不归（交总机原样转发）。
 #[test]
-fn gate_accepts_only_four_classes() {
-    install_seed_table();
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    // release：大文件域 + /releases/download 路径
-    assert!(is_download_class("github.com", "/o/r/releases/download/v1/a.zip"));
-    assert!(is_download_class(
-        "github.com",
-        "/o/r/releases/latest/download/a.exe"
+fn gate_wants_get_with_parseable_range() {
+    let mk = |method: http::Method, range: Option<&str>| {
+        let mut b = hyper::Request::builder()
+            .method(method)
+            .uri("https://github.com/o/r/releases/download/v1/a.zip");
+        if let Some(r) = range {
+            b = b.header("range", r);
+        }
+        b.body(protocol::empty_body()).unwrap()
+    };
+    // 有界 / 开放区间：归门。
+    assert!(wants(
+        &http::Method::GET,
+        mk(http::Method::GET, Some("bytes=0-99")).headers()
     ));
-    // codeload
-    assert!(is_download_class("codeload.github.com", "/o/r/zip/refs/heads/main"));
-    // 图片 / 视频媒体 CDN
-    assert!(is_download_class(
-        "user-images.githubusercontent.com",
-        "/x.png"
+    assert!(wants(
+        &http::Method::GET,
+        mk(http::Method::GET, Some("bytes=100-")).headers()
     ));
-    assert!(is_download_class(
-        "media.githubusercontent.com",
-        "/v.mp4"
+    // 无 Range（浏览器整拉）：不归门，走总机普通通道。
+    assert!(!wants(&http::Method::GET, mk(http::Method::GET, None).headers()));
+    // HEAD 不归门。
+    assert!(!wants(
+        &http::Method::HEAD,
+        mk(http::Method::HEAD, Some("bytes=0-9")).headers()
     ));
-    // 已知小文件：头像 / raw / gist / 资产 / 普通域不进门
-    assert!(!is_download_class(
-        "avatars.githubusercontent.com",
-        "/u/1"
+    // 后缀 / 多段 / 畸形 Range：不归门。
+    assert!(!wants(
+        &http::Method::GET,
+        mk(http::Method::GET, Some("bytes=-500")).headers()
     ));
-    assert!(!is_download_class("raw.githubusercontent.com", "/o/r/main/a.rs"));
-    assert!(!is_download_class(
-        "gist.githubusercontent.com",
-        "/x/raw/f"
+    assert!(!wants(
+        &http::Method::GET,
+        mk(http::Method::GET, Some("bytes=0-9,20-29")).headers()
     ));
-    assert!(!is_download_class("github.com", "/o/r"));
-    assert!(!is_download_class("api.github.com", "/repos/o/r"));
-    // 大小写不敏感
-    assert!(is_download_class("CODELOAD.GITHUB.COM", "/o/r/zip/master"));
+    assert!(!wants(
+        &http::Method::GET,
+        mk(http::Method::GET, Some("garbage")).headers()
+    ));
 }
 
-#[test]
-fn gate_admits_only_get_for_download_classes() {
-    install_seed_table();
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let path = "/o/r/releases/download/v1/a.zip";
-    assert!(admissible(&http::Method::GET, "github.com", path));
-    assert!(!admissible(&http::Method::HEAD, "github.com", path));
-    assert!(!admissible(&http::Method::GET, "github.com", "/o/r"));
-}
-
+/// release 路径形状判定（镜像链归属在用，不该放太松）。
 #[test]
 fn release_download_path_shape_not_too_loose() {
-    install_seed_table();
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    assert!(is_download_class(
+    use crate::server::mitm::download::download_picker::is_release_asset_path;
+    assert!(is_release_asset_path(
         "github.com",
         "/cli/cli/releases/download/v2.0.0/gh.zip"
     ));
-    assert!(!is_download_class("github.com", "/o/r/releases"));
-    assert!(!is_download_class("github.com", "/o/r/releases/tag/v1"));
-    assert!(!is_download_class("api.github.com", "/repos/o/r/releases/assets/1"));
+    assert!(is_release_asset_path(
+        "github.com",
+        "/cli/cli/releases/latest/download/gh.exe"
+    ));
+    assert!(!is_release_asset_path("github.com", "/o/r/releases"));
+    assert!(!is_release_asset_path("github.com", "/o/r/releases/tag/v1"));
+    assert!(!is_release_asset_path(
+        "api.github.com",
+        "/repos/o/r/releases/assets/1"
+    ));
 }
 
 /// 续传 Range 值：绝对起点 = 原起点 + 已交付；终点沿用原区间（无则开区间）。
@@ -203,22 +189,7 @@ fn clone_with_range_overrides_range_only() {
     drop(out);
 }
 
-/// 阶段二钉子 6：Range 分类——0-/X- 开放、A-B 有界、无 Range 整拉、多段/畸形不认。
-#[test]
-fn entry_kind_classifies_three_ways() {
-    assert_eq!(classify_entry(None), EntryKind::Whole, "无 Range = 浏览器整拉");
-    assert_eq!(classify_entry(Some("bytes=0-")), EntryKind::Open);
-    assert_eq!(classify_entry(Some("bytes=1024-")), EntryKind::Open);
-    assert_eq!(classify_entry(Some("bytes=0-262143")), EntryKind::Bounded);
-    assert_eq!(classify_entry(Some("bytes=512-1023")), EntryKind::Bounded);
-    // 多段/畸形不认，按整拉兜底。
-    assert_eq!(classify_entry(Some("bytes=0-99,200-299")), EntryKind::Whole);
-    assert_eq!(classify_entry(Some("bytes=-500")), EntryKind::Whole);
-    assert_eq!(classify_entry(Some("bytes=abc-def")), EntryKind::Whole);
-    assert_eq!(classify_entry(Some("garbage")), EntryKind::Whole);
-}
-
-/// 阶段二钉子 7：初片探大小——Content-Range 抄出总大小（现取现用，不进备忘）。
+/// 初片探大小：Content-Range 抄出总大小，现取现用不进备忘。
 #[test]
 fn total_parsed_from_content_range() {
     let total = parse_content_range("bytes 0-262143/1048576").and_then(|(_, _, t)| t);
@@ -228,15 +199,4 @@ fn total_parsed_from_content_range() {
     assert_eq!(total2, Some(2048));
     // 畸形给 None，不 panic。
     assert!(parse_content_range("nonsense").is_none());
-}
-
-/// 阶段二钉子 9：门槛分流——≤512KB 直通、>512KB 标记派活（阶段二暂直通）。
-#[test]
-fn route_threshold_splits_at_512kb() {
-    assert_eq!(route_for(None), Route::Straight, "未探明走直通");
-    assert_eq!(route_for(Some(0)), Route::Straight);
-    assert_eq!(route_for(Some(512 * 1024)), Route::Straight, "门槛边界含等于");
-    assert_eq!(route_for(Some(512 * 1024 - 1)), Route::Straight);
-    assert_eq!(route_for(Some(512 * 1024 + 1)), Route::Dispatch, "超门槛标记派活");
-    assert_eq!(route_for(Some(10 * 1024 * 1024)), Route::Dispatch);
 }

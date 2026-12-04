@@ -531,9 +531,7 @@ fn rebuild_cached_response(
     resp
 }
 
-/// 回放适配（单条目键的配套）：存的压缩体客户端解得了就原样回放；
-/// 解不了（curl/工具不带压缩声明）→ 现解压交明文并剥压缩与长度头。
-/// 解压失败回 None = 当 miss 交上游。
+/// 回放适配：客户端解得压缩就原样回放，解不了现解压交明文；解压失败当 miss。
 fn replay_fit_client<B>(
     req: &hyper::Request<B>,
     mut hdrs: Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>,
@@ -654,9 +652,7 @@ fn keep_lookup_variant(path: &str, accept: Option<&str>) -> &'static str {
     }
 }
 
-/// keep 骨架键 = 方法 + host + 路径查询 + 变体。编码不分桶：GitHub 给什么存什么
-/// （单条目），回放按客户端声明的解压能力适配——上游回 gzip、浏览器要 br 的
-/// 口径劈叉再也不会造成取侧永远 miss。
+/// keep 骨架键 = 方法 + host + 路径查询 + 变体；编码不分桶，回放按客户端解压能力适配。
 fn live_cache_key(uri: &http::Uri, host: &str, variant: &str) -> String {
     format!("{}{variant}-k", page_cache_key(uri, host))
 }
@@ -1112,9 +1108,7 @@ async fn collect_and_submit_keep(
             }
             // 门检需先解压。
             let enc = response_encoding(&parts.headers);
-            // 单条目键：编码不分桶。守门一行：明文骨架不收——GitHub 对
-            // 不带压缩声明的客户端回 538KB 裸体，收进来既占盘又拖回放带宽
-            // （v6.10 治的就是裸奔）；压缩壳才是要存的东西。
+            // 明文骨架不收（占盘拖带宽），压缩壳才是要存的。
             if enc == "identity" {
                 let mut rebuilt = hyper::Response::builder()
                     .status(parts.status)

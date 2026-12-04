@@ -189,10 +189,7 @@ async fn guide_img(Path(file): Path<String>) -> Response {
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }
-/// 分流 PAC：host 名单来自路由表。
-///
-/// 统计信标拉黑名单：DNS 污染域直连会挂死拖住页面转圈（analytics.google.com
-/// 实测超时），PAC 命中回必败代理（127.0.0.1:9 拒连），浏览器瞬间失败不拖页。
+/// 分流 PAC：host 名单来自路由表；统计信标拉黑（DNS 污染域直连挂死拖页面，命中回必败代理秒死）。
 const PAC_BLOCKED: &[&str] = &["google-analytics.com", "analytics.google.com"];
 
 fn pac_script() -> String {

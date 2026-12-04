@@ -1,7 +1,5 @@
-//! DoH 取公共钥匙：问钥匙铺域名（如 cloudflare-ech.com）的 HTTPS(type65)
-//! 记录，解析出 ech 公钥字节。纯通用服务——给个名字还一把钥匙，按名字缓存
-//! 半小时；谁标了 `ech` 谁来要，本模块不认识任何具体站点。
-//! 通道走 boring h1.1 直连（证书不校验），阿里主查、DNSPod 备查。
+//! DoH 取公共钥匙：问钥匙铺域名的 HTTPS(type65) 记录解析出 ech 公钥，按名缓存半小时；
+//! 通道走 boring h1.1 直连（不验证书），阿里主查、DNSPod 备查。
 
 use boring::base64::decode_block;
 use serde_json::Value;

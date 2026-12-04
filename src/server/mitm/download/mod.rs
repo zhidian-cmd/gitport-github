@@ -1,20 +1,9 @@
-//! download：下载四类唯一接口——向 h1.1 优选机器人领货直通。
-//!
-//! 进门先向 download_picker（h1.1 下载通道优选机器人）领通道：存货秒领；
-//! 没有存货就让它建连+优选（每家启用镜像 1 条 h1.1 + 直连 1 条，2.5s 收割
-//! 窗，零字节 Range 0-0 量爬坡，爬坡升序排名）。领到的通道发真实请求直通。
-//! 领货失败换下一条；全灭（收割/补拨一个通道都没有）直接 502 快速失败——
-//! 总机直连与门内直连腿是同一条路，全灭后再试一遍纯属重复，零镜像配置除外
-//! （那不是失败兜底，是 download 门压根不接手）。
-//!
-//! 门内调度（看门狗兼任）：每个响应体逐帧记账——
-//!   · 不切分：一条通道从头拉到尾（切尾的并行段是新连接，TCP 拥塞窗口从零
-//!     爬坡，每切一刀都把爬热的连接废掉重来，正是"前面快后面慢"的制造者）。
-//!     通道自然拉完健康归栈待命，后续 IDM 新分片来领货秒领复用——带宽聚合
-//!     靠客户端分片数，不靠门内切；
-//!   · 冻结救援：完全无数据 3s（或源流报错）→ 向机器人加单要新通道（存货
-//!     秒领，存货空快拨）→ 从已交付字节发续传 Range 拼接上位，客户端响应
-//!     从头到尾不断。救援连续失败 3 次放弃，回退客户端断点续传。
+//! download：带 Range 请求的唯一接口——向优选机器人领货直通。
+//! 资格判定在总机（wants：GET + 认得的 Range）；无 Range 整拉走总机普通通道。
+//! 领货：存货秒领，没有就 rally（每家镜像 1 条 + 直连 1 条，2.5s 收割窗，Range 0-0 量爬坡）；
+//! 全灭直接 502（门内直连与总机直连同路，再试纯属重复）。
+//! 门内看门狗：不切分，一条通道拉到底（切尾废掉爬热连接），带宽聚合靠客户端分片；
+//! 冻结 3s 或源流报错就加单换通道续传拼接，救援连败 3 次截断交客户端断点续传。
 
 pub(crate) mod download_picker;
 pub(crate) mod merge;
@@ -38,54 +27,27 @@ use std::time::{Duration, Instant};
 use super::quiet;
 use download_picker as picker;
 
-/// 救援静默阈值：完全无数据 3s 才判冻结。独立固定值，与首字节爬坡无关——
-/// 爬坡是"请求发出→首字节"的时延，拿去当稳态帧间隔线会把慢速传输误判成
-/// 阻塞（实测 545ms 爬坡对 550ms 帧间隔曾引发全量误判风暴）。
+/// 救援静默阈值：无数据满 3s 判冻结（固定值，不拿爬坡时延当帧间隔线防慢流误判）。
 const RESCUE_QUIET: Duration = Duration::from_secs(3);
 /// 救援尝试上限：连续失败 N 次放弃该流救援，回退客户端断点续传，杜绝拨号风暴。
 const RESCUE_MAX_ATTEMPTS: u32 = 3;
 /// 救援续传请求预算：含响应头（通道来自存货秒领或快拨，拨号另计）。
 const RESCUE_HEAD_BUDGET: Duration = Duration::from_secs(6);
 
-// ── 入口三分判定（阶段二先建判定层，三路暂都走直通；阶段三接派活循环）──
-/// 初片大小：浏览器无 Range 进门时用它探总大小，兼 1 号片。
-/// 阶段二先定值，阶段三派活循环接下载流时启用（初片 256KB 兼 1 号片）。
-#[allow(dead_code)]
-const PROBE_SEGMENT: u64 = 256 * 1024;
-/// 小文件门槛：总大小 ≤512KB 整条直通，不进派活。
-const STRAIGHT_THRESHOLD: u64 = 512 * 1024;
+// ── 资格判定（总机 switchboard 调用，判定前置不进门口）──
 
-/// Range 进门分三路：开放（0-/X- 探测或整拉）、有界（A-B 真实片）、
-/// 无 Range（浏览器整拉）；多段/畸形不认。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EntryKind {
-    Open,    // 开放区间：固定直连直通
-    Bounded, // 有界区间：IDM 真实片
-    Whole,   // 无 Range：浏览器整拉
-}
-fn classify_entry(range: Option<&str>) -> EntryKind {
-    let Some(v) = range else { return EntryKind::Whole };
-    match parse_range(v) {
-        // 有起点有终点 = 有界真实片；有起点无终点 = 开放（探测/整拉）。
-        Some((_, Some(_))) => EntryKind::Bounded,
-        Some((_, None)) => EntryKind::Open,
-        // 多段/畸形/后缀都不认——按整拉处理，交给下游原样转发。
-        None => EntryKind::Whole,
-    }
-}
-
-/// 分流判定：总大小未探明（None）走直通探大小；≤512KB 整条直通；
-/// >512KB 标记派活（阶段二暂仍直通，阶段三接线）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Route {
-    Straight, // 整条直通
-    Dispatch, // 交派活循环（阶段二暂直通）
-}
-fn route_for(total: Option<u64>) -> Route {
-    match total {
-        Some(t) if t > STRAIGHT_THRESHOLD => Route::Dispatch,
-        _ => Route::Straight,
-    }
+/// 总机资格判定：GET + 认得的 Range（bytes=A-B / A-）才归下载门。
+/// 畸形/多段/后缀 Range 与无 Range 都不算——交总机原样转发。
+pub(in crate::server::mitm) fn wants(
+    method: &http::Method,
+    headers: &http::HeaderMap,
+) -> bool {
+    method == http::Method::GET
+        && headers
+            .get("range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_range)
+            .is_some()
 }
 
 /// 同资产并发分片共享一次建连+优选，谁先进门谁操盘。
@@ -105,35 +67,14 @@ pub(crate) const DOWNLOAD_HOSTS: [&str; 6] = [
     "media.githubusercontent.com",
 ];
 
-/// host 是否下载域（host 级判定；github.com 的 /releases/download 路径判定
-/// 另见 is_download_class）。总机 host_class 回退分类同用此函数。
+/// host 是否下载域（host 级判定）。机器人 host_class 回退分类在用
+/// （下载域拨号文案区分），下载门资格判定已不看域名。
 pub(crate) fn is_download_host(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     DOWNLOAD_HOSTS.contains(&h.as_str())
 }
 
-/// 四类进门判定（路径判定 + 硬编码下载域清单）。
-///
-/// - release：github.com `/releases/download` 路径（路径判定代码表达）
-///   + 下载域直击（302 落点被客户端直发）
-/// - codeload：源码包（硬编码下载域）
-/// - 视频 / 图片：媒体 CDN（content-type 真伪由响应校验兜住：HTML/≥300 换下家）
-pub(crate) fn is_download_class(host: &str, path: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    if picker::is_release_asset_path(&h, path) {
-        return true;
-    }
-    is_download_host(&h)
-}
-
-/// 进门资格：四类 + GET。
-pub(crate) fn admissible(method: &http::Method, host: &str, path: &str) -> bool {
-    method == http::Method::GET && is_download_class(host, path)
-}
-
-/// 门入口：四类 GET 向优选机器人领货直通。存货秒领；没有就建连+优选。
-/// 全灭直接 502（总机直连与门内直连腿同路，交回总机纯属重复）；零镜像配置
-/// 才不接手交总机。
+/// 门入口：资格已由总机判过，存货秒领/没有 rally/再空补拨，全灭 502。
 pub(in crate::server::mitm) async fn enter(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,
@@ -141,29 +82,10 @@ pub(in crate::server::mitm) async fn enter(
     _info: &super::UpstreamInfo,
 ) -> Option<hyper::Response<BoxBody>> {
     let path = super::path_of(out.uri());
-    if !admissible(out.method(), host, &path) {
-        return None;
-    }
+    // 镜像链归属域（release 路径归 release-assets，其余归本身），rally/补拨/救援发车用。
     let chain_host = picker::mirror_chain_host(host, &path);
-    let chain = picker::mirror_chain(&chain_host);
-    if chain.is_empty() {
-        return None; // 零镜像配置：download 门不接手，总机直连是唯一正路
-    }
     // 通道名：剥 Range 的初始 URL。
     let key = format!("https://{host}{path}");
-
-    // 入口三分判定（阶段二）：开放区间固定直连、无 Range 浏览器整拉、
-    // 有界区间 IDM 真实片。三路当前都走直通（行为不变），判定先就位、
-    // 打点留痕；阶段三把 Bounded/Whole 的大片 route_for=Dispatch 接到派活循环。
-    let kind = classify_entry(out.headers().get("range").and_then(|v| v.to_str().ok()));
-    if quiet::first_time("dl-kind", &key) {
-        // 总大小此刻未探（None）→ route_for 判 Straight；真实分流在拿到响应头后
-        // 由 wrap_rescuable 的 total 承接，阶段三接派活循环时再从那里取。
-        let route = route_for(None);
-        (log)(&format!(
-            "[下载门] {host}{path} 入口判定 {kind:?} 路由 {route:?}（阶段二暂全直通）"
-        ));
-    }
 
     // 同资产并发分片共享一次建连+优选。
     let gate = {
@@ -172,9 +94,7 @@ pub(in crate::server::mitm) async fn enter(
     };
     let _g = gate.lock().await;
 
-    // 领货循环：存货秒领 → 发真实请求直通；失效换下一条；存货空且没 rally
-    // 过就建连+优选一次；之后存货空则加单补拨（镜像轮转+直连混编）。
-    // 全灭直接 502，不再交总机（同路重复）。
+    // 领货循环：存货秒领 → 失效换下一条 → 存货空先 rally 再补拨 → 全灭 502。
     let mut rallied = false;
     loop {
         let mut ch = match picker::take(&key, 1).into_iter().next() {
@@ -196,8 +116,7 @@ pub(in crate::server::mitm) async fn enter(
                     names.join("/"),
                     t0.elapsed().as_millis()
                 ));
-                // 爬坡序整批入存货：最快的排最前，下一个领货即得；其余待机
-                // （切尾/后续分片/救援随领，绝不闲置拨号）。
+                // 爬坡序整批入存货，最快排最前，其余待机随领。
                 picker::stock_put(&key, ranked);
                 continue;
             }
@@ -260,16 +179,16 @@ fn url_host(url: &str) -> Option<String> {
 
 /// 冻结救援共享的只读参数（看门狗与后台任务共用）。
 struct RescueCtx {
-    /// 资产通道名（剥 Range 的初始 URL），同时是续传请求的直连起点 URL。
+    /// 资产通道名（剥 Range 的初始 URL），兼续传请求的直连起点。
     key: String,
-    /// 原请求方法（恒 GET）与头快照，续传请求按原样重放（Range 另行覆盖）。
+    /// 原请求方法与头快照，续传按原样重放（Range 另行覆盖）。
     method: http::Method,
     headers: Vec<(http::header::HeaderName, http::header::HeaderValue)>,
-    /// 原请求 Range 起点；无 Range = 0。
+    /// 原请求 Range 起点。
     range_start: u64,
-    /// 原请求 Range 终点（含）；无 Range = None。
+    /// 原请求 Range 终点（含）。
     range_end: Option<u64>,
-    /// 整对象总长（Content-Range 尾段 / Content-Length），对齐校验用。
+    /// 整对象总长，对齐校验用。
     total: Option<u64>,
     /// 镜像链键（救援快拨发车用）。
     chain_host: String,
@@ -278,7 +197,7 @@ struct RescueCtx {
     log: LogFn,
 }
 
-/// 下载门响应包看门狗：非 200/206 或范围不可解析的原样返回不包。
+/// 响应包看门狗：非 200/206 或范围不可解析的原样返回不包。
 #[allow(clippy::too_many_arguments)]
 fn wrap_rescuable(
     resp: hyper::Response<BoxBody>,
@@ -297,9 +216,9 @@ fn wrap_rescuable(
     if st != http::StatusCode::OK && st != http::StatusCode::PARTIAL_CONTENT {
         return resp;
     }
-    // 原请求区间：bytes=A-B / bytes=A-；后缀或多段范围不认识，不包。
+    // 原请求区间：wants 已保证有认得的 Range，此分支理论不可达，真到达不包原样回。
     let Some(req_range) = out.headers().get("range").and_then(|v| v.to_str().ok()) else {
-        return wrap_plain(resp, src, key, out, chain_host, log, host, path);
+        return resp;
     };
     let Some((range_start, range_end)) = parse_range(req_range) else {
         return resp;
@@ -338,47 +257,7 @@ fn wrap_rescuable(
     hyper::Response::from_parts(parts, BoxBody::new(wd))
 }
 
-/// 无 Range 的裸响应同样包看门狗（续传按 bytes=N- 开区间）。
-#[allow(clippy::too_many_arguments)]
-fn wrap_plain(
-    resp: hyper::Response<BoxBody>,
-    src: picker::Channel,
-    key: &str,
-    out: &hyper::Request<BoxBody>,
-    chain_host: &str,
-    log: &LogFn,
-    host: &str,
-    path: &str,
-) -> hyper::Response<BoxBody> {
-    let total = resp
-        .headers()
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok());
-    let headers: Vec<_> = out
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let ctx = Arc::new(RescueCtx {
-        key: key.to_string(),
-        method: out.method().clone(),
-        headers,
-        range_start: 0,
-        range_end: None,
-        total,
-        chain_host: chain_host.to_string(),
-        label: format!("{host}{path}"),
-        log: log.clone(),
-    });
-    let (parts, body) = resp.into_parts();
-    let wd = Watchdog::new(body, src, ctx);
-    hyper::Response::from_parts(parts, BoxBody::new(wd))
-}
-
-/// 静默自唤醒定时器：冻结时底层 body 不会再唤醒 waker，靠它到点主动唤醒
-/// poll_frame 执行判阻塞。deadline 随 last_data 前移：每次数据到达后重新挂表，
-/// 只有真正静默满阈值才会 fired，健康连接（哪怕很慢）不会误触发。
+/// 静默自唤醒定时器：冻结时底层 body 不再唤醒 waker，靠它到点主动唤醒判阻塞。
 struct QuietTimer {
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
@@ -388,8 +267,7 @@ impl QuietTimer {
         Self { sleep: None }
     }
 
-    /// 注册唤醒并返回静默是否已满阈值。deadline 变化（数据到达/换通道）
-    /// 即重建 Sleep；到期后 Sleep 保持 Ready 直到下次数据前移 deadline。
+    /// 注册唤醒并返回静默是否满阈值；deadline 随 last_data 前移重建。
     fn poll(&mut self, cx: &mut Context<'_>, last_data: Instant, threshold: Duration) -> bool {
         let deadline = tokio::time::Instant::from_std(last_data) + threshold;
         match self.sleep.as_mut() {
@@ -402,8 +280,7 @@ impl QuietTimer {
 
 /// 当前供数源。
 enum Source {
-    /// 直读体：初始原通道、救援替换后的续传体都是它（1:1 读写，客户端位置
-    /// = 源位置）。ch = None 表示已被杀（过渡态）。
+    /// 直读体（1:1 读写）；ch = None 表示已被杀。
     Live {
         body: BoxBody,
         ch: Option<picker::Channel>,
@@ -413,22 +290,19 @@ enum Source {
 /// 供数一步的结局：返回 Pending / 完结 / 杀源重救。
 enum Act {
     Wait,
-    /// 源死亡，需要杀源并触发救援（救援不可用时由救援路径截断）。
+    /// 源死亡，杀源触发救援。
     Rescue,
-    /// 自然完结（源健康读尽）。
+    /// 自然完结。
     Finish,
 }
 
-/// 看门狗响应体：逐帧记账——
-///   · 冻结救援：完全无数据 3s（或源流报错）→ 加单要新通道 → 从已交付
-///     字节续传拼接上位。原源中途复活则救援作废（仅损失一次拨号）。
-///     救援连续失败 3 次 → 响应截断（客户端断点续传兜底）。
+/// 看门狗响应体：冻结 3s 或源流报错就换通道续传拼接，救援连败 3 次截断。
 struct Watchdog {
     source: Source,
-    /// 源已死标记（体报错/被杀）：等救援结果，救援没了才截断。
+    /// 源已死标记：等救援结果，救援没了才截断。
     dead: bool,
     rescue: Option<tokio::sync::oneshot::Receiver<Result<(picker::Channel, BoxBody), String>>>,
-    /// 触发救援时的 delivered 快照：结果到达时对比判"原源已复活"。
+    /// 触发救援时的 delivered 快照：对比判"原源已复活"。
     triggered_at: Option<u64>,
     delivered: u64,
     last_data: Instant,
@@ -657,8 +531,7 @@ impl http_body::Body for Watchdog {
     }
 }
 
-/// 救援执行：机器人加单（存货秒领，存货空快拨）→ 按已交付字节发续传
-/// Range → 校验对齐 → 交回 (新通道, 响应体)。
+/// 救援执行：存货秒领或快拨新通道，按已交付字节发续传 Range，对齐校验后交回。
 async fn rescue_run(
     ctx: &RescueCtx,
     delivered: u64,

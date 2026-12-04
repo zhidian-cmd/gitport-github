@@ -1,17 +1,8 @@
-//! h1.1 下载通道优选机器人：镜像的一切归这里（链清单、URL 模板/占位符填充、
-//! 请求构造（剥身份头、注入镜像 UA）、响应校验、用法试探），更是有主动性的
-//! 下载通道优选机器人——另一个模块（download 门）收总机 URL 后向它申请：
-//!   · 建连（rally）：每家启用镜像 1 条 h1.1 + 直连 1 条 h1.1 并发拨号，
-//!     2.5s 收割窗、提前建完提前收；
-//!   · 优选：每条活通道按 URL 发零字节请求（Range 0-0）量爬坡；第一名出
-//!     结果后只等 200ms 收尾窗，窗内爬完的都收，窗到点没爬完的直接掐断
-//!     （慢腿不值得等、更不值得进架，真缺通道时补拨现拨），存活者爬升序
-//!     排名；
-//!   · 交付：爬坡序交货（无 Range 要 1 条爬坡最短的；有 Range 每分片领 1 条）；
-//!     爬坡等价（差 ≤200ms）的通道视为同档，窗内按来源均衡发放——每个来源
-//!     提供的通道都被轮到，不闷头耗死一家；
-//!   · 账户统一：通道不在这里存货，拨成后一律记进通道架（rack），领/还/救援
-//!     补拨全走架，架按完整 URL 分桶——跳后落点只在本文件桶内复用，不串文件。
+//! h1.1 下载通道优选机器人：镜像链、URL 模板填充、请求构造、响应校验归这里。
+//! download 门收总机 URL 后向它申请：rally 并发建全套（每家镜像 1 条 + 直连 1 条，2.5s 收割窗），
+//! 零字节 Range 0-0 量爬坡优选（第一名出结果只等 200ms 收尾窗），爬坡序交货；
+//! 爬坡等价（差 ≤200ms）视为同档按来源均衡发放；通道拨成后一律记进通道架（rack），
+//! 领/还/补拨全走架，架按完整 URL 分桶不串文件。
 use crate::robot::hands as dial;
 use crate::robot::hands::Dialed;
 use crate::server::upstream;
@@ -27,9 +18,7 @@ use std::time::{Duration, Instant};
 pub(crate) use super::rack::Channel;
 use super::rack;
 
-/// 镜像解析缓存：域名 → (锁定 IP, 到期时刻)。系统 DNS 每次可能给不同 IP，
-/// 同列通道 10 分钟内锁同一台服务器，速度账才不串味（与钥匙铺缓存同思路）。
-/// 只缓存镜像域名（直连走表内 IP 游标，不进这里）。
+/// 镜像解析缓存：域名 → (锁定 IP, 到期)，10 分钟内同列锁同一台服务器防速度账串味。
 const MIRROR_DNS_TTL: Duration = Duration::from_secs(600);
 fn mirror_dns() -> &'static Mutex<HashMap<String, (String, Instant)>> {
     static M: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
@@ -45,8 +34,7 @@ fn dns_cached(host: &str) -> Option<String> {
     }
 }
 
-/// 解析一次并存缓存：从系统 DNS 结果里取第一个 IPv4，锁 10 分钟。
-/// 返回锁定的 IP；解析失败交 None（腿交空）。
+/// 解析一次取首个 IPv4 存缓存锁 10 分钟，返回锁定 IP；失败交 None。
 async fn dns_resolve_and_pin(host: &str) -> Option<String> {
     let addrs = dial::resolve(host, 443).await.ok()?;
     let ip = addrs
@@ -62,9 +50,7 @@ async fn dns_resolve_and_pin(host: &str) -> Option<String> {
 }
 
 
-/// 下载门镜像链归属域：媒体 CDN 四域 + release 资产两域。
-/// release 请求归属 release-assets（302 落点），直击时归属 objects 本身；
-/// 其余域（raw/gist/avatars 等普通流量）无镜像概念，查链一律空。
+/// 镜像链归属域（媒体 CDN 四域 + release 资产两域）；其余域无镜像概念。
 const CHAIN_HOSTS: &[&str] = &[
     "user-images.githubusercontent.com",
     "private-user-images.githubusercontent.com",
@@ -73,8 +59,7 @@ const CHAIN_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
 ];
 
-/// 下载门镜像链：直接查 settings.json 注册表（唯一真源），
-/// 筛出显示开启且未标红的镜像当扁平名单；域不在归属列表 = 空链。
+/// 镜像链：查 settings.json 注册表，筛开启且未标红的当扁平名单；域不归属 = 空链。
 pub(crate) fn mirror_chain(chain_host: &str) -> Vec<String> {
     if !CHAIN_HOSTS.contains(&chain_host) {
         return Vec::new();
@@ -266,9 +251,7 @@ fn mirror_url(mirror: &str, orig_url: &str) -> String {
     fill_template(tpl, mirror, orig_url)
 }
 
-/// 拼到镜像路径后的原链接：带 query 时必须先编码。
-/// 否则 `?sp=...&sig=...` 会被镜像站当成它自己的 query，转发路径只剩 `?` 之前，
-/// release-assets 这类签名 URL 就会 404。无 query 的普通 release 路径保持原样。
+/// 拼到镜像路径后的原链接：带 query 先编码，否则签名参数被镜像吞成自己的 query 而 404。
 fn url_for_suffix(orig_url: &str) -> String {
     if orig_url.contains('?') {
         utf8_percent_encode(orig_url, UNRESERVED_SET).to_string()
@@ -416,12 +399,11 @@ pub(crate) fn retire(key: &str) {
     rack::retire(key);
 }
 
-/// 直连 h1.1 通道：通道架领货（存货秒领、缺了并发补拨，上限死顶 32/IP·128
-/// 总）；表外（跟跳落点等未受管 host）查系统 DNS 真名拨（带 SNI）。表内全灭
-/// 不问系统 DNS：解析出来的还是同一批边缘 IP，没新信息，直接失败交镜像腿/502。
+/// 直连 h1.1 通道：架领货（上限 32/IP·128 总）；表外 host 走系统 DNS 真名拨，
+/// 表内全灭不问系统 DNS（解析出的还是同一批 IP，没新信息）。
 async fn direct_h1_rally(key: &str, host: &str, want: usize, window: Duration, log: &LogFn) -> Vec<Channel> {
     let mut out: Vec<Channel> = Vec::new();
-    // 通道架拨号原语带回身份（编号/IP/出生爬坡）并记列头账；领/还仍由架统一管。
+    // 架拨号原语带回身份并记列头账；领/仍由架统一管。
     out.extend(rack::borrow(key, host, want, window, log).await);
     if out.is_empty() && want > 0 {
         if crate::pool::route::dial_targets(host).is_some() {
@@ -449,8 +431,8 @@ async fn direct_h1_rally(key: &str, host: &str, want: usize, window: Duration, l
     out
 }
 
-/// 镜像 h1.1 通道腿：TLS 拨号（ALPN 只报 http/1.1）→ h1 握手。
-/// 链条目是带 scheme 的完整串，拨号用裸域名，name 保留全串（模板查找与日志用它）。
+/// 镜像 h1.1 通道腿：按缓存 IP 拨（锁同一台服务器防速度账串味），TLS + h1 握手。
+/// 链条目带 scheme，拨号用裸域名，name 保留全串（模板查找与日志用）。
 async fn mirror_h1_channel(
     m: String,
     tx: tokio::sync::mpsc::Sender<Result<Channel, String>>,
@@ -460,8 +442,7 @@ async fn mirror_h1_channel(
         .trim_start_matches("http://")
         .to_string();
     let r = async {
-        // 镜像腿必须带 SNI（CF 多租户缺 SNI 直接拒 ClientHello）。按缓存 IP 拨：
-        // 命中就锁同一台服务器；没命中解析一次存 10 分钟再拨——速度账不串味。
+        // 镜像腿必须带 SNI（CF 多租户缺 SNI 拒 ClientHello）；无缓存解析一次锁 10 分钟。
         let t0 = Instant::now();
         let ip = match dns_cached(&bare) {
             Some(ip) => ip,
@@ -485,9 +466,7 @@ async fn mirror_h1_channel(
     let _ = tx.send(r).await;
 }
 
-/// 建连+优选（主动性主场）：并发建全套 h1.1（每家启用镜像 1 条 + 直连 1 条），
-/// 2.5s 收割窗提前建完提前收；然后每条活通道按 URL 发零字节请求（Range 0-0）
-/// 量爬坡，爬坡升序排名交货。全灭交空清单（调用方置熔断交回总机兜底）。
+/// 建连+优选：并发建全套 h1.1（2.5s 收割窗）→ 零字节量爬坡 → 爬坡升序交货，全灭交空清单。
 pub(crate) async fn rally(
     host: &str,
     chain_host: &str,
@@ -550,9 +529,7 @@ pub(crate) async fn rally(
     if built.is_empty() {
         return Vec::new();
     }
-    // 零字节爬坡优选：并发探测全部；第一名出结果后只开 200ms 收尾窗，窗内
-    // 爬完的都收，窗到点还没爬完的直接掐断（连接随任务 Drop 断连）——慢腿
-    // 不值得等，更不值得进存货，真缺通道时补拨现拨。
+    // 零字节爬坡优选：第一名出结果只等 200ms 收尾窗，窗到点没爬完的掐断——慢腿不值得进架。
     let (ptx, mut prx) = tokio::sync::mpsc::channel(built.len());
     for mut ch in built {
         let Ok(probe) = clone_with_range(out, "bytes=0-0") else {
@@ -603,9 +580,7 @@ pub(crate) async fn rally(
     ranked
 }
 
-/// 零字节优选：按 URL 发 Range: bytes=0-0，头+首字节到手即量出爬坡；
-/// 体只有 1 字节，读到 EOF（连接 keep-alive 可复用，通道存活）。
-/// 不支持 Range 的腿（回 200 整文件）在校验处直接淘汰——对续传/切尾无用。
+/// 零字节优选：Range 0-0 量爬坡，读到 EOF 即连接存活；不支持 Range 的腿淘汰。
 async fn probe_owned(
     ch: &mut Channel,
     probe: hyper::Request<BoxBody>,
@@ -703,10 +678,7 @@ fn same_site_redirect(cur: &str, loc: &str) -> Result<String, String> {
     Ok(format!("{origin}{loc}"))
 }
 
-/// 在通道上发请求（门取货后的真实请求 / 零字节探测共用）。
-/// 镜像通道同站 3xx 手动跟 1 跳（CF 类镜像把未编码路径 307 到规范编码
-/// 路径，服务端不代跟）；直连通道手动跟 3xx（最多 3 跳，逐跳换血通道句柄）。
-/// 返回 (响应, 跟跳终点 URL)：跟过跳或 resolved 有变时给出。
+/// 在通道上发请求（真实请求/零字节探测共用）：镜像 3xx 跟 1 跳、直连跟 3 跳，返回 (响应, 跟跳终点)。
 pub(crate) async fn fetch_on_chan(
     ch: &mut Channel,
     out: &hyper::Request<BoxBody>,
@@ -835,9 +807,7 @@ fn validate_leg(
     Ok(())
 }
 
-/// 加单补拨（库存空了现场拨）：镜像轮转 + 直连混编 n 条，先建先用；
-/// 未测爬坡 = None，门领货时它们排在库存（已测）之后自然形成先后。
-/// 在外通道顶到硬顶就少拨或不拨（上限账在通道架）。
+/// 加单补拨：镜像轮转 + 直连混编 n 条先建先用，未测爬坡排已测之后，上限账在架。
 pub(crate) async fn topup(
     key: &str,
     host: &str,

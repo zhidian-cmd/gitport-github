@@ -1,5 +1,4 @@
 //! 震荡率探针：同一套 EWMV 公式喂三种到达模式，看 CV 到底在测什么。
-//!
 //! 运行：cargo test --test probe_volatility -- --nocapture
 
 /// EWMV 参数（照 v4 规格：速度 α=0.2，方差 β=0.15；间隔下限 1ms）

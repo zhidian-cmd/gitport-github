@@ -196,9 +196,7 @@ fn stream_start_rejects_206_without_range() {
     );
 }
 
-/// 等价窗来源均衡：爬坡相近（差 ≤200ms）的通道按发放次数轮转——每个来源
-/// 提供的通道都被均衡消耗；明显更快的（出窗）严格爬坡序优先；全未测爬坡
-/// （补拨腿）视为全等价。
+/// 等价窗来源均衡：差 ≤200ms 视为同档轮转发放，出窗的严格爬坡序优先，全未测视为全等价。
 #[test]
 fn balanced_index_rotates_among_equivalent_sources() {
     let ms = |v: u64| Some(Duration::from_millis(v));
@@ -316,7 +314,7 @@ fn mirror_chain_filters_enabled_and_gates_hosts() {
     crate::settings::save_worker_mirrors(Vec::new());
 }
 
-/// 阶段二钉子 5：镜像解析缓存——10 分钟内锁同 IP，过期后重新解析。
+/// 镜像解析缓存：10 分钟内锁同 IP，过期重新解析。
 #[test]
 fn mirror_dns_cache_pins_ip_until_expiry() {
     let host = "cache-test.example.invalid";

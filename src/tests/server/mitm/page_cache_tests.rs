@@ -91,7 +91,7 @@ fn search_query_normalization() {
     // 非 /search：原样保留（顺序与 p=1 都不动）
     let repo = mk("/octocat/repo/issues", Some("q=1&page=2"));
     assert!(repo.contains("?q=1&page=2"), "其他路径的查询串不能被归一化");
-    // v6.2：默认页显式补 p=1（无 p 的键里必须出现 p=1）
+    // 默认页显式补 p=1（无 p 的键里必须出现 p=1）
     assert!(base.contains("p=1"), "无 p 的搜索键应补 p=1: {base}");
     // 翻到第 N 页不能被合并成第一页
     let p2 = mk("/search", Some("q=rust&type=repositories&p=2"));

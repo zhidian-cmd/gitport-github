@@ -24,8 +24,9 @@ pub(super) async fn dispatch(
     axum::response::Response<BoxBody>,
 > {
     let is_simple = is_simple(out_body.method());
-    // 下载门：四类 GET 通道池直通；仅零镜像配置不接手回原链路（全灭直接 502）。
-    if is_simple {
+    // 下载门：带认得 Range 的 GET 全归门（资格判定前置，与分片同构）。
+    // 镜像有货吃镜像+直连混编，零镜像直连腿独立发车，门自足；全灭直接 502。
+    if is_simple && download::wants(out_body.method(), out_body.headers()) {
         if let Some(resp) = download::enter(log, out_body, host, info).await {
             return Ok((resp, "download"));
         }
