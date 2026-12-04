@@ -16,13 +16,17 @@ fn strand_count_formula() {
     assert_eq!(strand_count(64 * 1024 * 1024 - SEGMENT_BYTES), 511);
 }
 
-/// 引路判定钉子：两域全域 + 媒体扩展名跨域命中，query 不碍事。
+/// 引路判定钉子：三域全域 + 媒体扩展名跨域命中，query 不碍事。
 #[test]
 fn takes_routing() {
     use super::takes;
     // 域级全域。
     assert!(takes("github.githubassets.com", "/assets/x.js"));
     assert!(takes("camo.githubusercontent.com", "/anything/noext"));
+    assert!(takes(
+        "viewscreen.githubusercontent.com",
+        "/static/assets/7139-928d6cf155507665e54e.js"
+    ));
     // 扩展名级：任何域。
     assert!(takes("github.com", "/doc/logo.svg"));
     assert!(takes("raw.githubusercontent.com", "/a/b/c.png?token=x"));

@@ -1,5 +1,5 @@
 //! 通用分片拉取器：给 URL，还你完整内容。总机引路（模块→下载门→总机直连
-//! 判序第一环）——githubassets/camo 全域 + 任何域的媒体扩展名路径都进这里。
+//! 判序第一环）——githubassets/camo/viewscreen 全域 + 任何域的媒体扩展名路径都进这里。
 //! 姿势（原资产库绝活，缓存已退役）：按 host 要 h2 通道（池子有就给、没有
 //! 现场建），128KB 初片既探总大小又当 1 号分片；剩余 ÷128KB 向上取整（无
 //! 顶格）每段等分，同一条 h2 通道并发开流；全部到齐按序合并校验后直接回给
@@ -20,8 +20,12 @@ const SEGMENT_BYTES: u64 = 128 * 1024;
 const HEAD_STALL_SECS: u64 = 30;
 const BODY_STALL_SECS: u64 = 30;
 
-/// 域级接管：两域全域进模块。
-const SHARD_HOSTS: &[&str] = &["github.githubassets.com", "camo.githubusercontent.com"];
+/// 域级接管：三域全域进模块。
+const SHARD_HOSTS: &[&str] = &[
+    "github.githubassets.com",
+    "camo.githubusercontent.com",
+    "viewscreen.githubusercontent.com",
+];
 
 /// 媒体扩展名：任何域路径长这个长相就进模块（主站 .png 跳牌的落点、raw
 /// 图片、user-images 内嵌视频全被罩住）。
