@@ -1,19 +1,19 @@
-/// 段数公式钉子：剩余 ÷256KB 向上取整，无顶格——几就是几，不稀碎不排队。
+/// 段数公式钉子：剩余 ÷128KB 向上取整，无顶格——几就是几，不稀碎不排队。
 #[test]
 fn strand_count_formula() {
     use super::{strand_count, SEGMENT_BYTES};
     // 剩余 1KB：1 段（不足一片也开一片）。
     assert_eq!(strand_count(1024), 1);
-    // 剩余恰好 256KB：整 1 段。
+    // 剩余恰好 128KB：整 1 段。
     assert_eq!(strand_count(SEGMENT_BYTES), 1);
-    // 剩余 256KB+1B：2 段（向上取整）。
+    // 剩余 128KB+1B：2 段（向上取整）。
     assert_eq!(strand_count(SEGMENT_BYTES + 1), 2);
-    // 剩余 900KB：4 段（256×3=768 不够，向上取整）。
-    assert_eq!(strand_count(900 * 1024), 4);
-    // 剩余 6.75MB（7MB 总长减 256KB 初片）：27 段（顶格已废，是几开几）。
-    assert_eq!(strand_count(7 * 1024 * 1024 - SEGMENT_BYTES), 27);
-    // 剩余 63.75MB：255 段，无上限硬开。
-    assert_eq!(strand_count(64 * 1024 * 1024 - SEGMENT_BYTES), 255);
+    // 剩余 900KB：8 段（128×7=896 不够，向上取整）。
+    assert_eq!(strand_count(900 * 1024), 8);
+    // 剩余 6.875MB（7MB 总长减 128KB 初片）：55 段（顶格已废，是几开几）。
+    assert_eq!(strand_count(7 * 1024 * 1024 - SEGMENT_BYTES), 55);
+    // 剩余 63.875MB：511 段，无上限硬开。
+    assert_eq!(strand_count(64 * 1024 * 1024 - SEGMENT_BYTES), 511);
 }
 
 /// 引路判定钉子：两域全域 + 媒体扩展名跨域命中，query 不碍事。
