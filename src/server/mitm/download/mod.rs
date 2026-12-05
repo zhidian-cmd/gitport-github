@@ -205,19 +205,16 @@ async fn first_slice_race(
     let mut racers: Vec<Racer> = Vec::new();
     for ch in chans {
         let Ok(req) = wire::request_for_url(out, key) else { continue };
+        let ch_id = ch.id;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let racer = Racer {
-            id: ch.id,
-            done: Arc::new(AtomicBool::new(false)),
-            stop: Arc::new(tokio::sync::Notify::new()),
-            win: Arc::new(tokio::sync::Notify::new()),
-            rx: Some(rx),
-        };
-        let (done, stop, win) = (racer.done.clone(), racer.stop.clone(), racer.win.clone());
-        racers.push(racer);
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let win = Arc::new(tokio::sync::Notify::new());
+        let (done2, stop2, win2) = (done.clone(), stop.clone(), win.clone());
         let key2 = key.to_string();
         let log2 = log.clone();
         tokio::spawn(async move {
+            let (done, stop, win) = (done2, stop2, win2);
             let mut ch = ch;
             let counter = ch.counter.clone();
             let t0 = Instant::now();
@@ -300,13 +297,22 @@ async fn first_slice_race(
                     }
                     picker::retire(&key2, ch.id);
                     drop(ch);
+                    done.store(true, Ordering::Relaxed);
                 }
                 Err(LegFail::Dead(_)) => {
                     // 死腿：户口除名，连接随 Drop 断连。
                     picker::retire(&key2, ch.id);
                     drop(ch);
+                    done.store(true, Ordering::Relaxed);
                 }
             }
+        });
+        racers.push(Racer {
+            id: ch_id,
+            done,
+            stop,
+            win,
+            rx: Some(rx),
         });
     }
 
@@ -819,10 +825,11 @@ impl http_body::Body for CountingBody {
     fn size_hint(&self) -> http_body::SizeHint {
         let mut h = self.inner.size_hint();
         let pre: u64 = self.pre.iter().map(|b| b.len() as u64).sum();
-        h.set_lower(h.lower().saturating_add(pre));
+        // 先抬 upper 再抬 lower：set_lower 断言 lower <= upper。
         if let Some(u) = h.upper() {
             h.set_upper(u.saturating_add(pre));
         }
+        h.set_lower(h.lower().saturating_add(pre));
         h
     }
 
