@@ -1,5 +1,5 @@
 //! 总机：URL 级分诊单点，进门判一次即分流——缓存近路/302 近路/分片/下载门/直连。
-use super::super::protocol::{full_body, BoxBody};
+use super::super::protocol::{empty_body, full_body, BoxBody};
 use super::{
     download, gh_defuse, get_direct, mitm_unavailable, page_cache, redirect_memo, shard_fetch,
     UpstreamInfo,
@@ -11,6 +11,14 @@ use http::{Method, StatusCode};
 /// 简单请求判定：GET/HEAD 才有下载门/缓存语义。
 fn is_simple(method: &Method) -> bool {
     matches!(method, &Method::GET | &Method::HEAD)
+}
+
+/// 遥测名单：命中不转发，本地直接 204。
+pub(in crate::server::mitm) fn is_telemetry(host: &str, path: &str) -> bool {
+    host == "collector.github.com"
+        || host == "alive.github.com"
+        || host == "ads.pixiv.net"
+        || (host == "api.github.com" && path.starts_with("/_private/browser/"))
 }
 
 /// 分片名单：三域全域接管。
@@ -59,6 +67,14 @@ pub(super) async fn dispatch(
     (axum::response::Response<BoxBody>, &'static str),
     axum::response::Response<BoxBody>,
 > {
+    // 近路零：前端遥测吞掉，直接 204（体已被缓冲读干，无需排干）。
+    if is_telemetry(host, path) {
+        let resp = hyper::Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(empty_body())
+            .unwrap();
+        return Ok((resp, "telemetry"));
+    }
     // 近路一：页面缓存秒答（仅 github.com GET）。
     if let Some(cached) = page_cache::cache_take(log, req, host) {
         return Ok((cached, "cache"));

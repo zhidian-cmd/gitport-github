@@ -47,6 +47,7 @@ fn release_asset_path_gate() {
 
 #[test]
 fn telemetry_paths_intercepted_only() {
+    use crate::server::mitm::switchboard::is_telemetry;
     assert!(is_telemetry(
         "api.github.com",
         "/_private/browser/rum?ddforward=x"

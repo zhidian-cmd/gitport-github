@@ -143,12 +143,6 @@ async fn proxy_http(
             *v = HeaderValue::from_static("codeload.github.com");
         }
     }
-    // 前端遥测读掉请求体回 204。
-    if is_telemetry(&host, &path_of(req.uri())) {
-        let _ = http_body_util::BodyExt::collect(req.into_body()).await;
-        return no_content();
-    }
-
     let info = UpstreamInfo::default();
     // 页面缓存/302 记忆/分片/下载门/直连的分诊全在 switchboard 总机。
     let Ok(out) = upstream::upstream_request(&req, &host) else {
@@ -350,21 +344,6 @@ async fn stream_passthrough(
         }
     }
 }
-/// 前端遥测端点：不转发，直接 204。
-fn is_telemetry(host: &str, path: &str) -> bool {
-    host == "collector.github.com"
-        || host == "alive.github.com"
-        || host == "ads.pixiv.net"
-        || (host == "api.github.com" && path.starts_with("/_private/browser/"))
-}
-
-fn no_content() -> axum::response::Response<BoxBody> {
-    axum::response::Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .body(protocol::empty_body())
-        .unwrap()
-}
-
 pub(super) fn path_of(uri: &http::Uri) -> String {
     uri.path_and_query()
         .map(|p| p.as_str().to_string())
