@@ -1,6 +1,8 @@
-//! 镜像机器人测试：请求剥头与 h2 实网探针（URL 模板/链归属/DNS 锁定已随⑥迁镜像手册测试）。
-use super::*;
+//! 机器人收容层测试：请求剥头与 h2 实网探针（URL 模板/链归属/DNS 锁定已随⑥迁镜像手册测试）。
+use crate::server::mitm::download::{mirror, wire};
+use crate::server::protocol;
 use crate::server::upstream::BROWSER_UA as MIRROR_UA;
+use crate::util::LogFn;
 use http::Method;
 use std::sync::Arc;
 use std::time::Duration;

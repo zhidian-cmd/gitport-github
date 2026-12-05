@@ -1,7 +1,7 @@
 //! 发报员：下载腿的发报与收报——请求构造、响应校验、通道收发与跟跳、诊断快照。
 //! 纯"线上协议"件：URL 构造暂问机器人（⑥收拢后改问镜像手册），不碰通道架户口。
 
-use super::download_picker as picker;
+use super::legs;
 use super::mirror;
 use super::range;
 use crate::server::protocol::{self, BoxBody};
@@ -265,7 +265,7 @@ pub(crate) async fn fetch_on_chan(
             }
             let next = resolve_location(&cur_url, loc)?;
             let target = host_of(&next)?;
-            let mut hop_ch = picker::direct_h1_rally(orig_url, &target, 1, picker::BUILD_WINDOW, log)
+            let mut hop_ch = legs::direct_h1_rally(orig_url, &target, 1, legs::BUILD_WINDOW, log)
                 .await
                 .pop()
                 .ok_or_else(|| format!("{target} 跟跳建腿失败"))?;

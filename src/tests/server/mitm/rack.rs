@@ -46,7 +46,7 @@ fn mk_up() -> H1Upstream {
     })
 }
 
-fn fake_chan(tag: &str, name: Option<&str>) -> Channel {
+fn fake_chan(_tag: &str, name: Option<&str>) -> Channel {
     let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut c = new_channel(name.map(str::to_string), format!("1.2.3.{}", n % 250 + 1), mk_up(), None);
     c.ramp = Some(Duration::from_millis(50 + n % 100));

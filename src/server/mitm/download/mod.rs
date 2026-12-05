@@ -3,6 +3,7 @@
 
 pub(crate) mod download_picker;
 pub(crate) mod mirror;
+mod legs;
 mod range;
 mod registry;
 mod speedman;
@@ -90,27 +91,27 @@ pub(in crate::server::mitm) async fn enter(
             None if !rallied => {
                 rallied = true;
                 let t0 = Instant::now();
-                let ranked = picker::rally(host, &chain_host, out, &key, log).await;
-                if ranked.is_empty() {
+                let built = legs::first_legs(&key, host, &chain_host, log).await;
+                if built.is_empty() {
                     (log)(&format!(
-                        "[下载门] {host}{path} 建连+优选全灭(2.5s 窗), 直接失败"
+                        "[下载门] {host}{path} 首队建腿全灭(5s 窗), 直接失败"
                     ));
                     return Some(super::plain_502());
                 }
-                let names: Vec<&str> = ranked.iter().map(|c| c.label()).collect();
+                let names: Vec<&str> = built.iter().map(|c| c.label()).collect();
                 (log)(&format!(
                     "[下载门] {host}{path} 通道收割 {} 条({}, {}ms)",
-                    ranked.len(),
+                    built.len(),
                     names.join("/"),
                     t0.elapsed().as_millis()
                 ));
-                // 爬坡序整批入存货，最快排最前，其余待机随领。
-                picker::stock_put(&key, ranked);
+                // 首队整批入架（各来源一条，座次由调度台 ECT 定，不排爬坡序）。
+                picker::stock_put(&key, built);
                 continue;
             }
             None => {
-                // 存货空（rally 过）：向机器人加单补拨一条。
-                let mut got = picker::topup(&key, host, &chain_host, 1, log).await;
+                // 存货空（首队过）：向车队加单补拨一条。
+                let mut got = legs::topup(&key, host, &chain_host, 1, log).await;
                 match got.pop() {
                     Some(c) => {
                         (log)(&format!(
@@ -529,7 +530,7 @@ async fn rescue_run(
 ) -> Result<(picker::Channel, BoxBody), String> {
     let mut rc = match picker::try_spare(&ctx.key) {
         Some(ch) => ch,
-        None => picker::fast_leg(&ctx.chain_host, &ctx.chain_host, &ctx.log).await?,
+        None => legs::fast_leg(&ctx.chain_host, &ctx.chain_host, &ctx.log).await?,
     };
     let range_val = continuation_range(ctx.range_start, delivered, ctx.range_end)?;
     let mut b = hyper::Request::builder().method(ctx.method.clone());
