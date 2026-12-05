@@ -37,12 +37,14 @@ pub(crate) struct SliceJob {
     pub(crate) bytes: u64,
 }
 
-/// 来源列头：锁定 IP、建连估计（ECT 新建项）、爬坡记忆（新建通道尚无实测时用）。
+/// 来源列头：锁定 IP、建连估计（ECT 新建项）、爬坡记忆（新建通道尚无实测时用）、甩单标记。
 #[derive(Default)]
 struct SourceHead {
     locked_ip: String,
     dial_est: Option<Duration>,
     ramp_mem: Option<Duration>,
+    /// 甩单出局：这个来源把请求甩给别人不给数据，永不再选它建腿。
+    kicked: bool,
 }
 
 /// 一条通道的户口行：身份、状态、任务账、空闲时的连接本体。
@@ -379,6 +381,47 @@ pub(crate) fn set_ramp(key: &str, id: u64, ramp: Duration) {
     h.ramp_mem = Some(ramp);
 }
 
+/// 甩单出局：来源把请求甩给别人不给数据——标记永不再选（户口留着防甩单环回炉）。
+pub(crate) fn mark_kicked(key: &str, source: &str) {
+    let mut g = rlock();
+    let h = g
+        .buckets
+        .entry(key.to_string())
+        .or_default()
+        .heads
+        .entry(source.to_string())
+        .or_default();
+    h.kicked = true;
+}
+
+/// 该来源是否已甩单出局。
+pub(crate) fn source_kicked(key: &str, source: &str) -> bool {
+    let g = rlock();
+    g.buckets
+        .get(key)
+        .and_then(|b| b.heads.get(source))
+        .is_some_and(|h| h.kicked)
+}
+
+/// 甩单学到的真源：登记来源户口（已有/已出局都不动）。
+pub(crate) fn note_jump_source(key: &str, source: &str) {
+    let mut g = rlock();
+    let b = g.buckets.entry(key.to_string()).or_default();
+    if b.heads.get(source).is_some_and(|h| h.kicked) {
+        return; // 甩单环（A 甩 B、B 甩回 A）：已出局的不再回炉
+    }
+    b.heads.entry(source.to_string()).or_default();
+}
+
+/// 该来源名下是否已有通道（甩单接手时避免重复建腿）。
+pub(crate) fn has_source_chan(key: &str, source: &str) -> bool {
+    let mut g = rlock();
+    sweep(&mut g);
+    g.buckets
+        .get(key)
+        .is_some_and(|b| b.chans.iter().any(|c| c.source == source))
+}
+
 /// 助手专用巡检行：全部在架通道（含空闲），交付计数器随行。
 pub(crate) struct WatchRow {
     pub(crate) url: String,
@@ -442,7 +485,11 @@ pub(crate) fn candidates(key: &str, sources: &[&str]) -> Vec<Candidate> {
                 });
             }
         }
-        // 新建虚拟位：永远参赛（建连估计用来源头账，爬坡用来源记忆）。
+        // 新建虚拟位：永远参赛（建连估计用来源头账，爬坡用来源记忆）；
+        // 甩单出局源不生成——这个资产永不再选它。
+        if b.and_then(|b| b.heads.get(*source)).is_some_and(|h| h.kicked) {
+            continue;
+        }
         let head = b.and_then(|b| b.heads.get(*source));
         out.push(Candidate {
             chan_id: None,

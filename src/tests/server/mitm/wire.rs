@@ -49,22 +49,27 @@ fn stream_start_rejects_206_without_range() {
     );
 }
 
-/// 镜像同站跟跳解析：相对路径贴 origin；同 host 绝对 URL 原样；跨站不跟。
+/// 镜像跳转解析：相对路径贴 origin；同 host 绝对 URL 原样；跨站 = 甩单回答。
 #[test]
 fn same_site_redirect_rules() {
     let cur = "https://gh.meali.top/https://github.com/o/r";
     assert_eq!(
-        same_site_redirect(cur, "/https%3A/github.com/o/r").unwrap(),
-        "https://gh.meali.top/https%3A/github.com/o/r",
+        same_site_redirect(cur, "/https%3A/github.com/o/r"),
+        Redirect::Same("https://gh.meali.top/https%3A/github.com/o/r".into()),
         "相对路径贴 origin（CF 镜像 307 规范编码路径的形态）"
     );
     assert_eq!(
-        same_site_redirect(cur, "https://gh.meali.top/x").unwrap(),
-        "https://gh.meali.top/x",
+        same_site_redirect(cur, "https://gh.meali.top/x"),
+        Redirect::Same("https://gh.meali.top/x".into()),
         "同 host 绝对 URL 原样跟"
     );
-    assert!(
-        same_site_redirect(cur, "https://other.example/x").is_err(),
-        "跨站跳转是镜像甩客, 不跟"
+    assert_eq!(
+        same_site_redirect(cur, "https://other.example/x"),
+        Redirect::Kick("https://other.example/x".into()),
+        "跨站跳转是甩单回答, 完整目标交门裁决"
     );
+    assert!(matches!(
+        same_site_redirect(cur, "ftp://other.example/x"),
+        Redirect::Bad(_)
+    ), "不认的 scheme 解析不了");
 }

@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use download_picker as picker;
 use range::{content_range_mismatch, continuation_range, parse_content_range};
+use wire::LegFail;
 
 /// 无数据满 3s 判冻结。
 const RESCUE_QUIET: Duration = Duration::from_secs(3);
@@ -168,7 +169,17 @@ async fn first_slice_race(
                         }
                     }
                 }
-                Err(_) => {
+                Err(LegFail::Kick(url)) => {
+                    // 甩单回答：记账学真源；真源缺通道就建一条入架待命
+                    // （竞速有别的腿在跑，这片不缺腿，不接手重发）。
+                    let label = ch.label().to_string();
+                    if let Some(new_ch) = note_kick_build(&key2, &label, &url, &log2).await {
+                        rack::register_channel(&key2, new_ch);
+                    }
+                    picker::retire(&key2, ch.id);
+                    drop(ch);
+                }
+                Err(LegFail::Dead(_)) => {
                     // 死腿：户口除名，连接随 Drop 断连。
                     picker::retire(&key2, ch.id);
                     drop(ch);
@@ -229,6 +240,61 @@ async fn drain_for_speed(body: &mut BoxBody, counter: &AtomicU64, log: &LogFn, l
     got
 }
 
+/// 甩单护栏：只跟 https、拒裸 IP（含十进制变体）、拒带端口、拒本机/内网域名。
+/// 通过返回归一 origin（https://域名），不合规返回 None。
+fn kick_origin(kick_url: &str) -> Option<String> {
+    let rest = kick_url.strip_prefix("https://")?;
+    let host = rest.split('/').next()?;
+    // 带端口或 IPv6 字面量一律不跟（镜像恒 443；IPv6 多为内网形态）。
+    if host.contains(':') {
+        return None;
+    }
+    let h = host.to_lowercase();
+    // 裸 IP（点分/十进制变体全无字母）不跟。
+    if !h.is_empty() && h.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    // 本机/内网域名不跟。
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".lan")
+        || h.ends_with(".internal")
+        || h.ends_with(".home.arpa")
+    {
+        return None;
+    }
+    Some(format!("https://{h}"))
+}
+
+/// 甩单处理：记账（甩单源出局 + 真源登记；已出局不回炉、已有通道不重复）。
+/// 真源缺通道时建一条交回，入架方式（待命/即开工）归调用方定；
+/// 护栏拒/建腿失败/无需建 = None。
+async fn note_kick_build(
+    key: &str,
+    kicked_source: &str,
+    kick_url: &str,
+    log: &LogFn,
+) -> Option<picker::Channel> {
+    (log)(&format!("[下载门] 甩单记账: {kicked_source} -> {kick_url}"));
+    rack::mark_kicked(key, kicked_source);
+    let Some(origin) = kick_origin(kick_url) else {
+        (log)(&format!("[下载门] 甩单目标 {kick_url} 不合规(非 https/裸 IP/内网), 不跟"));
+        return None;
+    };
+    if rack::source_kicked(key, &origin) {
+        return None; // 甩单环：真源也出过局，不再回炉
+    }
+    rack::note_jump_source(key, &origin);
+    if rack::has_source_chan(key, &origin) {
+        return None; // 真源已有通道，记账即止
+    }
+    match legs::single_leg(key, &origin, "", log).await {
+        Some(ch) => Some(ch),
+        None => None,
+    }
+}
+
 /// 后续片：调度台 ECT 裁决——空闲按号领用 / 忙碌排队等回执 / 新建赢才建；
 /// 失败换腿重派，全败兜底再建首队。
 async fn dispatch_slice(
@@ -266,7 +332,37 @@ async fn dispatch_slice(
                         if let Some(url) = resolved {
                             ch.resolved = Some(url);
                         }
-                        wrap_rescuable(resp, ch, key, out, chain_host, log, host, path)
+                        return wrap_rescuable(resp, ch, key, out, chain_host, log, host, path);
+                    }
+                    Err(LegFail::Kick(url)) => {
+                        // 甩单：旧源出局，真源建腿即开工重发同一请求（每腿只跟一次甩单）。
+                        let label = ch.label().to_string();
+                        picker::retire(key, ch.id);
+                        drop(ch);
+                        if let Some(mut new_ch) = note_kick_build(key, &label, &url, log).await {
+                            rack::register_busy(key, &new_ch);
+                            match wire::fetch_on_chan(&mut new_ch, out, key, log).await {
+                                Ok((resp, resolved)) => {
+                                    if let Some(url) = resolved {
+                                        new_ch.resolved = Some(url);
+                                    }
+                                    return wrap_rescuable(
+                                        resp,
+                                        new_ch,
+                                        key,
+                                        out,
+                                        chain_host,
+                                        log,
+                                        host,
+                                        path,
+                                    );
+                                }
+                                Err(_) => {
+                                    picker::retire(key, new_ch.id);
+                                }
+                            }
+                        }
+                        continue;
                     }
                     Err(e) => {
                         (log)(&format!(
@@ -310,7 +406,37 @@ async fn dispatch_slice(
                         if let Some(url) = resolved {
                             ch.resolved = Some(url);
                         }
-                        wrap_rescuable(resp, ch, key, out, chain_host, log, host, path)
+                        return wrap_rescuable(resp, ch, key, out, chain_host, log, host, path);
+                    }
+                    Err(LegFail::Kick(url)) => {
+                        // 甩单：旧源出局，真源建腿即开工重发同一请求（每腿只跟一次甩单）。
+                        let label = ch.label().to_string();
+                        picker::retire(key, ch.id);
+                        drop(ch);
+                        if let Some(mut new_ch) = note_kick_build(key, &label, &url, log).await {
+                            rack::register_busy(key, &new_ch);
+                            match wire::fetch_on_chan(&mut new_ch, out, key, log).await {
+                                Ok((resp, resolved)) => {
+                                    if let Some(url) = resolved {
+                                        new_ch.resolved = Some(url);
+                                    }
+                                    return wrap_rescuable(
+                                        resp,
+                                        new_ch,
+                                        key,
+                                        out,
+                                        chain_host,
+                                        log,
+                                        host,
+                                        path,
+                                    );
+                                }
+                                Err(_) => {
+                                    picker::retire(key, new_ch.id);
+                                }
+                            }
+                        }
+                        continue;
                     }
                     Err(e) => {
                         (log)(&format!(
@@ -335,6 +461,14 @@ async fn dispatch_slice(
                     ch.resolved = Some(url);
                 }
                 return wrap_rescuable(resp, ch, key, out, chain_host, log, host, path);
+            }
+            Err(LegFail::Kick(url)) => {
+                // 兜底也撞甩单：记账让后续请求避开，本次放弃。
+                let label = ch.label().to_string();
+                picker::retire(key, ch.id);
+                if let Some(new_ch) = note_kick_build(key, &label, &url, log).await {
+                    picker::retire(key, new_ch.id);
+                }
             }
             Err(e) => {
                 (log)(&format!("[下载门] {host}{path} 兜底通道失效({e}), 放弃"));
@@ -790,6 +924,17 @@ async fn serve_queued(key: String, mut ch: picker::Channel, job: rack::SliceJob,
             };
             let _ = job.tx.send(hyper::Response::from_parts(parts, BoxBody::new(counted)));
         }
+        Err(LegFail::Kick(url)) => {
+            // 排队片遇甩单：只记账学真源（建成的入架待命），不转移请求——回执断交等待者重派。
+            if let Some(new_ch) = note_kick_build(&key, &label, &url, &log).await {
+                rack::register_channel(&key, new_ch);
+            }
+            let id = ch.id;
+            (log)(&format!("[下载门] {label} 排队片遇甩单, 回执断交重派"));
+            drop(job.tx); // 回执断：等待者换腿重派
+            drop(ch); // 连接断
+            picker::retire(&key, id);
+        }
         Err(e) => {
             let id = ch.id;
             (log)(&format!("[下载门] {label} 排队片发送失败({e}), 回执断交重派"));
@@ -865,6 +1010,7 @@ impl Drop for CountingBody {
 }
 
 /// 救援执行：存货秒领或快拨新通道，按已交付字节发续传 Range，对齐校验后交回。
+/// 救援通道失败即除名（try_spare 领的在架行若不除名会留 Busy 幽灵）。
 async fn rescue_run(
     ctx: &RescueCtx,
     delivered: u64,
@@ -873,23 +1019,64 @@ async fn rescue_run(
         Some(ch) => ch,
         None => legs::fast_leg(&ctx.chain_host, &ctx.chain_host, &ctx.log).await?,
     };
-    let range_val = continuation_range(ctx.range_start, delivered, ctx.range_end)?;
+    let range_val = match continuation_range(ctx.range_start, delivered, ctx.range_end) {
+        Ok(v) => v,
+        Err(e) => {
+            picker::retire(&ctx.key, rc.id);
+            return Err(e);
+        }
+    };
     let mut b = hyper::Request::builder().method(ctx.method.clone());
     for (k, v) in &ctx.headers {
         b = b.header(k, v);
     }
-    let mut req = b.body(protocol::empty_body()).map_err(|e| e.to_string())?;
+    let mut req = match b.body(protocol::empty_body()) {
+        Ok(r) => r,
+        Err(e) => {
+            picker::retire(&ctx.key, rc.id);
+            return Err(e.to_string());
+        }
+    };
     req.headers_mut().remove("range");
-    let hv = http::HeaderValue::from_str(&range_val).map_err(|e| e.to_string())?;
+    let hv = match http::HeaderValue::from_str(&range_val) {
+        Ok(v) => v,
+        Err(e) => {
+            picker::retire(&ctx.key, rc.id);
+            return Err(e.to_string());
+        }
+    };
     req.headers_mut().insert("range", hv);
     let fut = wire::fetch_on_chan(&mut rc, &req, &ctx.key, &ctx.log);
-    let (resp, resolved) = tokio::time::timeout(RESCUE_HEAD_BUDGET, fut)
-        .await
-        .map_err(|_| "救援续传请求超时".to_string())??;
+    let (resp, resolved) = match tokio::time::timeout(RESCUE_HEAD_BUDGET, fut).await {
+        Ok(Ok(v)) => v,
+        Ok(Err(fail)) => {
+            let id = rc.id;
+            let label = rc.label().to_string();
+            drop(rc);
+            picker::retire(&ctx.key, id); // 救援通道作废除名（不入架的行本就不存在，无害）
+            match fail {
+                LegFail::Kick(url) => {
+                    // 救援遇甩单：记账学真源（建成的入架待命），本次救援换腿重试。
+                    if let Some(new_ch) = note_kick_build(&ctx.key, &label, &url, &ctx.log).await {
+                        rack::register_channel(&ctx.key, new_ch);
+                    }
+                    return Err("救援通道甩单, 记账后换腿重试".to_string());
+                }
+                LegFail::Dead(e) => return Err(e),
+            }
+        }
+        Err(_) => {
+            let id = rc.id;
+            drop(rc);
+            picker::retire(&ctx.key, id); // 超时同样除名
+            return Err("救援续传请求超时".to_string());
+        }
+    };
     if let Some(url) = resolved {
         rc.resolved = Some(url);
     }
     if let Some(e) = content_range_mismatch(resp.headers(), ctx.range_start + delivered, ctx.range_end, ctx.total) {
+        picker::retire(&ctx.key, rc.id);
         return Err(e);
     }
     let (_, body) = resp.into_parts();

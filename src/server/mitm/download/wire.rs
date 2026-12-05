@@ -161,60 +161,99 @@ const MIRROR_MAX_HOPS: usize = 1;
 /// 直连腿跟跳上限。
 const MAX_REDIRECTS: usize = 3;
 
-/// 镜像同站跳转解析：相对路径贴到当前 origin；绝对 URL 必须同 host——
-/// 跨站是镜像把我们甩给别人，不跟。
-fn same_site_redirect(cur: &str, loc: &str) -> Result<String, String> {
-    let loc = loc.trim();
-    let cur_host = host_of(cur)?;
-    if loc.starts_with("http://") || loc.starts_with("https://") {
-        if host_of(loc)? == cur_host {
-            return Ok(loc.to_string());
+/// 腿失败：Dead = 连接/协议层坏（通道判失效）；Kick = 镜像甩单（跨站跳转，完整目标随附）。
+pub(crate) enum LegFail {
+    Dead(String),
+    Kick(String),
+}
+
+impl std::fmt::Display for LegFail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LegFail::Dead(e) => write!(f, "{e}"),
+            LegFail::Kick(url) => write!(f, "甩单回答: 去 {url}"),
         }
-        return Err(format!("跨站跳转 {loc} 不跟"));
+    }
+}
+
+/// 镜像跳转解析结局：同站目标照跟 / 跨站甩单如实回报（跟不跟归门定）/ 解析不了。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Redirect {
+    Same(String),
+    Kick(String),
+    Bad(String),
+}
+
+/// 镜像跳转解析：相对路径贴到当前 origin；绝对 URL 同 host = 同站照跟，
+/// 换 host = 镜像把我们甩给别人——这是条回答不是故障，完整目标交上去。
+fn same_site_redirect(cur: &str, loc: &str) -> Redirect {
+    let loc = loc.trim();
+    let Ok(cur_host) = host_of(cur) else {
+        return Redirect::Bad(format!("当前地址无 host: {cur}"));
+    };
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        let target = loc.to_string();
+        return match host_of(&target) {
+            Ok(h) if h == cur_host => Redirect::Same(target),
+            Ok(_) => Redirect::Kick(target),
+            Err(e) => Redirect::Bad(e),
+        };
     }
     if !loc.starts_with('/') {
-        return Err(format!("不认的相对跳转 {loc}"));
+        return Redirect::Bad(format!("不认的相对跳转 {loc}"));
     }
-    let origin = origin_of(cur).ok_or_else(|| format!("当前地址无 origin: {cur}"))?;
-    Ok(format!("{origin}{loc}"))
+    match origin_of(cur) {
+        Some(o) => Redirect::Same(format!("{o}{loc}")),
+        None => Redirect::Bad(format!("当前地址无 origin: {cur}")),
+    }
 }
 
 /// 在通道上发请求（真实请求/零字节探测共用）：镜像 3xx 跟 1 跳、直连跟 3 跳，返回 (响应, 跟跳终点)。
+/// 镜像跨站跳转不判死：作为甩单回答（Kick）交门记账裁决。
 pub(crate) async fn fetch_on_chan(
     ch: &mut Channel,
     out: &hyper::Request<BoxBody>,
     orig_url: &str,
     log: &LogFn,
-) -> Result<(hyper::Response<BoxBody>, Option<String>), String> {
+) -> Result<(hyper::Response<BoxBody>, Option<String>), LegFail> {
     let had_range = out.headers().get("range").is_some();
     if let Some(m) = &ch.name {
         let mut cur = mirror::mirror_url(m, orig_url);
         let mut hops = 0usize;
         loop {
-            let req = request_for_url(out, &cur)?;
+            let req = request_for_url(out, &cur).map_err(LegFail::Dead)?;
             let dump = req_dump(&req);
             let resp = match stream_on_h1(&mut ch.up, req, MIRROR_HEAD_TIMEOUT).await {
                 Ok(r) => r,
-                Err(e) => return Err(format!("{e}; 请求[{dump}]")),
+                Err(e) => return Err(LegFail::Dead(format!("{e}; 请求[{dump}]"))),
             };
             if resp.status().is_redirection() {
                 let loc = resp
                     .headers()
                     .get("location")
                     .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| format!("状态 {} 缺 location", resp.status()))?;
-                let next = same_site_redirect(&cur, loc)?;
-                hops += 1;
-                if hops > MIRROR_MAX_HOPS {
-                    return Err(format!("镜像跟跳超限({MIRROR_MAX_HOPS}), 终点 {next}"));
+                    .ok_or_else(|| {
+                        LegFail::Dead(format!("状态 {} 缺 location", resp.status()))
+                    })?;
+                match same_site_redirect(&cur, loc) {
+                    Redirect::Same(next) => {
+                        hops += 1;
+                        if hops > MIRROR_MAX_HOPS {
+                            return Err(LegFail::Dead(format!(
+                                "镜像跟跳超限({MIRROR_MAX_HOPS}), 终点 {next}"
+                            )));
+                        }
+                        (log)(&format!(
+                            "[优选] 镜像跟跳 {} -> {} (第 {hops} 跳)",
+                            resp.status(),
+                            host_of(&next).unwrap_or_else(|_| next.clone())
+                        ));
+                        cur = next;
+                        continue;
+                    }
+                    Redirect::Kick(target) => return Err(LegFail::Kick(target)),
+                    Redirect::Bad(e) => return Err(LegFail::Dead(e)),
                 }
-                (log)(&format!(
-                    "[优选] 镜像跟跳 {} -> {} (第 {hops} 跳)",
-                    resp.status(),
-                    host_of(&next).unwrap_or_else(|_| next.clone())
-                ));
-                cur = next;
-                continue;
             }
             if let Err(e) = validate_leg(had_range, &resp, out) {
                 // 诊断：带请求头快照与响应片段（失败腿随即淘汰，连接毒化无妨）。
@@ -228,7 +267,7 @@ pub(crate) async fn fetch_on_chan(
                 }
                 snap.push(' ');
                 snap.push_str(&body_snap(body).await);
-                return Err(format!("{e}; 请求[{dump}] 响应[{snap}]"));
+                return Err(LegFail::Dead(format!("{e}; 请求[{dump}] 响应[{snap}]")));
             }
             return Ok((resp, None));
         }
@@ -240,11 +279,13 @@ pub(crate) async fn fetch_on_chan(
     // 剥掉重发一次拿 302；跟到落点后照常带 Range、照常校验 206。
     let mut entry_range_stripped = false;
     loop {
-        let mut req = request_for_url(out, &cur_url)?;
+        let mut req = request_for_url(out, &cur_url).map_err(LegFail::Dead)?;
         if entry_range_stripped {
             req.headers_mut().remove(http::header::RANGE);
         }
-        let resp = stream_on_h1(&mut ch.up, req, MIRROR_HEAD_TIMEOUT).await?;
+        let resp = stream_on_h1(&mut ch.up, req, MIRROR_HEAD_TIMEOUT)
+            .await
+            .map_err(LegFail::Dead)?;
         if resp.status() == http::StatusCode::BAD_REQUEST
             && had_range
             && hops == 0
@@ -259,23 +300,27 @@ pub(crate) async fn fetch_on_chan(
                 .headers()
                 .get("location")
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| format!("状态 {} 缺 location", resp.status()))?;
+                .ok_or_else(|| {
+                    LegFail::Dead(format!("状态 {} 缺 location", resp.status()))
+                })?;
             if hops >= MAX_REDIRECTS {
-                return Err(format!("跟跳超限({MAX_REDIRECTS} 跳, 终点 {cur_url})"));
+                return Err(LegFail::Dead(format!(
+                    "跟跳超限({MAX_REDIRECTS} 跳, 终点 {cur_url})"
+                )));
             }
-            let next = resolve_location(&cur_url, loc)?;
-            let target = host_of(&next)?;
+            let next = resolve_location(&cur_url, loc).map_err(LegFail::Dead)?;
+            let target = host_of(&next).map_err(LegFail::Dead)?;
             let mut hop_ch = legs::direct_h1_rally(orig_url, &target, 1, legs::BUILD_WINDOW, log)
                 .await
                 .pop()
-                .ok_or_else(|| format!("{target} 跟跳建腿失败"))?;
+                .ok_or_else(|| LegFail::Dead(format!("{target} 跟跳建腿失败")))?;
             std::mem::swap(&mut ch.up, &mut hop_ch.up); // 换上跟跳新连接，旧连接随 Drop 断开
             hops += 1;
             (log)(&format!("[优选] 直连跟跳 {} -> {target} (第 {hops} 跳)", resp.status()));
             cur_url = next;
             continue;
         }
-        validate_leg(had_range, &resp, out)?;
+        validate_leg(had_range, &resp, out).map_err(LegFail::Dead)?;
         let upd = if hops > 0 || ch.resolved.as_deref() != Some(cur_url.as_str()) {
             Some(cur_url)
         } else {
