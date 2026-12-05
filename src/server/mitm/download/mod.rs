@@ -5,6 +5,7 @@ pub(crate) mod download_picker;
 mod range;
 mod registry;
 mod speedman;
+mod wire;
 pub(crate) mod merge;
 pub(crate) mod rack;
 
@@ -126,7 +127,7 @@ pub(in crate::server::mitm) async fn enter(
                 }
             }
         };
-        match picker::fetch_on_chan(&mut ch, out, &key, log).await {
+        match wire::fetch_on_chan(&mut ch, out, &key, log).await {
             Ok((resp, resolved)) => {
                 // 直连腿跟跳落定：回写跳终点 URL，后续请求直打终点。
                 if let Some(url) = resolved {
@@ -538,7 +539,7 @@ async fn rescue_run(
     req.headers_mut().remove("range");
     let hv = http::HeaderValue::from_str(&range_val).map_err(|e| e.to_string())?;
     req.headers_mut().insert("range", hv);
-    let fut = picker::fetch_on_chan(&mut rc, &req, &ctx.key, &ctx.log);
+    let fut = wire::fetch_on_chan(&mut rc, &req, &ctx.key, &ctx.log);
     let (resp, resolved) = tokio::time::timeout(RESCUE_HEAD_BUDGET, fut)
         .await
         .map_err(|_| "救援续传请求超时".to_string())??;

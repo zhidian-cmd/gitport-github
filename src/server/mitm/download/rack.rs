@@ -12,7 +12,7 @@ use crate::server::upstream::{self, H1Upstream};
 use crate::util::{lock, LogFn};
 use super::speedman;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 

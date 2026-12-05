@@ -20,7 +20,7 @@ fn mirror_request_strips_identity_and_hop_by_hop() {
         .header("user-agent", "UA/1.0")
         .body(protocol::empty_body())
         .unwrap();
-    let req = request_for_url(
+    let req = wire::request_for_url(
         &out,
         &mirror_url("https://gh-proxy.com", "https://raw.githubusercontent.com/a/b"),
     )
@@ -154,64 +154,6 @@ fn fill_template_url_enc_keeps_unreserved_only() {
     assert_eq!(
         url_for_suffix("https://x/a?q=1&sig=2"),
         "https%3A%2F%2Fx%2Fa%3Fq%3D1%26sig%3D2"
-    );
-}
-
-#[test]
-fn mirror_response_validation() {
-    assert!(validate_mirror_response(true, 206, "application/octet-stream").is_ok());
-    assert!(validate_mirror_response(true, 304, "text/html").is_ok());
-    assert!(validate_mirror_response(false, 304, "").is_ok());
-    assert!(validate_mirror_response(false, 200, "application/octet-stream").is_ok());
-    assert!(
-        validate_mirror_response(true, 200, "application/octet-stream").is_err(),
-        "带 Range 回 200：镜像不认 Range, 必须换家"
-    );
-    assert!(validate_mirror_response(true, 403, "text/html").is_err());
-    assert!(validate_mirror_response(false, 302, "text/html").is_err());
-    assert!(validate_mirror_response(false, 200, "text/html; charset=utf-8").is_err());
-}
-
-/// 整包 GET 收到 206 按失败处理，不当完整文件交付。
-#[test]
-fn stream_start_rejects_206_without_range() {
-    let resp = |status: u16, cr: &str| {
-        hyper::Response::builder()
-            .status(status)
-            .header("content-range", cr)
-            .body(protocol::empty_body())
-            .unwrap()
-    };
-    assert_eq!(
-        stream_start_mismatch(None, &resp(206, "bytes 0-99/1000")),
-        Some("未请求 Range 却回 206".to_string()),
-        "没要 Range 却回 206 必须判失败"
-    );
-    assert_eq!(stream_start_mismatch(None, &resp(200, "")), None, "200 全量照旧放行");
-    assert_eq!(
-        stream_start_mismatch(Some("bytes=0-99"), &resp(206, "bytes 0-99/1000")),
-        None,
-        "带 Range 且起点对齐照旧放行"
-    );
-}
-
-/// 镜像同站跟跳解析：相对路径贴 origin；同 host 绝对 URL 原样；跨站不跟。
-#[test]
-fn same_site_redirect_rules() {
-    let cur = "https://gh.meali.top/https://github.com/o/r";
-    assert_eq!(
-        same_site_redirect(cur, "/https%3A/github.com/o/r").unwrap(),
-        "https://gh.meali.top/https%3A/github.com/o/r",
-        "相对路径贴 origin（CF 镜像 307 规范编码路径的形态）"
-    );
-    assert_eq!(
-        same_site_redirect(cur, "https://gh.meali.top/x").unwrap(),
-        "https://gh.meali.top/x",
-        "同 host 绝对 URL 原样跟"
-    );
-    assert!(
-        same_site_redirect(cur, "https://other.example/x").is_err(),
-        "跨站跳转是镜像甩客, 不跟"
     );
 }
 
