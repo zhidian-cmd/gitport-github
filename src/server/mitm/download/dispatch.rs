@@ -16,6 +16,10 @@ fn birth_or_fallback(c: &Candidate) -> f64 {
 /// 单候选 ECT：这片字节预计多久交到客户端手里。速度未知 → None（降级裁决兜底）。
 pub(crate) fn ect(c: &Candidate, slice_bytes: u64) -> Option<Duration> {
     let speed = c.speed_bps? as f64;
+    if speed <= 0.0 {
+        // 0 速度（卡住没出字节）＝ ECT 不可知，交降级裁决，防除零无穷大。
+        return None;
+    }
     let ramp = c.ramp.unwrap_or_default().as_secs_f64();
     let total = if c.chan_id.is_none() {
         // 新建：传片 + 爬坡 + 建连。

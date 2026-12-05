@@ -330,9 +330,12 @@ async fn first_slice_race(
             .filter_map(|&i| speedman::chan_speed(key, racers[i].id).map(|s| (i, s)))
             .collect();
         if measured.len() == alive.len() {
-            break measured.into_iter().max_by_key(|&(_, s)| s).unwrap();
+            let best = measured.into_iter().max_by_key(|&(_, s)| s).unwrap();
+            if best.1 > 0 {
+                break best;
+            }
         }
-        // 有腿还没测到速度（没出头/没出字节）：等助手下一轮。
+        // 有腿还没测到速度、或全场 0 速度（全员头快体慢）：等助手下一轮。
     };
     // 中奖的交货，其余掐掉（任务自己除名收摊）。
     for (i, r) in racers.iter().enumerate() {

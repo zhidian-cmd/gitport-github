@@ -101,6 +101,11 @@ fn tick() {
                     fresh = settle(delta, elapsed);
                     t.prev_bytes = cur;
                     t.since = Instant::now();
+                } else if elapsed >= Duration::from_secs(1) {
+                    // 忙满 1s 零字节：如实报 0（忙碌通道过 1s 就给速度——
+                    // 不报的话头快体慢的腿永远"没速度"，竞速等它等到死）。
+                    fresh = Some(0);
+                    t.since = Instant::now();
                 }
             }
         }

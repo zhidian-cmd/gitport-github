@@ -96,6 +96,31 @@ async fn busy_rolling_settlement_feeds_chan_and_source_memory() {
     assert_eq!(src, spd, "通道与来源记忆同源同值");
 }
 
+/// 忙满 1s 零字节：如实报 0（竞速靠它把头快体慢的腿判出局）。
+#[tokio::test]
+async fn zero_byte_busy_reports_zero_after_a_second() {
+    let key = uniq("zero");
+    let (ch, _cnt) = busy_chan(&key, Some("mirror-Z")).await;
+    let id = ch.id;
+
+    // 第一轮 tick：只见零字节，建立游标（此刻还没有速度记忆）。
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    tick();
+    assert_eq!(chan_speed(&key, id), None, "第一轮只见游标");
+
+    // 第二轮 tick（距游标起算已过 1s、仍零字节）：如实报 0。
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    tick();
+    assert_eq!(chan_speed(&key, id), Some(0), "忙满 1s 零字节如实报 0");
+
+    // 恢复出字节：下一轮用真实速度覆盖 0。
+    _cnt.fetch_add(10_000, Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    tick();
+    let spd = chan_speed(&key, id).expect("出字节后有真实速度");
+    assert!(spd > 0, "真实速度覆盖 0");
+}
+
 /// 收工尾段：忙碌期供的字节，转空闲后的下一轮按实际时长补记。
 #[tokio::test]
 async fn done_tail_settles_on_closing() {
