@@ -3,6 +3,7 @@
 
 pub(crate) mod download_picker;
 mod range;
+mod registry;
 pub(crate) mod merge;
 pub(crate) mod rack;
 
