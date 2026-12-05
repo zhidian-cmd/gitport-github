@@ -4,6 +4,7 @@
 pub(crate) mod download_picker;
 mod range;
 mod registry;
+mod speedman;
 pub(crate) mod merge;
 pub(crate) mod rack;
 

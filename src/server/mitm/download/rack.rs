@@ -10,6 +10,7 @@ use crate::robot::hands::Dialed;
 use crate::server::protocol::BoxBody;
 use crate::server::upstream::{self, H1Upstream};
 use crate::util::{lock, LogFn};
+use super::speedman;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -353,8 +354,36 @@ pub(crate) fn set_ramp(key: &str, id: u64, ramp: Duration) {
     h.ramp_mem = Some(ramp);
 }
 
+/// 助手专用巡检行：全部在架通道（含空闲），交付计数器随行。
+pub(crate) struct WatchRow {
+    pub(crate) url: String,
+    pub(crate) id: u64,
+    pub(crate) source: String,
+    pub(crate) counter: Arc<AtomicU64>,
+    pub(crate) busy: bool,
+}
+
+/// 助手巡检：全架通道清单（只读，不碰状态）。
+pub(crate) fn watch_scan() -> Vec<WatchRow> {
+    let mut g = rlock();
+    sweep(&mut g);
+    let mut out = Vec::new();
+    for (url, b) in &g.buckets {
+        for c in &b.chans {
+            out.push(WatchRow {
+                url: url.clone(),
+                id: c.id,
+                source: c.source.clone(),
+                counter: Arc::clone(&c.counter),
+                busy: c.state == SlotState::Busy,
+            });
+        }
+    }
+    out
+}
+
 /// ECT 候选：一条在架通道（busy/inflight/queued 齐备）或一个"新建"虚拟位。
-/// 速度字段由智能助手供给（接线前 None）；新建候选永远参赛，是否新建只看比赛。
+/// 速度字段由智能助手供给；新建候选永远参赛，是否新建只看比赛。
 pub(crate) struct Candidate {
     pub(crate) chan_id: Option<u64>,
     pub(crate) source: String,
@@ -368,6 +397,7 @@ pub(crate) struct Candidate {
 
 /// 候选视图：sources 全集（镜像链 + 直连）逐来源报在架通道 + 一个新建虚拟位。
 pub(crate) fn candidates(key: &str, sources: &[&str]) -> Vec<Candidate> {
+    speedman::ensure_started();
     let mut g = rlock();
     sweep(&mut g);
     let b = g.buckets.get(key);
@@ -379,7 +409,7 @@ pub(crate) fn candidates(key: &str, sources: &[&str]) -> Vec<Candidate> {
                     chan_id: Some(c.id),
                     source: (*source).to_string(),
                     busy: c.state == SlotState::Busy,
-                    speed_bps: None, // ④接线：转问智能助手
+                    speed_bps: speedman::chan_speed(key, c.id),
                     ramp: c.ramp,
                     birth: c.birth,
                     inflight: c.inflight,
@@ -393,7 +423,7 @@ pub(crate) fn candidates(key: &str, sources: &[&str]) -> Vec<Candidate> {
             chan_id: None,
             source: (*source).to_string(),
             busy: false,
-            speed_bps: None,
+            speed_bps: speedman::source_speed(key, source),
             ramp: head.and_then(|h| h.ramp_mem),
             birth: head.and_then(|h| h.dial_est),
             inflight: 0,
