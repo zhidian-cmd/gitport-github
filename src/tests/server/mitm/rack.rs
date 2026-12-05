@@ -188,7 +188,7 @@ fn counter_shared_across_park_cycles() {
     let c = fake_chan("c", Some("mirror-A"));
     stock_put(&key, vec![c]);
 
-    let mut pkg = take(&key, 1).pop().unwrap();
+    let pkg = take(&key, 1).pop().unwrap();
     pkg.counter.fetch_add(1234, Ordering::Relaxed);
     restock(&key, pkg);
 

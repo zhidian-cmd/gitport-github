@@ -270,6 +270,30 @@ pub(crate) fn take(key: &str, n: usize) -> Vec<Channel> {
     out
 }
 
+/// 开工：领指定空闲通道（调度台裁决的胜者按号领用；被别人领走 = None）。
+pub(crate) fn take_id(key: &str, id: u64) -> Option<Channel> {
+    let mut g = rlock();
+    sweep(&mut g);
+    let b = g.buckets.get_mut(key)?;
+    let row = b.chans.iter_mut().find(|c| c.id == id)?;
+    if row.state != SlotState::Idle {
+        return None;
+    }
+    let up = row.up.take()?;
+    row.state = SlotState::Busy;
+    row.touched = Instant::now();
+    Some(Channel {
+        id: row.id,
+        name: if row.source == "直连" { None } else { Some(row.source.clone()) },
+        ip: row.ip.clone(),
+        resolved: None,
+        up,
+        ramp: row.ramp,
+        birth: row.birth,
+        counter: Arc::clone(&row.counter),
+    })
+}
+
 /// 收工：连接交回户口置空闲；爬坡以实测值回写（竞速更新的包值优先）。
 pub(crate) fn restock(key: &str, ch: Channel) {
     let mut g = rlock();
@@ -279,6 +303,7 @@ pub(crate) fn restock(key: &str, ch: Channel) {
     row.up = Some(ch.up);
     row.state = SlotState::Idle;
     row.ramp = ch.ramp;
+    row.inflight = 0; // 片完成收工，在途账清零
     row.touched = Instant::now();
     let h = b.heads.entry(row.source.clone()).or_default();
     h.ramp_mem = ch.ramp.or(h.ramp_mem);

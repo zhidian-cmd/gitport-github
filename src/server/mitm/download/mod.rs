@@ -1,5 +1,11 @@
-//! download：带 Range 请求的唯一接口——向优选机器人领货直通；无 Range 整拉走总机普通通道。
-//! 资格判定在总机（wants：GET + 认得的 Range）；无 Range 整拉走总机普通通道。
+//! download：带 Range 请求的下载门——首片竞速开场测速，后续片 ECT 调度派发。
+//! 积木各司其职：range(尺子) registry(登记) rack(户口本) speedman(测速)
+//! wire(发报) mirror(手册) legs(车队) dispatch(调度台)；本文件只做编排。
+//! 首片：每来源建首条通道（5s 窗到点不等），第一片 URL 全通道竞速，
+//! 响应头最先到的立刻交付客户端，其余不掐、继续拉 1s（速度全测到）才掐。
+//! 后续片：调度台 ECT 裁决——空闲按号领用 / 忙碌排队等回执 / 新建赢才建；
+//! 失败换腿重派，供数方流完自动服务排队片。资格判定在总机
+//! （wants：GET + 认得的 Range）；无 Range 整拉走总机普通通道。
 
 pub(crate) mod download_picker;
 pub(crate) mod mirror;
@@ -25,11 +31,11 @@ use bytes::Bytes;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use super::quiet;
 use download_picker as picker;
 use range::{content_range_mismatch, continuation_range, parse_content_range};
 
@@ -39,6 +45,14 @@ const RESCUE_QUIET: Duration = Duration::from_secs(3);
 const RESCUE_MAX_ATTEMPTS: u32 = 3;
 /// 救援续传请求预算。
 const RESCUE_HEAD_BUDGET: Duration = Duration::from_secs(6);
+/// 首片竞速收割窗：8s 内必有赢家（每腿头预算 5s，含跟跳的极慢腿由任务自收尾）。
+const RACE_WINDOW: Duration = Duration::from_secs(8);
+/// 输家排空窗：赢家交付后其余腿继续拉这么久（速度全测到）才掐。
+const DRAIN_WINDOW: Duration = Duration::from_secs(1);
+/// 总长未知时 open-ended 片的估计字节（ECT 排程用，只影响派发不影响正确性）。
+const SLICE_DEFAULT: u64 = 4 * 1024 * 1024;
+/// 后续片派发失败换腿重试上限（初次 + 2 次重试）。
+const DISPATCH_RETRIES: u32 = 2;
 
 /// 同资产并发分片共享一次建连+优选，谁先进门谁操盘。
 fn gates() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
@@ -64,7 +78,7 @@ pub(crate) fn is_download_host(host: &str) -> bool {
     DOWNLOAD_HOSTS.contains(&h.as_str())
 }
 
-/// 门入口：资格已由总机判过，存货秒领/没有 rally/再空补拨，全灭 502。
+/// 门入口：注册表首次登记 = 首片（建队竞速开场）；后续片走 ECT 调度派发。
 pub(in crate::server::mitm) async fn enter(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,
@@ -72,97 +86,280 @@ pub(in crate::server::mitm) async fn enter(
     _info: &super::UpstreamInfo,
 ) -> Option<hyper::Response<BoxBody>> {
     let path = super::path_of(out.uri());
-    // 镜像链归属域（release 路径归 release-assets，其余归本身），rally/补拨/救援发车用。
+    // 镜像链归属域（release 路径归 release-assets，其余归本身），建腿发车用。
     let chain_host = mirror::mirror_chain_host(host, &path);
     // 通道名：剥 Range 的初始 URL。
     let key = format!("https://{host}{path}");
 
-    // 同资产并发分片共享一次建连+优选。
+    if registry::register(&key, None) {
+        return Some(first_slice_race(log, out, host, &path, &key, &chain_host).await);
+    }
+    Some(dispatch_slice(log, out, host, &path, &key, &chain_host).await)
+}
+
+/// 首片：gate 护编排 → 每来源建首条通道（5s 窗到点不等）→ 整批入架全领 →
+/// 竞速：第一片 URL 发每条通道，响应头最先到的立刻交付，其余不掐、
+/// 继续拉 1s（速度全测到）才掐。
+async fn first_slice_race(
+    log: &LogFn,
+    out: &hyper::Request<BoxBody>,
+    host: &str,
+    path: &str,
+    key: &str,
+    chain_host: &str,
+) -> hyper::Response<BoxBody> {
+    // 同资产并发分片只建一次队。
     let gate = {
         let mut g = gates().lock().unwrap();
-        g.entry(key.clone()).or_default().clone()
+        g.entry(key.to_string()).or_default().clone()
     };
     let _g = gate.lock().await;
+    // 等锁期间别的请求已组织过竞速：转后续片调度。
+    if registry::raced(key) {
+        return dispatch_slice(log, out, host, path, key, chain_host).await;
+    }
 
-    // 领货循环：存货秒领 → 失效换下一条 → 存货空先 rally 再补拨 → 全灭 502。
-    let mut rallied = false;
-    loop {
-        let mut ch = match picker::take(&key, 1).into_iter().next() {
-            Some(c) => c,
-            None if !rallied => {
-                rallied = true;
-                let t0 = Instant::now();
-                let built = legs::first_legs(&key, host, &chain_host, log).await;
-                if built.is_empty() {
-                    (log)(&format!(
-                        "[下载门] {host}{path} 首队建腿全灭(5s 窗), 直接失败"
-                    ));
-                    return Some(super::plain_502());
+    // 建队：每来源一条，5s 窗到点不等。
+    let built = legs::first_legs(key, host, chain_host, log).await;
+    registry::mark_raced(key);
+    if built.is_empty() {
+        (log)(&format!("[下载门] {host}{path} 首队建腿全灭(5s 窗), 直接失败"));
+        return super::plain_502();
+    }
+    let names: Vec<&str> = built.iter().map(|c| c.label()).collect();
+    (log)(&format!(
+        "[下载门] {host}{path} 首队建成 {} 条({}), 竞速开场",
+        built.len(),
+        names.join("/")
+    ));
+    // 整批入架（慢腿不淘汰，座次由调度台 ECT 定）再全领上场。
+    picker::stock_put(key, built);
+    let chans = picker::take(key, usize::MAX);
+
+    // 竞速：每条通道一个任务发第一片；响应头最先到的 try_send 占住赢家席。
+    let (win_tx, mut win_rx) = tokio::sync::mpsc::channel(1);
+    for ch in chans {
+        let Ok(req) = wire::request_for_url(out, key) else { continue };
+        let tx = win_tx.clone();
+        let key2 = key.to_string();
+        let log2 = log.clone();
+        tokio::spawn(async move {
+            let mut ch = ch;
+            let label = ch.label().to_string();
+            let t0 = Instant::now();
+            match wire::fetch_on_chan(&mut ch, &req, &key2, &log2).await {
+                Ok((resp, resolved)) => {
+                    let ttfb = t0.elapsed();
+                    match tx.try_send((ch, resp, resolved, ttfb)) {
+                        Ok(()) => {} // 我赢：通道与响应交门交付
+                        Err(tokio::sync::mpsc::error::TrySendError::Full((ch, mut resp, _, _))) => {
+                            // 我输：不掐、继续拉 1s 测速再掐。
+                            let (id, counter) = (ch.id, ch.counter.clone());
+                            drain_for_speed(resp.body_mut(), &counter, &log2, &label).await;
+                            drop(ch);
+                            picker::retire(&key2, id);
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed((ch, mut resp, _, _))) => {
+                            // 门已收场（极慢腿到头太晚）：照样排空测速再掐。
+                            let (id, counter) = (ch.id, ch.counter.clone());
+                            drain_for_speed(resp.body_mut(), &counter, &log2, &label).await;
+                            drop(ch);
+                            picker::retire(&key2, id);
+                        }
+                    }
                 }
-                let names: Vec<&str> = built.iter().map(|c| c.label()).collect();
+                Err(_) => {
+                    // 死腿：户口除名，连接随 Drop 断连。
+                    picker::retire(&key2, ch.id);
+                    drop(ch);
+                }
+            }
+        });
+    }
+    drop(win_tx);
+
+    // 收割赢家：窗内到点不等；全灭 502（慢腿任务各自排空收尾）。
+    let deadline = Instant::now() + RACE_WINDOW;
+    let (mut win_ch, resp, resolved, ttfb) = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            (log)(&format!("[下载门] {host}{path} 竞速窗到点无赢家, 直接失败"));
+            return super::plain_502();
+        }
+        match tokio::time::timeout(left, win_rx.recv()).await {
+            Ok(Some(w)) => break w,
+            Ok(None) => {
+                (log)(&format!("[下载门] {host}{path} 竞速全腿死, 直接失败"));
+                return super::plain_502();
+            }
+            Err(_) => return super::plain_502(),
+        }
+    };
+    (log)(&format!(
+        "[下载门] {host}{path} 竞速赢家 {} 首字节 {:?}",
+        win_ch.label(),
+        ttfb
+    ));
+    rack::set_ramp(key, win_ch.id, ttfb);
+    if let Some(url) = resolved {
+        win_ch.resolved = Some(url);
+    }
+    wrap_rescuable(resp, win_ch, key, out, chain_host, log, host, path)
+}
+
+/// 输家排空：继续拉手里的体（字节记交付计数供助手测速），窗到掐断；返回拉到的字节数。
+async fn drain_for_speed(body: &mut BoxBody, counter: &AtomicU64, log: &LogFn, label: &str) -> u64 {
+    let deadline = Instant::now() + DRAIN_WINDOW;
+    let mut got = 0u64;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, http_body_util::BodyExt::frame(body)).await {
+            Ok(Some(Ok(f))) => {
+                let len = f.data_ref().map(|d| d.len() as u64).unwrap_or(0);
+                counter.fetch_add(len, Ordering::Relaxed);
+                got += len;
+            }
+            _ => break, // 流完/出错/到窗
+        }
+    }
+    (log)(&format!("[下载门] {label} 输家排空 {got}B 记速, 掐"));
+    got
+}
+
+/// 后续片：调度台 ECT 裁决——空闲按号领用 / 忙碌排队等回执 / 新建赢才建；
+/// 失败换腿重派，全败兜底再建首队。
+async fn dispatch_slice(
+    log: &LogFn,
+    out: &hyper::Request<BoxBody>,
+    host: &str,
+    path: &str,
+    key: &str,
+    chain_host: &str,
+) -> hyper::Response<BoxBody> {
+    // 片字节：Range 区间长（open-ended 用总长截尾，总长未知按估计值）。
+    let req_range = out.headers().get("range").and_then(|v| v.to_str().ok());
+    let (range_start, range_end) = req_range.and_then(parse_range).unwrap_or((0, None));
+    let slice_bytes = match range_end {
+        Some(end) => end.saturating_sub(range_start).saturating_add(1),
+        None => registry::total_of(key)
+            .map(|t| t.saturating_sub(range_start))
+            .filter(|n| *n > 0)
+            .unwrap_or(SLICE_DEFAULT),
+    };
+    // 候选来源全集：镜像链 + 直连。
+    let mut sources: Vec<String> = mirror::mirror_chain(chain_host);
+    sources.push("直连".to_string());
+    let src_refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+
+    for _ in 0..=DISPATCH_RETRIES {
+        let cands = rack::candidates(key, &src_refs);
+        let Some(win) = dispatch::pick(&cands, slice_bytes) else { break };
+        let resp = match win.chan_id {
+            Some(id) if !win.busy => {
+                // 空闲：按号领用（被并发领走 = None，重挑）。
+                let Some(mut ch) = rack::take_id(key, id) else { continue };
+                match wire::fetch_on_chan(&mut ch, out, key, log).await {
+                    Ok((resp, resolved)) => {
+                        if let Some(url) = resolved {
+                            ch.resolved = Some(url);
+                        }
+                        wrap_rescuable(resp, ch, key, out, chain_host, log, host, path)
+                    }
+                    Err(e) => {
+                        (log)(&format!(
+                            "[下载门] {host}{path} 通道 {} 失效({e}), 换腿重派",
+                            ch.label()
+                        ));
+                        picker::retire(key, ch.id);
+                        drop(ch);
+                        continue;
+                    }
+                }
+            }
+            Some(id) => {
+                // 忙碌：排队领回执（回执断 = 供数方没了，换腿重派）。
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let Ok(req) = wire::request_for_url(out, key) else { break };
+                if !rack::enqueue(key, id, rack::SliceJob { req, tx, bytes: slice_bytes }) {
+                    continue;
+                }
                 (log)(&format!(
-                    "[下载门] {host}{path} 通道收割 {} 条({}, {}ms)",
-                    built.len(),
-                    names.join("/"),
-                    t0.elapsed().as_millis()
+                    "[下载门] {host}{path} 片排队进通道 #{id} ({slice_bytes}B)"
                 ));
-                // 首队整批入架（各来源一条，座次由调度台 ECT 定，不排爬坡序）。
-                picker::stock_put(&key, built);
-                continue;
+                match rx.await {
+                    Ok(resp) => resp, // 计数体随响应走：连接归计数体收尾
+                    Err(_) => continue,
+                }
             }
             None => {
-                // 存货空（首队过）：向车队加单补拨一条。
-                let mut got = legs::topup(&key, host, &chain_host, 1, log).await;
-                match got.pop() {
-                    Some(c) => {
-                        (log)(&format!(
-                            "[下载门] {host}{path} 存货空, 加单补拨 {} 到货",
-                            c.label()
-                        ));
-                        c
+                // 新建：赢才建，建腿 + 入架即开工。
+                let Some(mut ch) = legs::single_leg(key, &win.source, host, log).await else {
+                    continue;
+                };
+                rack::register_busy(key, &ch);
+                (log)(&format!(
+                    "[下载门] {host}{path} 新建 {} 通道 #{} 上场",
+                    ch.label(),
+                    ch.id
+                ));
+                match wire::fetch_on_chan(&mut ch, out, key, log).await {
+                    Ok((resp, resolved)) => {
+                        if let Some(url) = resolved {
+                            ch.resolved = Some(url);
+                        }
+                        wrap_rescuable(resp, ch, key, out, chain_host, log, host, path)
                     }
-                    None => {
+                    Err(e) => {
                         (log)(&format!(
-                            "[下载门] {host}{path} 加单补拨全灭(1.5s 窗), 直接失败"
+                            "[下载门] {host}{path} 新建通道失效({e}), 换腿重派"
                         ));
-                        return Some(super::plain_502());
+                        picker::retire(key, ch.id);
+                        drop(ch);
+                        continue;
                     }
                 }
             }
         };
-        match wire::fetch_on_chan(&mut ch, out, &key, log).await {
+        return resp;
+    }
+    // 兜底：全败再建一次首队，建成直接上场一条；全灭 502。
+    let built = legs::first_legs(key, host, chain_host, log).await;
+    picker::stock_put(key, built);
+    if let Some(mut ch) = picker::take(key, 1).into_iter().next() {
+        match wire::fetch_on_chan(&mut ch, out, key, log).await {
             Ok((resp, resolved)) => {
-                // 直连腿跟跳落定：回写跳终点 URL，后续请求直打终点。
                 if let Some(url) = resolved {
-                    if quiet::first_time("dl-resolved", &key) {
-                        (log)(&format!(
-                            "[下载门] {host}{path} 直连通道落定跳终点 {}",
-                            url_host(&url).unwrap_or_default()
-                        ));
-                    }
                     ch.resolved = Some(url);
                 }
-                let serve = wrap_rescuable(resp, ch, &key, out, &chain_host, log, host, &path);
-                return Some(serve);
+                return wrap_rescuable(resp, ch, key, out, chain_host, log, host, path);
             }
             Err(e) => {
-                if quiet::first_time("dl-lost", &key) {
-                    (log)(&format!(
-                        "[下载门] {host}{path} 通道 {} 失效({e}), 换下一条",
-                        ch.label()
-                    ));
-                }
-                picker::retire(&key, ch.id);
+                (log)(&format!("[下载门] {host}{path} 兜底通道失效({e}), 放弃"));
+                picker::retire(key, ch.id);
             }
         }
+    } else {
+        (log)(&format!("[下载门] {host}{path} 兜底建队全灭, 直接失败"));
     }
+    super::plain_502()
 }
 
-/// URL 的 host（小写）；解析不了给空串（仅日志用）。
-fn url_host(url: &str) -> Option<String> {
-    let start = url.find("://")? + 3;
-    let end = start + url[start..].find('/')?;
-    Some(url[start..end].to_lowercase())
+/// 响应头里的整对象总长：Content-Range 尾段优先，退而 Content-Length。
+fn resp_total(headers: &http::HeaderMap) -> Option<u64> {
+    headers
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range)
+        .and_then(|(_, _, t)| t)
+        .or_else(|| {
+            headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok())
+        })
 }
 
 
@@ -207,19 +404,11 @@ fn wrap_rescuable(
     let Some((range_start, range_end)) = parse_range(req_range) else {
         return resp;
     };
-    // 整对象总长：206 取 Content-Range 尾段，200 取 Content-Length。
-    let total = resp
-        .headers()
-        .get("content-range")
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_range)
-        .and_then(|(_, _, t)| t)
-        .or_else(|| {
-            resp.headers()
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse().ok())
-        });
+    // 整对象总长：206 取 Content-Range 尾段，200 取 Content-Length；顺手补记注册表。
+    let total = resp_total(resp.headers());
+    if let Some(t) = total {
+        registry::note_total(key, t);
+    }
     let headers: Vec<_> = out
         .headers()
         .iter()
@@ -458,6 +647,10 @@ impl http_body::Body for Watchdog {
                         let len = f.data_ref().map(|d| d.len() as u64).unwrap_or(0);
                         this.delivered += len;
                         this.last_data = Instant::now();
+                        // 供数计数进户口行共享计数器（智能助手盯这个测速）。
+                        if let Some(c) = ch {
+                            c.counter.fetch_add(len, Ordering::Relaxed);
+                        }
                         return Poll::Ready(Some(Ok(f)));
                     }
                     Poll::Ready(Some(Err(_))) => {
@@ -465,9 +658,18 @@ impl http_body::Body for Watchdog {
                         Act::Rescue
                     }
                     Poll::Ready(None) => {
-                        // 自然完结：连接健康归栈待命（后续分片/救援秒领复用）。
+                        // 自然完结：先看队列有没有排队的片，有就原地续命服务
+                        // （连接移交排队片）；没有才归架待命。
                         if let Some(c) = ch.take() {
-                            picker::restock(&this.ctx.key, c);
+                            match rack::dequeue(&this.ctx.key, c.id) {
+                                Some(job) => {
+                                    let key2 = this.ctx.key.clone();
+                                    let log2 = this.ctx.log.clone();
+                                    tokio::spawn(serve_queued(key2, c, job, log2));
+                                    // 不 restock：连接跟着排队片走了。
+                                }
+                                None => picker::restock(&this.ctx.key, c),
+                            }
                         }
                         Act::Finish
                     }
@@ -521,6 +723,115 @@ impl http_body::Body for Watchdog {
 
     fn is_end_stream(&self) -> bool {
         self.done || self.failed
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        // 看门狗被弃（客户端断开/服务端中止）：供数中断，通道除名防幽灵行；
+        // 连接随 Channel Drop 断连。正常完结/救援接管路径通道已交割，此处不动。
+        if let Source::Live { ch: Some(c), .. } = std::mem::replace(
+            &mut self.source,
+            Source::Live { body: protocol::empty_body(), ch: None },
+        ) {
+            let id = c.id;
+            drop(c);
+            picker::retire(&self.ctx.key, id);
+        }
+    }
+}
+
+/// 供数方服务排队片：连接移交，在同一通道上发排队请求，响应包计数体交回；
+/// 体流完连接归架，等待者中断则连接断、户口除名。
+async fn serve_queued(key: String, mut ch: picker::Channel, job: rack::SliceJob, log: LogFn) {
+    let label = ch.label().to_string();
+    rack::note_task(&key, ch.id, job.bytes);
+    match wire::fetch_on_chan(&mut ch, &job.req, &key, &log).await {
+        Ok((resp, resolved)) => {
+            if let Some(url) = resolved {
+                ch.resolved = Some(url);
+            }
+            if picker::no_body_resp(&resp) {
+                // 纯头响应无体可包：直接交回，连接归架。
+                let _ = job.tx.send(resp);
+                picker::restock(&key, ch);
+                return;
+            }
+            let (parts, body) = resp.into_parts();
+            // 排队片抄到的总长顺手补记注册表。
+            if let Some(t) = resp_total(&parts.headers) {
+                registry::note_total(&key, t);
+            }
+            let counted = CountingBody {
+                inner: body,
+                counter: ch.counter.clone(),
+                key,
+                ch: Some(ch),
+            };
+            let _ = job.tx.send(hyper::Response::from_parts(parts, BoxBody::new(counted)));
+        }
+        Err(e) => {
+            let id = ch.id;
+            (log)(&format!("[下载门] {label} 排队片发送失败({e}), 回执断交重派"));
+            drop(job.tx); // 回执断：等待者换腿重派
+            drop(ch); // 连接断
+            picker::retire(&key, id);
+        }
+    }
+}
+
+/// 排队片响应的计数体：供数字节记进通道交付计数（助手测速）；
+/// 体流完连接归架；中途被弃（客户端断）连接断、户口除名。
+struct CountingBody {
+    inner: BoxBody,
+    counter: Arc<AtomicU64>,
+    key: String,
+    ch: Option<picker::Channel>,
+}
+
+impl http_body::Body for CountingBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(f))) => {
+                let len = f.data_ref().map(|d| d.len() as u64).unwrap_or(0);
+                this.counter.fetch_add(len, Ordering::Relaxed);
+                Poll::Ready(Some(Ok(f)))
+            }
+            Poll::Ready(None) => {
+                // 片流完：在途账随 restock 清零，连接归架待命。
+                if let Some(ch) = this.ch.take() {
+                    picker::restock(&this.key, ch);
+                }
+                Poll::Ready(None)
+            }
+            other => other,
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.ch.is_none() || self.inner.is_end_stream()
+    }
+}
+
+impl Drop for CountingBody {
+    fn drop(&mut self) {
+        // 中途被弃：连接断（Drop），户口除名（防 Busy 幽灵行）。
+        if let Some(ch) = self.ch.take() {
+            let id = ch.id;
+            drop(ch);
+            picker::retire(&self.key, id);
+        }
     }
 }
 
