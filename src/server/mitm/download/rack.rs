@@ -20,8 +20,6 @@ use std::time::{Duration, Instant};
 const PER_IP_CAP: usize = 32;
 /// 全架活跃通道总顶。
 const TOTAL_CAP: usize = 128;
-/// 空闲通道寿命：惰性清（连接随 Drop 断连）；忙碌中的不清。
-const IDLE_SECS: u64 = 90;
 
 /// 通道状态：接活转忙碌，干完转空闲。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -114,18 +112,6 @@ fn rlock() -> MutexGuard<'static, Rack> {
     lock(&RACK)
 }
 
-/// 惰性清扫：空闲超时的行直接除名（连接随 Drop 断连）；忙碌中的不动。
-fn sweep(g: &mut Rack) {
-    let now = Instant::now();
-    for b in g.buckets.values_mut() {
-        b.chans.retain(|c| {
-            c.state == SlotState::Busy
-                || now.duration_since(c.touched) < Duration::from_secs(IDLE_SECS)
-        });
-    }
-    g.buckets.retain(|_, b| !b.chans.is_empty() || !b.heads.is_empty());
-}
-
 fn alive_count(g: &Rack) -> usize {
     g.buckets.values().map(|b| b.chans.len()).sum::<usize>() + g.dialing.values().sum::<usize>()
 }
@@ -181,7 +167,6 @@ pub(crate) fn new_channel(
 /// 入架待命（Idle）：拨号产出登记进户口；架满弃置（连接随 Drop 断连）。
 pub(crate) fn register_channel(key: &str, ch: Channel) -> bool {
     let mut g = rlock();
-    sweep(&mut g);
     if alive_count(&g) >= TOTAL_CAP {
         return false;
     }
@@ -208,7 +193,6 @@ pub(crate) fn register_channel(key: &str, ch: Channel) -> bool {
 /// 连接留在调用方手里（忙碌期间连接不在户口）。
 pub(crate) fn register_busy(key: &str, ch: &Channel) -> bool {
     let mut g = rlock();
-    sweep(&mut g);
     if alive_count(&g) >= TOTAL_CAP {
         return false;
     }
@@ -234,7 +218,6 @@ pub(crate) fn register_busy(key: &str, ch: &Channel) -> bool {
 /// 开工：取空闲通道（爬坡升序，None 殿后）置忙碌，连接随身带走。
 pub(crate) fn take(key: &str, n: usize) -> Vec<Channel> {
     let mut g = rlock();
-    sweep(&mut g);
     let bucket = match g.buckets.get_mut(key) {
         Some(b) => b,
         None => return Vec::new(),
@@ -275,7 +258,6 @@ pub(crate) fn take(key: &str, n: usize) -> Vec<Channel> {
 /// 开工：领指定空闲通道（调度台裁决的胜者按号领用；被别人领走 = None）。
 pub(crate) fn take_id(key: &str, id: u64) -> Option<Channel> {
     let mut g = rlock();
-    sweep(&mut g);
     let b = g.buckets.get_mut(key)?;
     let row = b.chans.iter_mut().find(|c| c.id == id)?;
     if row.state != SlotState::Idle {
@@ -299,7 +281,6 @@ pub(crate) fn take_id(key: &str, id: u64) -> Option<Channel> {
 /// 收工：连接交回户口置空闲；爬坡以实测值回写（竞速更新的包值优先）。
 pub(crate) fn restock(key: &str, ch: Channel) {
     let mut g = rlock();
-    sweep(&mut g);
     let Some(b) = g.buckets.get_mut(key) else { return };
     let Some(row) = b.chans.iter_mut().find(|c| c.id == ch.id) else { return };
     row.up = Some(ch.up);
@@ -339,8 +320,7 @@ pub(crate) fn evict(key: &str) {
 
 /// 在途通道数（忙碌行；补拨预算用）。
 pub(crate) fn borrowed_count(key: &str) -> usize {
-    let mut g = rlock();
-    sweep(&mut g);
+    let g = rlock();
     g.buckets
         .get(key)
         .map(|b| b.chans.iter().filter(|c| c.state == SlotState::Busy).count())
@@ -427,8 +407,7 @@ pub(crate) fn note_jump_source(key: &str, source: &str) {
 
 /// 该来源名下是否已有通道（甩单接手时避免重复建腿）。
 pub(crate) fn has_source_chan(key: &str, source: &str) -> bool {
-    let mut g = rlock();
-    sweep(&mut g);
+    let g = rlock();
     g.buckets
         .get(key)
         .is_some_and(|b| b.chans.iter().any(|c| c.source == source))
@@ -445,8 +424,7 @@ pub(crate) struct WatchRow {
 
 /// 助手巡检：全架通道清单（只读，不碰状态）。
 pub(crate) fn watch_scan() -> Vec<WatchRow> {
-    let mut g = rlock();
-    sweep(&mut g);
+    let g = rlock();
     let mut out = Vec::new();
     for (url, b) in &g.buckets {
         for c in &b.chans {
@@ -478,8 +456,7 @@ pub(crate) struct Candidate {
 /// 候选视图：sources 全集（镜像链 + 直连）逐来源报在架通道 + 一个新建虚拟位。
 pub(crate) fn candidates(key: &str, sources: &[&str]) -> Vec<Candidate> {
     speedman::ensure_started();
-    let mut g = rlock();
-    sweep(&mut g);
+    let g = rlock();
     let b = g.buckets.get(key);
     let mut out = Vec::new();
     for source in sources {
@@ -538,8 +515,7 @@ pub(crate) struct SourceView {
 
 /// 看货：按 URL 报来源矩阵快照（全局只读）。
 pub(crate) fn snapshot(key: &str) -> Vec<SourceView> {
-    let mut g = rlock();
-    sweep(&mut g);
+    let g = rlock();
     let Some(b) = g.buckets.get(key) else { return Vec::new() };
     let mut sources: Vec<String> = b.heads.keys().cloned().collect();
     for c in &b.chans {

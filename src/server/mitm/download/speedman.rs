@@ -142,6 +142,16 @@ pub(crate) fn source_speed(url: &str, source: &str) -> Option<u64> {
     mem().lock().unwrap().source.get(&(url.to_string(), source.to_string())).map(|s| s.bps)
 }
 
+/// 干完即结：按实际时长补记（1s 没到也计——用户规则）。竞速腿的行被任务
+/// 攥在手里，②的收工扫尾看不见它，收工时自己来报。
+pub(crate) fn note_done(url: &str, id: u64, source: &str, bytes: u64, elapsed: Duration) {
+    ensure_started();
+    if let Some(bps) = settle(bytes, elapsed) {
+        let mut g = mem().lock().unwrap();
+        remember(&mut g, url, id, source, bps);
+    }
+}
+
 /// 会话收尸：清该 URL 的全部速度记忆与跟踪游标。
 pub(crate) fn forget(url: &str) {
     let mut g = mem().lock().unwrap();

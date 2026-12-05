@@ -21,7 +21,7 @@ pub(super) async fn direct_h1_rally(key: &str, host: &str, want: usize, window: 
     out.extend(rack::borrow(key, host, want, window, log).await);
     if out.is_empty() && want > 0 {
         if crate::pool::route::dial_targets(host).is_some() {
-            (log)(&format!("[直连腿] {host} 表内 IP 全灭, 直接失败(不问系统 DNS)"));
+            // 表内全灭直接失败（解析还是同一批 IP，问了没用）。
         } else {
             let t0 = Instant::now();
             match dial::dial_h1_named(
