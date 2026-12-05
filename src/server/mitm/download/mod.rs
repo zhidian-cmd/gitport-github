@@ -728,12 +728,27 @@ impl http_body::Body for Watchdog {
 
 impl Drop for Watchdog {
     fn drop(&mut self) {
-        // 看门狗被弃（客户端断开/服务端中止）：供数中断，通道除名防幽灵行；
-        // 连接随 Channel Drop 断连。正常完结/救援接管路径通道已交割，此处不动。
-        if let Source::Live { ch: Some(c), .. } = std::mem::replace(
+        // 看门狗被弃：hyper 交付满 Content-Length 即弃体，未必 poll 到底层 None。
+        // 按已交付量对照片长判"自然完结"——读满片长即上游体也读完、连接干净，
+        // 归架复用；没读满即客户端中断，除名断连防幽灵行。
+        let (_, ch) = match std::mem::replace(
             &mut self.source,
             Source::Live { body: protocol::empty_body(), ch: None },
         ) {
+            Source::Live { body, ch } => {
+                drop(body);
+                ((), ch)
+            }
+        };
+        let Some(c) = ch else { return };
+        // 片长：闭区间长；open-ended 用总长截尾（总长未知则无法判完结，保守除名）。
+        let slice_len = match self.ctx.range_end {
+            Some(e) => Some(e.saturating_sub(self.ctx.range_start).saturating_add(1)),
+            None => self.ctx.total.map(|t| t.saturating_sub(self.ctx.range_start)),
+        };
+        if slice_len.is_some_and(|len| self.delivered >= len) {
+            picker::restock(&self.ctx.key, c);
+        } else {
             let id = c.id;
             drop(c);
             picker::retire(&self.ctx.key, id);
@@ -767,6 +782,11 @@ async fn serve_queued(key: String, mut ch: picker::Channel, job: rack::SliceJob,
                 counter: ch.counter.clone(),
                 key,
                 ch: Some(ch),
+                delivered: 0,
+                // 206 响应的 Content-Length 即本片体长（完结判据）。
+                expect: parts.headers.get(http::header::CONTENT_LENGTH).and_then(|v| {
+                    v.to_str().ok().and_then(|v| v.parse::<u64>().ok())
+                }),
             };
             let _ = job.tx.send(hyper::Response::from_parts(parts, BoxBody::new(counted)));
         }
@@ -781,12 +801,16 @@ async fn serve_queued(key: String, mut ch: picker::Channel, job: rack::SliceJob,
 }
 
 /// 排队片响应的计数体：供数字节记进通道交付计数（助手测速）；
-/// 体流完连接归架；中途被弃（客户端断）连接断、户口除名。
+/// 体流完连接归架；hyper 交付满即弃体（未必 poll 到 None），
+/// 弃时按已交付量对照片长判完结——读满归架复用，没读满除名断连。
 struct CountingBody {
     inner: BoxBody,
     counter: Arc<AtomicU64>,
     key: String,
     ch: Option<picker::Channel>,
+    delivered: u64,
+    /// 本片体长（206 的 Content-Length）；未知则弃时保守除名。
+    expect: Option<u64>,
 }
 
 impl http_body::Body for CountingBody {
@@ -802,6 +826,7 @@ impl http_body::Body for CountingBody {
             Poll::Ready(Some(Ok(f))) => {
                 let len = f.data_ref().map(|d| d.len() as u64).unwrap_or(0);
                 this.counter.fetch_add(len, Ordering::Relaxed);
+                this.delivered += len;
                 Poll::Ready(Some(Ok(f)))
             }
             Poll::Ready(None) => {
@@ -826,11 +851,15 @@ impl http_body::Body for CountingBody {
 
 impl Drop for CountingBody {
     fn drop(&mut self) {
-        // 中途被弃：连接断（Drop），户口除名（防 Busy 幽灵行）。
+        // 中途被弃：读满片长 = 上游体读完、连接干净，归架复用；没读满除名断连。
         if let Some(ch) = self.ch.take() {
-            let id = ch.id;
-            drop(ch);
-            picker::retire(&self.key, id);
+            if self.expect.is_some_and(|len| self.delivered >= len) {
+                picker::restock(&self.key, ch);
+            } else {
+                let id = ch.id;
+                drop(ch);
+                picker::retire(&self.key, id);
+            }
         }
     }
 }

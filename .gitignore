@@ -54,3 +54,5 @@ deliverables
 /dist/*.exe.old*
 /dist/*.exe.running-*
 *.tmp
+*.bin
+logs.json
