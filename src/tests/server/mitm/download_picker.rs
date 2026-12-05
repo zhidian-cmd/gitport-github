@@ -1,6 +1,5 @@
 //! 镜像机器人测试：URL 模板、请求剥头、响应校验、链上竞速与熔断边界。
 use super::*;
-use crate::server::mitm::download::rack::balanced_index;
 use http::Method;
 use std::sync::Arc;
 use std::time::Duration;
@@ -194,40 +193,6 @@ fn stream_start_rejects_206_without_range() {
         None,
         "带 Range 且起点对齐照旧放行"
     );
-}
-
-/// 等价窗来源均衡：差 ≤200ms 视为同档轮转发放，出窗的严格爬坡序优先，全未测视为全等价。
-#[test]
-fn balanced_index_rotates_among_equivalent_sources() {
-    let ms = |v: u64| Some(Duration::from_millis(v));
-    let mut served: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    // a(500ms) 与 b(700ms) 等价（500+200 窗含边界 700），c(850ms)/d(1900ms) 出窗。
-    let ramps = [ms(500), ms(700), ms(850), ms(1900)];
-    let labels = ["a", "b", "c", "d"];
-    assert_eq!(balanced_index(&ramps, &labels, &served), 0, "全零发放取队首");
-    served.insert("a".into(), 1);
-    assert_eq!(balanced_index(&ramps, &labels, &served), 1, "a 发过一次, 等价窗内轮到 b");
-    served.insert("b".into(), 1);
-    assert_eq!(balanced_index(&ramps, &labels, &served), 0, "a/b 发平后再从队首轮起");
-    // 慢档自家窗内（850/1000 差 150 ≤200）照常轮转均衡。
-    let ramps2 = [ms(850), ms(1000)];
-    let labels2 = ["c", "e"];
-    let mut served2: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    served2.insert("c".into(), 3);
-    assert_eq!(balanced_index(&ramps2, &labels2, &served2), 1);
-    // fast(100ms) 与 x/y(≥1000ms) 差超 200ms 出窗：fast 明显更快，严格爬坡
-    // 序优先，发放次数再多也轮不到慢档。
-    let ramps3 = [ms(100), ms(1000), ms(1100)];
-    let labels3 = ["fast", "x", "y"];
-    let mut served3: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    served3.insert("fast".into(), 5);
-    assert_eq!(balanced_index(&ramps3, &labels3, &served3), 0);
-    // 全未测爬坡：全等价，跳开发过最多的 d0。
-    let ramps4 = [None, None, None];
-    let labels4 = ["d0", "d1", "d2"];
-    let mut served4: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    served4.insert("d0".into(), 2);
-    assert_eq!(balanced_index(&ramps4, &labels4, &served4), 1);
 }
 
 /// 镜像同站跟跳解析：相对路径贴 origin；同 host 绝对 URL 原样；跨站不跟。

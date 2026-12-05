@@ -1,293 +1,306 @@
-//! h1.1 通道架：download 唯一通道账本，镜像与直连记同一本，按完整 URL 分桶不串文件。
-//! 通道记身份与成绩，来源列头账记锁定 IP、建连估计、衰减均速。
-//! snapshot/take_by_id/write_speed 为派活循环预留（产品代码未接线，豁免 dead_code）。
+//! 通道架：通道唯一户口本——按 URL 分桶、桶内按来源组织（镜像与直连同架各归各列）。
+//! 通道常驻户口，只有状态切换（忙碌/空闲），没有借出归还这回事；
+//! 空闲时连接住在户口里，忙碌时连接在供数方手里，户口行照常记数。
+//! 速度不在这里（智能助手独占）；本架只记身份、状态与任务账，全局只读快照谁都能看。
+//! 拨号原语 borrow 也住这（名额账与户口同家）。
 #![allow(dead_code)]
 
 use crate::robot::hands as dial;
 use crate::robot::hands::Dialed;
+use crate::server::protocol::BoxBody;
 use crate::server::upstream::{self, H1Upstream};
 use crate::util::{lock, LogFn};
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// 单 IP 活跃通道死顶：库存 + 拨号中计入，在外通道从宽不计。
+/// 单 IP 活跃通道死顶：户口 + 拨号中计入。
 const PER_IP_CAP: usize = 32;
 /// 全架活跃通道总顶。
 const TOTAL_CAP: usize = 128;
-/// 闲置通道寿命：借/还时惰性清。
+/// 空闲通道寿命：惰性清（连接随 Drop 断连）；忙碌中的不清。
 const IDLE_SECS: u64 = 90;
-/// 速度账衰减窗：30 秒线性缩水到 0。
-const SPEED_DECAY: Duration = Duration::from_secs(30);
-/// 爬坡等价窗：与最快通道差 ≤200ms 视为同档，窗内按来源均衡发放。
-const EQUIV_TOL: Duration = Duration::from_millis(200);
 
-/// 稳态速度采样：字节/秒 + 采样时刻。
-#[derive(Clone, Copy)]
-struct SpeedSample {
-    bps: u64,
-    at: Instant,
-}
-impl SpeedSample {
-    fn effective(&self) -> u64 {
-        let age = self.at.elapsed().as_secs_f64();
-        let keep = 1.0 - (age / SPEED_DECAY.as_secs_f64()).min(1.0);
-        (self.bps as f64 * keep) as u64
-    }
+/// 通道状态：接活转忙碌，干完转空闲。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SlotState {
+    Idle,
+    Busy,
 }
 
-/// 来源列头（矩阵的一列）：锁定 IP、建连估计、历史平均速度（带衰减）、发放次数。
+/// 排队的一片活：发什么（请求）、给谁交（应答口）、多大（声明字节，排队账用）。
+pub(crate) struct SliceJob {
+    pub(crate) req: hyper::Request<BoxBody>,
+    pub(crate) tx: tokio::sync::oneshot::Sender<hyper::Response<BoxBody>>,
+    pub(crate) bytes: u64,
+}
+
+/// 来源列头：锁定 IP、建连估计（ECT 新建项）、爬坡记忆（新建通道尚无实测时用）。
 #[derive(Default)]
 struct SourceHead {
-    ip: String,
+    locked_ip: String,
     dial_est: Option<Duration>,
-    hist_speed: Option<SpeedSample>,
-    served: usize,
+    ramp_mem: Option<Duration>,
 }
-impl SourceHead {
-    fn hist_bps(&self) -> Option<u64> {
-        self.hist_speed.map(|s| s.effective())
+
+/// 一条通道的户口行：身份、状态、任务账、空闲时的连接本体。
+struct Ledger {
+    id: u64,
+    source: String,
+    ip: String,
+    ramp: Option<Duration>,
+    birth: Option<Duration>,
+    state: SlotState,
+    /// 空闲时连接住这里；忙碌时 None（连接在供数方的 Channel 包里）。
+    up: Option<H1Upstream>,
+    /// 交付计数，与在途供数包共享同一份：智能助手盯这个。
+    counter: Arc<AtomicU64>,
+    /// 在途任务的已收未交字节（供数侧记账，ECT 用）。
+    inflight: u64,
+    /// 排队任务（忙碌通道接下的片）。
+    queue: VecDeque<SliceJob>,
+    touched: Instant,
+}
+
+impl Ledger {
+    fn queued_bytes(&self) -> u64 {
+        self.queue.iter().map(|j| j.bytes).sum()
     }
 }
 
-/// 一条通道 = 账本的一行。
+/// 在途供数包：开工取出的实物——连接与计数器随身，户口行留在架上记状态。
 pub(crate) struct Channel {
     pub(crate) id: u64,
     /// 来源标签：None = 直连。
     pub(crate) name: Option<String>,
     pub(crate) ip: String,
-    /// 直连腿跟跳落点：只在本 URL 桶内有效，随通道归架。
+    /// 直连腿跟跳落点：只在本 URL 桶内有效。
     pub(crate) resolved: Option<String>,
     pub(crate) up: H1Upstream,
-    /// 等首字节：热通道一个来回（零字节探测实测）。
+    /// 首字节耗时（竞速实测；ECT 爬坡项）。
     pub(crate) ramp: Option<Duration>,
-    /// 出生爬坡：刚拨时的建连+爬坡耗时。
+    /// 建连耗时（出生爬坡；ECT 新建项）。
     pub(crate) birth: Option<Duration>,
-    speed: Option<SpeedSample>,
-    touched: Instant,
+    /// 交付计数（户口行共享同一 Arc）：供数方加，助手读。
+    pub(crate) counter: Arc<AtomicU64>,
 }
+
 impl Channel {
     pub(crate) fn label(&self) -> &str {
         self.name.as_deref().unwrap_or("直连")
     }
-    /// 衰减后的稳态速度；未测给 None。
-    pub(crate) fn speed_bps(&self) -> Option<u64> {
-        self.speed.map(|s| s.effective())
-    }
-    fn new(id: u64, name: Option<String>, ip: String, up: H1Upstream, birth: Option<Duration>) -> Self {
-        Self { id, name, ip, resolved: None, up, ramp: None, birth, speed: None, touched: Instant::now() }
-    }
 }
 
-/// 看货快照的一行：一个来源列 + 名下空闲通道的成绩。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SourceView {
-    pub(crate) source: String,
-    pub(crate) locked_ip: String,
-    pub(crate) dial_est_ms: Option<u128>,
-    pub(crate) hist_bps: Option<u64>,
-    /// (编号, 稳态速度B/s, 等首字节ms, 出生爬坡ms)
-    pub(crate) chans: Vec<(u64, Option<u64>, Option<u128>, Option<u128>)>,
+#[derive(Default)]
+struct Bucket {
+    chans: Vec<Ledger>,
+    heads: HashMap<String, SourceHead>,
 }
 
 #[derive(Default)]
 struct Rack {
-    /// 完整 URL → 空闲通道桶（镜像与直连同住，同一文件各来源并列）。
-    stock: HashMap<String, Vec<Channel>>,
-    /// 完整 URL → 在外通道数（本体在门/看门狗手里，架只记数）。
-    handed: HashMap<String, usize>,
-    /// 完整 URL → 来源 → 列头账。
-    heads: HashMap<String, HashMap<String, SourceHead>>,
-    /// IP → 拨号中的条数（与库存合算上限）。
+    buckets: HashMap<String, Bucket>,
+    /// IP → 拨号中条数（与户口合算上限）。
     dialing: HashMap<String, usize>,
     next_id: u64,
 }
+
 static RACK: LazyLock<Mutex<Rack>> = LazyLock::new(|| Mutex::new(Rack::default()));
 fn rlock() -> MutexGuard<'static, Rack> {
     lock(&RACK)
 }
 
-/// 惰性清扫：库存里过期通道直接弃置（Drop 即断连）；在外通道不清。
+/// 惰性清扫：空闲超时的行直接除名（连接随 Drop 断连）；忙碌中的不动。
 fn sweep(g: &mut Rack) {
     let now = Instant::now();
-    for bucket in g.stock.values_mut() {
-        bucket.retain(|c| now.duration_since(c.touched) < Duration::from_secs(IDLE_SECS));
+    for b in g.buckets.values_mut() {
+        b.chans.retain(|c| {
+            c.state == SlotState::Busy
+                || now.duration_since(c.touched) < Duration::from_secs(IDLE_SECS)
+        });
     }
-    g.stock.retain(|_, v| !v.is_empty());
+    g.buckets.retain(|_, b| !b.chans.is_empty() || !b.heads.is_empty());
 }
 
 fn alive_count(g: &Rack) -> usize {
-    g.stock.values().map(|v| v.len()).sum::<usize>()
-        + g.handed.values().sum::<usize>()
-        + g.dialing.values().sum::<usize>()
+    g.buckets.values().map(|b| b.chans.len()).sum::<usize>() + g.dialing.values().sum::<usize>()
 }
 
 fn stock_ip_count(g: &Rack, ip: &str) -> usize {
     g.dialing.get(ip).copied().unwrap_or(0)
-        + g.stock.values().flatten().filter(|c| c.ip == ip).count()
-}
-
-fn head_mut<'a>(g: &'a mut Rack, key: &str, source: &str) -> &'a mut SourceHead {
-    g.heads.entry(key.to_string()).or_default().entry(source.to_string()).or_default()
+        + g.buckets
+            .values()
+            .flat_map(|b| b.chans.iter())
+            .filter(|c| c.ip == ip)
+            .count()
 }
 
 /// 拨号成绩回写列头：锁定 IP、建连估计（近期滑动平均，权重 0.25）。
-fn note_dial(key: &str, source: &str, ip: &str, dur: Duration) {
+pub(crate) fn note_dial(key: &str, source: &str, ip: &str, dur: Duration) {
     let mut g = rlock();
-    let h = head_mut(&mut g, key, source);
-    h.ip = ip.to_string();
+    let h = g
+        .buckets
+        .entry(key.to_string())
+        .or_default()
+        .heads
+        .entry(source.to_string())
+        .or_default();
+    h.locked_ip = ip.to_string();
     h.dial_est = Some(match h.dial_est {
         Some(old) => old.mul_f64(0.75) + dur.mul_f64(0.25),
         None => dur,
     });
 }
 
-/// 回写列头历史平均速度（带衰减，权重 0.25）。
-fn note_hist_speed(key: &str, source: &str, bps: u64) {
-    let mut g = rlock();
-    let h = head_mut(&mut g, key, source);
-    let sample = SpeedSample { bps, at: Instant::now() };
-    h.hist_speed = Some(match h.hist_speed {
-        Some(old) if old.fresh() => SpeedSample {
-            bps: (old.effective() * 3 / 4) + (bps * 1 / 4),
-            at: Instant::now(),
-        },
-        _ => sample,
-    });
-}
-impl SpeedSample {
-    fn fresh(&self) -> bool {
-        self.at.elapsed() < SPEED_DECAY
-    }
-}
-
-/// 给拨成的通道发号（镜像腿用；直连腿在 borrow 内部发号）。
-pub(crate) fn new_channel(name: Option<String>, ip: String, up: H1Upstream, birth: Option<Duration>) -> Channel {
+/// 拨号原语产出供数包（镜像腿用；直连腿在 borrow 内部发号）。
+pub(crate) fn new_channel(
+    name: Option<String>,
+    ip: String,
+    up: H1Upstream,
+    birth: Option<Duration>,
+) -> Channel {
     let mut g = rlock();
     let id = g.next_id;
     g.next_id = g.next_id.wrapping_add(1);
-    Channel::new(id, name, ip, up, birth)
-}
-
-/// 等价窗选源（ramps 需爬坡升序 None 殿后）：窗 = 与队首差 ≤EQUIV_TOL 的前缀，窗内取历史发放最少的来源。
-pub(crate) fn balanced_index(
-    ramps: &[Option<Duration>],
-    labels: &[&str],
-    served: &HashMap<String, usize>,
-) -> usize {
-    let win = match ramps.first().copied().flatten() {
-        Some(best) => ramps
-            .iter()
-            .take_while(|r| match *r {
-                Some(d) => *d <= best + EQUIV_TOL,
-                None => false,
-            })
-            .count()
-            .max(1),
-        None => ramps.len(),
-    };
-    let mut pick = 0usize;
-    let mut min_served = usize::MAX;
-    for i in 0..win {
-        let n = served.get(labels[i]).copied().unwrap_or(0);
-        if n < min_served {
-            pick = i;
-            min_served = n;
-        }
+    Channel {
+        id,
+        name,
+        ip,
+        resolved: None,
+        up,
+        ramp: None,
+        birth,
+        counter: Arc::new(AtomicU64::new(0)),
     }
-    pick
 }
 
-/// 归还的通道插在桶尾会打乱爬坡序，选取前重排（None 殿后）再走等价窗选源。
-fn pick_index(chans: &[Channel], served: &HashMap<String, usize>) -> usize {
-    let mut order: Vec<usize> = (0..chans.len()).collect();
-    order.sort_by(|&a, &b| match (chans[a].ramp, chans[b].ramp) {
+/// 入架待命（Idle）：拨号产出登记进户口；架满弃置（连接随 Drop 断连）。
+pub(crate) fn register_channel(key: &str, ch: Channel) -> bool {
+    let mut g = rlock();
+    sweep(&mut g);
+    if alive_count(&g) >= TOTAL_CAP {
+        return false;
+    }
+    let source = ch.label().to_string();
+    let b = g.buckets.entry(key.to_string()).or_default();
+    b.heads.entry(source.clone()).or_default();
+    b.chans.push(Ledger {
+        id: ch.id,
+        source,
+        ip: ch.ip.clone(),
+        ramp: ch.ramp,
+        birth: ch.birth,
+        state: SlotState::Idle,
+        up: Some(ch.up),
+        counter: ch.counter,
+        inflight: 0,
+        queue: VecDeque::new(),
+        touched: Instant::now(),
+    });
+    true
+}
+
+/// 入架即开工（Busy）：补拨直接交付的通道——只登记身份行，
+/// 连接留在调用方手里（忙碌期间连接不在户口）。
+pub(crate) fn register_busy(key: &str, ch: &Channel) -> bool {
+    let mut g = rlock();
+    sweep(&mut g);
+    if alive_count(&g) >= TOTAL_CAP {
+        return false;
+    }
+    let source = ch.label().to_string();
+    let b = g.buckets.entry(key.to_string()).or_default();
+    b.heads.entry(source.clone()).or_default();
+    b.chans.push(Ledger {
+        id: ch.id,
+        source,
+        ip: ch.ip.clone(),
+        ramp: ch.ramp,
+        birth: ch.birth,
+        state: SlotState::Busy,
+        up: None,
+        counter: Arc::clone(&ch.counter),
+        inflight: 0,
+        queue: VecDeque::new(),
+        touched: Instant::now(),
+    });
+    true
+}
+
+/// 开工：取空闲通道（爬坡升序，None 殿后）置忙碌，连接随身带走。
+pub(crate) fn take(key: &str, n: usize) -> Vec<Channel> {
+    let mut g = rlock();
+    sweep(&mut g);
+    let bucket = match g.buckets.get_mut(key) {
+        Some(b) => b,
+        None => return Vec::new(),
+    };
+    let mut idle: Vec<usize> = bucket
+        .chans
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.state == SlotState::Idle)
+        .map(|(i, _)| i)
+        .collect();
+    idle.sort_by(|&a, &b| match (bucket.chans[a].ramp, bucket.chans[b].ramp) {
         (Some(x), Some(y)) => x.cmp(&y).then(a.cmp(&b)),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => a.cmp(&b),
     });
-    let ramps: Vec<Option<Duration>> = order.iter().map(|&i| chans[i].ramp).collect();
-    let labels: Vec<&str> = order.iter().map(|&i| chans[i].label()).collect();
-    order[balanced_index(&ramps, &labels, served)]
-}
-
-/// 领 n 条：爬坡序 + 等价窗内来源均衡；只吃库存，空了交空（拨号走 borrow）。
-pub(crate) fn take(key: &str, n: usize) -> Vec<Channel> {
-    let mut g = rlock();
-    sweep(&mut g);
-    let served: HashMap<String, usize> = g
-        .heads
-        .get(key)
-        .map(|m| m.iter().map(|(k, h)| (k.clone(), h.served)).collect())
-        .unwrap_or_default();
     let mut out = Vec::new();
-    for _ in 0..n {
-        let Some(bucket) = g.stock.get_mut(key) else { break };
-        if bucket.is_empty() {
-            break;
-        }
-        let idx = pick_index(bucket, &served);
-        let c = bucket.remove(idx);
-        g.heads
-            .entry(key.to_string())
-            .or_default()
-            .entry(c.label().to_string())
-            .or_default()
-            .served += 1;
-        *g.handed.entry(key.to_string()).or_default() += 1;
-        out.push(c);
+    for i in idle.into_iter().take(n) {
+        let c = &mut bucket.chans[i];
+        let Some(up) = c.up.take() else { continue };
+        c.state = SlotState::Busy;
+        c.touched = Instant::now();
+        out.push(Channel {
+            id: c.id,
+            name: if c.source == "直连" { None } else { Some(c.source.clone()) },
+            ip: c.ip.clone(),
+            resolved: None,
+            up,
+            ramp: c.ramp,
+            birth: c.birth,
+            counter: Arc::clone(&c.counter),
+        });
     }
     out
 }
 
-/// 整批入账（rally 产出）：爬坡序保留，超上限的富余通道直接弃置。
-pub(crate) fn put(key: &str, chans: Vec<Channel>) {
-    let mut g = rlock();
-    sweep(&mut g);
-    let room = TOTAL_CAP.saturating_sub(alive_count(&g));
-    let bucket = g.stock.entry(key.to_string()).or_default();
-    for c in chans.into_iter().take(room) {
-        bucket.push(c);
-    }
-}
-
-/// 归还：通道自然跑完、连接还活着，插到队尾待命；在外数 -1。
+/// 收工：连接交回户口置空闲；爬坡以实测值回写（竞速更新的包值优先）。
 pub(crate) fn restock(key: &str, ch: Channel) {
     let mut g = rlock();
     sweep(&mut g);
-    if let Some(n) = g.handed.get_mut(key) {
-        *n = n.saturating_sub(1);
-    }
-    let room = TOTAL_CAP.saturating_sub(alive_count(&g));
-    if room > 0 {
-        g.stock.entry(key.to_string()).or_default().push(ch);
-    }
+    let Some(b) = g.buckets.get_mut(key) else { return };
+    let Some(row) = b.chans.iter_mut().find(|c| c.id == ch.id) else { return };
+    row.up = Some(ch.up);
+    row.state = SlotState::Idle;
+    row.ramp = ch.ramp;
+    row.touched = Instant::now();
+    let h = b.heads.entry(row.source.clone()).or_default();
+    h.ramp_mem = ch.ramp.or(h.ramp_mem);
 }
 
-/// 在外计数核销（失效/被切/被救援替换，通道本体由调用方 Drop 断连）。
-pub(crate) fn retire(key: &str) {
+/// 除名：通道已死/被弃（连接随 Drop 断连），户口划掉。
+pub(crate) fn retire_chan(key: &str, id: u64) {
     let mut g = rlock();
-    if let Some(n) = g.handed.get_mut(key) {
-        *n = n.saturating_sub(1);
-        if *n == 0 {
-            g.handed.remove(key);
-        }
+    let Some(b) = g.buckets.get_mut(key) else { return };
+    b.chans.retain(|c| c.id != id);
+    if b.chans.is_empty() && b.heads.is_empty() {
+        g.buckets.remove(key);
     }
 }
 
-/// topup 拨出并直接交付的通道记账（不在库存，记在外）。
-pub(crate) fn note_borrowed(key: &str, n: usize) {
-    if n == 0 {
-        return;
-    }
-    let mut g = rlock();
-    *g.handed.entry(key.to_string()).or_default() += n;
-}
-
-/// 在外通道数（topup 算预算用）。
+/// 在途通道数（忙碌行；补拨预算用）。
 pub(crate) fn borrowed_count(key: &str) -> usize {
-    rlock().handed.get(key).copied().unwrap_or(0)
+    let mut g = rlock();
+    sweep(&mut g);
+    g.buckets
+        .get(key)
+        .map(|b| b.chans.iter().filter(|c| c.state == SlotState::Busy).count())
+        .unwrap_or(0)
 }
 
 /// 非阻塞取一条闲通道（救援用）：库存空 = None，绝不拨号。
@@ -295,77 +308,149 @@ pub(crate) fn try_spare(key: &str) -> Option<Channel> {
     take(key, 1).into_iter().next()
 }
 
-/// 点名领：按编号取指定通道（派活循环预留），不在库存交 None。
-pub(crate) fn take_by_id(key: &str, id: u64) -> Option<Channel> {
+/// 排队：忙碌通道接下的片挂进户口队列。
+pub(crate) fn enqueue(key: &str, id: u64, job: SliceJob) -> bool {
     let mut g = rlock();
-    sweep(&mut g);
-    let bucket = g.stock.get_mut(key)?;
-    let idx = bucket.iter().position(|c| c.id == id)?;
-    let c = bucket.remove(idx);
-    *g.handed.entry(key.to_string()).or_default() += 1;
-    Some(c)
-}
-
-/// 回写通道稳态速度，顺带喂列头历史平均速度。
-pub(crate) fn write_speed(key: &str, id: u64, bps: u64) -> bool {
-    let mut g = rlock();
-    let sample = SpeedSample { bps, at: Instant::now() };
-    let source;
-    {
-        let bucket = match g.stock.get_mut(key) {
-            Some(b) => b,
-            None => return false,
-        };
-        let Some(c) = bucket.iter_mut().find(|c| c.id == id) else { return false };
-        c.speed = Some(sample);
-        c.touched = Instant::now();
-        source = c.label().to_string();
-    }
-    let h = head_mut(&mut g, key, &source);
-    h.hist_speed = Some(match h.hist_speed {
-        Some(old) if old.fresh() => SpeedSample {
-            bps: (old.effective() * 3 / 4) + (bps * 1 / 4),
-            at: Instant::now(),
-        },
-        _ => sample,
-    });
+    let Some(b) = g.buckets.get_mut(key) else { return false };
+    let Some(row) = b.chans.iter_mut().find(|c| c.id == id) else { return false };
+    row.queue.push_back(job);
+    row.touched = Instant::now();
     true
 }
 
-/// 看货：按完整 URL 报矩阵快照——有通道或有列头的来源各一列，缺席来源不报空列。
+/// 供数方取下一个排队任务（干完手头的才来取）。
+pub(crate) fn dequeue(key: &str, id: u64) -> Option<SliceJob> {
+    let mut g = rlock();
+    let b = g.buckets.get_mut(key)?;
+    let row = b.chans.iter_mut().find(|c| c.id == id)?;
+    row.queue.pop_front()
+}
+
+/// 开工记账：声明本任务总字节（在途账 = 声明 - 已交付）。
+pub(crate) fn note_task(key: &str, id: u64, declared: u64) {
+    let mut g = rlock();
+    let Some(b) = g.buckets.get_mut(key) else { return };
+    let Some(row) = b.chans.iter_mut().find(|c| c.id == id) else { return };
+    row.inflight = declared;
+    row.touched = Instant::now();
+}
+
+/// 交付记账：本任务已收未交字节随交付递减。
+pub(crate) fn note_delivered(key: &str, id: u64, n: u64) {
+    let mut g = rlock();
+    let Some(b) = g.buckets.get_mut(key) else { return };
+    let Some(row) = b.chans.iter_mut().find(|c| c.id == id) else { return };
+    row.inflight = row.inflight.saturating_sub(n);
+}
+
+/// 竞速实测回写：通道爬坡 + 来源爬坡记忆。
+pub(crate) fn set_ramp(key: &str, id: u64, ramp: Duration) {
+    let mut g = rlock();
+    let Some(b) = g.buckets.get_mut(key) else { return };
+    let Some(row) = b.chans.iter_mut().find(|c| c.id == id) else { return };
+    row.ramp = Some(ramp);
+    let h = b.heads.entry(row.source.clone()).or_default();
+    h.ramp_mem = Some(ramp);
+}
+
+/// ECT 候选：一条在架通道（busy/inflight/queued 齐备）或一个"新建"虚拟位。
+/// 速度字段由智能助手供给（接线前 None）；新建候选永远参赛，是否新建只看比赛。
+pub(crate) struct Candidate {
+    pub(crate) chan_id: Option<u64>,
+    pub(crate) source: String,
+    pub(crate) busy: bool,
+    pub(crate) speed_bps: Option<u64>,
+    pub(crate) ramp: Option<Duration>,
+    pub(crate) birth: Option<Duration>,
+    pub(crate) inflight: u64,
+    pub(crate) queued: u64,
+}
+
+/// 候选视图：sources 全集（镜像链 + 直连）逐来源报在架通道 + 一个新建虚拟位。
+pub(crate) fn candidates(key: &str, sources: &[&str]) -> Vec<Candidate> {
+    let mut g = rlock();
+    sweep(&mut g);
+    let b = g.buckets.get(key);
+    let mut out = Vec::new();
+    for source in sources {
+        if let Some(b) = b {
+            for c in b.chans.iter().filter(|c| c.source == *source) {
+                out.push(Candidate {
+                    chan_id: Some(c.id),
+                    source: (*source).to_string(),
+                    busy: c.state == SlotState::Busy,
+                    speed_bps: None, // ④接线：转问智能助手
+                    ramp: c.ramp,
+                    birth: c.birth,
+                    inflight: c.inflight,
+                    queued: c.queued_bytes(),
+                });
+            }
+        }
+        // 新建虚拟位：永远参赛（建连估计用来源头账，爬坡用来源记忆）。
+        let head = b.and_then(|b| b.heads.get(*source));
+        out.push(Candidate {
+            chan_id: None,
+            source: (*source).to_string(),
+            busy: false,
+            speed_bps: None,
+            ramp: head.and_then(|h| h.ramp_mem),
+            birth: head.and_then(|h| h.dial_est),
+            inflight: 0,
+            queued: 0,
+        });
+    }
+    out
+}
+
+/// 单条通道的户口快照行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChanView {
+    pub(crate) id: u64,
+    pub(crate) state: SlotState,
+    pub(crate) ramp_ms: Option<u128>,
+    pub(crate) birth_ms: Option<u128>,
+    pub(crate) queued_bytes: u64,
+}
+
+/// 来源看货快照：来源列头 + 名下各通道户口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceView {
+    pub(crate) source: String,
+    pub(crate) locked_ip: String,
+    pub(crate) dial_est_ms: Option<u128>,
+    pub(crate) chans: Vec<ChanView>,
+}
+
+/// 看货：按 URL 报来源矩阵快照（全局只读）。
 pub(crate) fn snapshot(key: &str) -> Vec<SourceView> {
     let mut g = rlock();
     sweep(&mut g);
-    let bucket = g.stock.get(key);
-    let mut sources: Vec<String> = Vec::new();
-    if let Some(b) = bucket {
-        for c in b {
-            let s = c.label().to_string();
-            if !sources.contains(&s) {
-                sources.push(s);
-            }
-        }
-    }
-    if let Some(hs) = g.heads.get(key) {
-        for s in hs.keys() {
-            if !sources.contains(s) {
-                sources.push(s.clone());
-            }
+    let Some(b) = g.buckets.get(key) else { return Vec::new() };
+    let mut sources: Vec<String> = b.heads.keys().cloned().collect();
+    for c in &b.chans {
+        if !sources.contains(&c.source) {
+            sources.push(c.source.clone());
         }
     }
     let mut out = Vec::new();
     for source in sources {
-        let chans: Vec<(u64, Option<u64>, Option<u128>, Option<u128>)> = bucket
-            .into_iter()
-            .flatten()
-            .filter(|c| c.label() == source)
-            .map(|c| (c.id, c.speed_bps(), c.ramp.map(|d| d.as_millis()), c.birth.map(|d| d.as_millis())))
+        let chans = b
+            .chans
+            .iter()
+            .filter(|c| c.source == source)
+            .map(|c| ChanView {
+                id: c.id,
+                state: c.state,
+                ramp_ms: c.ramp.map(|d| d.as_millis()),
+                birth_ms: c.birth.map(|d| d.as_millis()),
+                queued_bytes: c.queued_bytes(),
+            })
             .collect();
-        let h = g.heads.get(key).and_then(|m| m.get(&source));
+        let h = b.heads.get(&source);
         out.push(SourceView {
-            locked_ip: h.map(|x| x.ip.clone()).unwrap_or_default(),
+            locked_ip: h.map(|x| x.locked_ip.clone()).unwrap_or_default(),
             dial_est_ms: h.and_then(|x| x.dial_est.map(|d| d.as_millis())),
-            hist_bps: h.and_then(|x| x.hist_bps()),
             source,
             chans,
         });
@@ -375,8 +460,14 @@ pub(crate) fn snapshot(key: &str) -> Vec<SourceView> {
 }
 
 /// 拨号原语：直连 h1.1，按 IP 轮转、单 IP 单腿互斥、TCP 死亡退避，窗到点收多少算多少。
-/// 只拨号不入账（入账由 put/note_borrowed 决定），建连成绩回写列头。
-pub(crate) async fn borrow(key: &str, host: &str, want: usize, window: Duration, log: &LogFn) -> Vec<Channel> {
+/// 只拨号不入架（入架由 register_channel/register_busy 决定），建连成绩回写列头。
+pub(crate) async fn borrow(
+    key: &str,
+    host: &str,
+    want: usize,
+    window: Duration,
+    log: &LogFn,
+) -> Vec<Channel> {
     let mut out: Vec<Channel> = Vec::new();
     // ① 名额规划：滤掉死亡冷却与带 ECH 的候选，按 IP 轮转占名额防超订。
     let plan: Vec<String> = {
@@ -477,17 +568,30 @@ pub(crate) async fn borrow(key: &str, host: &str, want: usize, window: Duration,
                     let mut g = rlock();
                     if let Some(n) = g.dialing.get_mut(&ip) {
                         *n = n.saturating_sub(1);
-                        if *n == 0 { g.dialing.remove(&ip); }
+                        if *n == 0 {
+                            g.dialing.remove(&ip);
+                        }
                     }
                     let id = g.next_id;
                     g.next_id = g.next_id.wrapping_add(1);
-                    out.push(Channel::new(id, None, ip, up, Some(dt)));
+                    out.push(Channel {
+                        id,
+                        name: None,
+                        ip,
+                        resolved: None,
+                        up,
+                        ramp: None,
+                        birth: Some(dt),
+                        counter: Arc::new(AtomicU64::new(0)),
+                    });
                 }
                 Err((ip, why)) => {
                     let mut g = rlock();
                     if let Some(n) = g.dialing.get_mut(&ip) {
                         *n = n.saturating_sub(1);
-                        if *n == 0 { g.dialing.remove(&ip); }
+                        if *n == 0 {
+                            g.dialing.remove(&ip);
+                        }
                     }
                     (log)(&format!("[通道架] {host} 拨 {ip} 失败({why})"));
                 }
@@ -499,7 +603,9 @@ pub(crate) async fn borrow(key: &str, host: &str, want: usize, window: Duration,
                 let mut g = rlock();
                 if let Some(n) = g.dialing.get_mut(ip) {
                     *n = n.saturating_sub(1);
-                    if *n == 0 { g.dialing.remove(ip); }
+                    if *n == 0 {
+                        g.dialing.remove(ip);
+                    }
                 }
             }
         }

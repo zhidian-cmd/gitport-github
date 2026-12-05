@@ -368,18 +368,20 @@ const RAMP_TAIL_WINDOW: Duration = Duration::from_millis(200);
 const MIRROR_MAX_HOPS: usize = 1;
 /// 加单补拨收割窗：先建先用，窗内全灭交空。
 const TOPUP_WINDOW: Duration = Duration::from_millis(1500);
-/// 以下领/还/销毁全是薄封装：账本唯一在通道架，这里只保持门调用面不变。
-/// 归还：通道跑完插回队尾待命。
+/// 以下领/收工/除名全是薄封装：户口唯一在通道架，这里只保持门调用面不变。
+/// 归还：通道跑完连接交回户口置空闲。
 pub(crate) fn restock(key: &str, ch: Channel) {
     rack::restock(key, ch);
 }
 
-/// 整批入架（rally 产出的爬坡序清单原序保留）。
+/// 整批入架（rally 产出原序保留，全部置待命——慢腿不淘汰，ECT 会少派活）。
 pub(crate) fn stock_put(key: &str, chans: Vec<Channel>) {
-    rack::put(key, chans);
+    for c in chans {
+        rack::register_channel(key, c);
+    }
 }
 
-/// 领 n 条（爬坡序 + 等价窗来源均衡）；只吃库存，补拨走 topup。
+/// 领 n 条（爬坡升序优先）；只吃在架空闲，补拨走 topup。
 pub(crate) fn take(key: &str, n: usize) -> Vec<Channel> {
     rack::take(key, n)
 }
@@ -389,9 +391,9 @@ pub(crate) fn try_spare(key: &str) -> Option<Channel> {
     rack::try_spare(key)
 }
 
-/// 在外核销（通道失效/被替换，本体由调用方 Drop 断连）。
-pub(crate) fn retire(key: &str) {
-    rack::retire(key);
+/// 户口除名（通道失效/被弃，本体由调用方 Drop 断连）。
+pub(crate) fn retire(key: &str, id: u64) {
+    rack::retire_chan(key, id);
 }
 
 /// 直连 h1.1 通道腿：表内走架拨号原语，表内全灭不问系统 DNS（解析还是同一批 IP），表外才真名拨。
@@ -848,8 +850,10 @@ pub(crate) async fn topup(
             Ok(None) | Err(_) => break,
         }
     }
-    // 拨出并直接交付的通道记在架的在外账（门用完 restock/retire 核销）。
-    rack::note_borrowed(key, out.len());
+    // 拨出即开工：身份先行入架置忙碌（连接随返回值交调用方），门用完 restock 收工。
+    for ch in &out {
+        rack::register_busy(key, ch);
+    }
     out
 }
 

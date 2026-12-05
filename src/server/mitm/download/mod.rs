@@ -147,7 +147,7 @@ pub(in crate::server::mitm) async fn enter(
                         ch.label()
                     ));
                 }
-                picker::retire(&key);
+                picker::retire(&key, ch.id);
             }
         }
     }
@@ -315,16 +315,17 @@ impl Watchdog {
         !self.dead
     }
 
-    /// 杀掉当前源：通道销毁（Drop 断连）+ 计数回收；源标记为死。
+    /// 杀掉当前源：通道销毁（Drop 断连）+ 户口除名；源标记为死。
     fn kill_current(&mut self) {
         let Source::Live { body, ch } = std::mem::replace(
             &mut self.source,
             Source::Live { body: protocol::empty_body(), ch: None },
         );
         drop(body);
-        if ch.is_some() {
-            picker::retire(&self.ctx.key);
+        if let Some(c) = &ch {
+            picker::retire(&self.ctx.key, c.id);
         }
+        drop(ch);
         self.dead = true;
     }
 
@@ -341,10 +342,17 @@ impl Watchdog {
         let ctx = self.ctx.clone();
         let delivered = self.delivered;
         tokio::spawn(async move {
-            let r = rescue_run(&ctx, delivered).await;
-            if tx.send(r).is_err() {
-                // 看门狗已没了：通道计数回收，连接随 Drop 断连。
-                picker::retire(&ctx.key);
+            match rescue_run(&ctx, delivered).await {
+                Ok((rc, body)) => {
+                    let id = rc.id;
+                    if tx.send(Ok((rc, body))).is_err() {
+                        // 看门狗已没了：户口除名，连接随 Drop 断连。
+                        picker::retire(&ctx.key, id);
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                }
             }
         });
         self.rescue = Some(rx);
@@ -400,7 +408,8 @@ impl http_body::Body for Watchdog {
                                 this.ctx.label
                             ));
                             drop(body);
-                            picker::retire(&this.ctx.key);
+                            picker::retire(&this.ctx.key, rch.id);
+                            drop(rch);
                             if !this.source_alive() {
                                 return this.truncate("源中断且救援作废".into());
                             }
