@@ -1,4 +1,4 @@
-//! 机器人车间测试：类别判定与单通道文案。
+//! 机器人模块测试：类别判定与单通道文案。
 
 use super::{host_class, single_channel_reason, Breaker, dial_order, HostClass};
 

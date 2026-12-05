@@ -310,7 +310,7 @@ pub async fn dial_one(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> 
     dial_one_inner(ip, tls_handshake).await
 }
 
-/// 拨一条 h1.1（点名通道专用）：闸门内 TCP + TLS，ALPN 只报 http/1.1，无 SNI 不验证书。
+/// 拨一条 h1.1（通道架用）：闸门内 TCP + TLS，ALPN 只报 http/1.1，无 SNI 不验证书。
 pub async fn dial_one_h1(ip: &str) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     let addr = format!("{ip}:{}", dial_port());

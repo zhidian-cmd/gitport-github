@@ -1,4 +1,4 @@
-//! 总机：URL 级分诊单点；下载四类→download 门，其余→直连；mitm_http 只管缓冲与善后。
+//! 总机：URL 级分诊单点；带 Range 的 GET→download 门，其余→直连；mitm_http 只管缓冲与善后。
 use super::{download, gh_defuse, get_direct, mitm_unavailable, UpstreamInfo};
 use super::super::protocol::BoxBody;
 use crate::util::LogFn;
@@ -10,7 +10,7 @@ fn is_simple(method: &Method) -> bool {
     matches!(method, &Method::GET | &Method::HEAD)
 }
 
-/// 全科室路由：Ok = (响应, 真路由名)，包装交调用方；Err = 最终应答。
+/// 路由分诊：Ok = (响应, 真路由名)，包装交调用方；Err = 最终应答。
 pub(super) async fn dispatch(
     log: &LogFn,
     req: &hyper::Request<hyper::body::Incoming>,
@@ -25,7 +25,7 @@ pub(super) async fn dispatch(
 > {
     let is_simple = is_simple(out_body.method());
     // 下载门：带认得 Range 的 GET 全归门（资格判定前置，与分片同构）。
-    // 镜像有货吃镜像+直连混编，零镜像直连腿独立发车，门自足；全灭直接 502。
+    // 门内自理镜像+直连，全灭 502。
     if is_simple && download::wants(out_body.method(), out_body.headers()) {
         if let Some(resp) = download::enter(log, out_body, host, info).await {
             return Ok((resp, "download"));
@@ -43,7 +43,7 @@ pub(super) async fn dispatch(
             ));
         }
     };
-    // 风控页：4xx/5xx 先试 gh_defuse 换血重放。
+    // 风控页：4xx/5xx 先试 gh_defuse 重放。
     if is_simple
         && (host == "github.com" || host == "api.github.com")
         && resp.status().as_u16() >= 400

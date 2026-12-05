@@ -1,4 +1,4 @@
-//! 磁盘条目编解码：`[4B 头长][json{key,status,headers}][体]`；页面缓存与资产库共用。
+//! 磁盘条目编解码：`[4B 头长][json{key,status,headers}][体]`，页面缓存专用。
 //! 断电安全与容量治理在调用方，这里只管单条目字节进出。
 
 use bytes::Bytes;

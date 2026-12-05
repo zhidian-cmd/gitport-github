@@ -1,4 +1,4 @@
-//! 环形日志：带自增序号供 WebUI 增量拉取；崩溃取证（唯一落盘的日志）。
+//! 环形日志：带自增序号供 WebUI 增量拉取。
 
 use crate::config::LOG_BUFFER_SIZE;
 use std::collections::VecDeque;
@@ -112,7 +112,7 @@ pub(crate) fn tray_log(line: &str) {
     let _ = writeln!(f, "{line}");
 }
 
-/// 崩溃取证落点：未装（headless 以外的早期阶段）时静默丢弃。
+/// 崩溃取证落点：未 set_crash_path 前静默丢弃。
 static CRASH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn set_crash_path(dir: &std::path::Path) {

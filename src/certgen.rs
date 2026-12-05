@@ -116,7 +116,7 @@ fn sign_leaf(
     mitm_host_ctx(&leaf_x509, ca_x509, &key)
 }
 
-/// 单主机上下文：证书链 + ALPN + 禁恢复，SNI 回调按主机切换。
+/// 单主机上下文：证书链 + ALPN + 禁会话恢复。
 fn mitm_host_ctx(leaf: &X509, ca: &X509, key: &PKey<Private>) -> Result<SslContext, String> {
     let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())
         .map_err(|e| format!("TLS 基座初始化失败: {e}"))?;

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 
-/// 池按 IP 记账：一条连接供该 IP 所有路由键共用（v2 复用单元 = IP）。
+/// 池按 IP 记账：一条连接供该 IP 所有路由键共用。
 #[derive(Clone)]
 pub struct H2Upstream {
     pub ip: String,
@@ -88,7 +88,7 @@ fn channel_score(inflight: u32, cap: u32) -> f64 {
     (inflight as f64 + 1.0) / cap as f64
 }
 
-/// 该 IP 池内现成常编通道（竞速并集排名参赛用）；溢出通道不算。
+/// 该 IP 池内现成正编通道（竞速全败兜底骑走）；溢出通道不算。
 pub(crate) fn pooled_normal(ip: &str) -> Option<H2Upstream> {
     let g = lock(conn_pool());
     g.get(ip)?
@@ -264,7 +264,6 @@ where
         // 唯一出口：按 id 自摘（已被摘过则 no-op）。
         drop_h2_id(&ip, id);
         if session {
-            // 仅会话域记断开日志。
             log(&format!("[会话通道] {ip}#{id} 断开出池({why}), 下次会话请求重拨"));
         }
     });

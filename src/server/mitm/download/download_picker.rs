@@ -1,8 +1,5 @@
-//! h1.1 下载通道优选机器人：镜像链、URL 模板填充、请求构造、响应校验归这里。
-//! download 门收总机 URL 后向它申请：rally 并发建全套（每家镜像 1 条 + 直连 1 条，2.5s 收割窗），
-//! 零字节 Range 0-0 量爬坡优选（第一名出结果只等 200ms 收尾窗），爬坡序交货；
-//! 爬坡等价（差 ≤200ms）视为同档按来源均衡发放；通道拨成后一律记进通道架（rack），
-//! 领/还/补拨全走架，架按完整 URL 分桶不串文件。
+//! h1.1 下载通道优选机器人：镜像链解析、请求构造、响应校验、并发建连与爬坡优选归这里。
+//! download 门向它领通道：通道拨成一律记进通道架（rack），领/还/补拨全走架，架按完整 URL 分桶不串文件。
 use crate::robot::hands as dial;
 use crate::robot::hands::Dialed;
 use crate::server::upstream;
@@ -18,14 +15,14 @@ use std::time::{Duration, Instant};
 pub(crate) use super::rack::Channel;
 use super::rack;
 
-/// 镜像解析缓存：域名 → (锁定 IP, 到期)，10 分钟内同列锁同一台服务器防速度账串味。
+/// 镜像 DNS 锁定缓存：域名 → (IP, 到期)；锁同一台服务器，速度账才可比。
 const MIRROR_DNS_TTL: Duration = Duration::from_secs(600);
 fn mirror_dns() -> &'static Mutex<HashMap<String, (String, Instant)>> {
     static M: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 查缓存；命中且未过期返回锁定的 IP。纯逻辑便于测试。
+/// 查缓存，命中且未过期返回锁定 IP（纯逻辑便于测试）。
 fn dns_cached(host: &str) -> Option<String> {
     let g = mirror_dns().lock().unwrap();
     match g.get(host) {
@@ -153,7 +150,7 @@ fn check_segment_start(v: Option<&str>, start: u64) -> Result<(), String> {
     }
 }
 
-/// 单流 206 必须对得上请求刀口：错位或未带 Range 却回 206 视为该家失败。
+/// 单流 206 校验：起点错位或未请求 Range 却回 206，视为该腿失败。
 pub(in crate::server::mitm) fn stream_start_mismatch(
     req_range: Option<&str>,
     resp: &hyper::Response<BoxBody>,
@@ -161,7 +158,7 @@ pub(in crate::server::mitm) fn stream_start_mismatch(
     if resp.status() != http::StatusCode::PARTIAL_CONTENT {
         return None; // 200/304 等照旧走各自校验
     }
-    // 整包 GET 回 206 按该家失败处理（静默截断）。
+    // 未带 Range 却回 206 = 静默截断，按失败处理。
     let Some(range) = req_range else {
         return Some("未请求 Range 却回 206".to_string());
     };
@@ -212,7 +209,7 @@ pub(in crate::server::mitm) fn request_for_url(
         .map_err(|e| e.to_string())
 }
 
-/// 单镜像取响应（响应头预算 5s，体流式）。
+/// 单镜像取响应并校验。
 pub(in crate::server::mitm) async fn mirror_do(
     req: hyper::Request<BoxBody>,
     mirror: &str,
@@ -242,7 +239,7 @@ pub(in crate::server::mitm) async fn mirror_do(
 }
 
 
-/// 镜像 URL：剥身份头、注入镜像 UA；占位符 {mirror}/{url}/{url_enc}/{owner}/{repo}/{ref}/{path}，无模板走前缀拼接。
+/// 镜像 URL：按模板填占位符（{mirror}/{url}/{url_enc}/{owner}/{repo}/{ref}/{path}），无模板走前缀拼接。
 fn mirror_url(mirror: &str, orig_url: &str) -> String {
     let tpl = crate::settings::mirror_template(mirror);
     if tpl.is_empty() {
@@ -283,7 +280,7 @@ fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String {
     } else {
         String::new()
     };
-    // {url} 也走同一口径：带 query 就编码，否则镜像会把签名参数吞成自己的 query。
+    // {url} 同口径：带 query 就编码（缘由见 url_for_suffix）。
     let url_value = url_for_suffix(orig_url);
     let mut out = tpl
         .replace("{mirror}", mirror)
@@ -301,7 +298,6 @@ fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String {
     out
 }
 
-// ───────────────────────── h1.1 下载通道优选机器人 ─────────────────────────
 
 /// 直连腿跟跳上限。
 const MAX_REDIRECTS: usize = 3;
@@ -366,44 +362,41 @@ async fn body_snap(mut body: BoxBody) -> String {
 
 /// 建连收割窗：2.5s 到点收割已建成的，全建完提前收。
 const BUILD_WINDOW: Duration = Duration::from_millis(2500);
-/// 爬坡收尾窗：第一名出结果后再给 200ms，窗内爬完的算同档一起收；窗到点
-/// 没爬完的通道直接掐断——差太多就是差，等它不如现拨。
+/// 爬坡收尾窗：第一名出结果后再给 200ms，窗内爬完的算同档；到点没爬完的掐断——慢腿不值得等。
 const RAMP_TAIL_WINDOW: Duration = Duration::from_millis(200);
 /// 镜像同站跟跳上限：CF 类镜像把未编码路径 307 到规范编码路径，跟一次即成。
 const MIRROR_MAX_HOPS: usize = 1;
 /// 加单补拨收割窗：先建先用，窗内全灭交空。
 const TOPUP_WINDOW: Duration = Duration::from_millis(1500);
-/// 账户统一后，picker 不再持有任何存货账本：领/还/销毁/查询全走通道架（唯一账本）。
-/// 这里的同名函数只是薄封装，保持门（mod.rs）调用面不变；账、编号、成绩都在 rack。
+/// 以下领/还/销毁全是薄封装：账本唯一在通道架，这里只保持门调用面不变。
+/// 归还：通道跑完插回队尾待命。
 pub(crate) fn restock(key: &str, ch: Channel) {
     rack::restock(key, ch);
 }
 
-/// 整批入架（rally 产出的爬坡序清单，原序保留——队首最快，下个领货即得）。
+/// 整批入架（rally 产出的爬坡序清单原序保留）。
 pub(crate) fn stock_put(key: &str, chans: Vec<Channel>) {
     rack::put(key, chans);
 }
 
-/// 领取 n 条（爬坡序 + 等价窗内来源均衡）；只吃架上库存，不拨号——补拨走 topup。
+/// 领 n 条（爬坡序 + 等价窗来源均衡）；只吃库存，补拨走 topup。
 pub(crate) fn take(key: &str, n: usize) -> Vec<Channel> {
     rack::take(key, n)
 }
 
-/// 非阻塞取一条闲通道（救援用）：库存空 = None，绝不拨号。
+/// 救援快取一条，绝不拨号。
 pub(crate) fn try_spare(key: &str) -> Option<Channel> {
     rack::try_spare(key)
 }
 
-/// 销毁在外通道（失效/被切/被救援替换）：架在外计数 -1，通道 Drop 即断连。
+/// 在外核销（通道失效/被替换，本体由调用方 Drop 断连）。
 pub(crate) fn retire(key: &str) {
     rack::retire(key);
 }
 
-/// 直连 h1.1 通道：架领货（上限 32/IP·128 总）；表外 host 走系统 DNS 真名拨，
-/// 表内全灭不问系统 DNS（解析出的还是同一批 IP，没新信息）。
+/// 直连 h1.1 通道腿：表内走架拨号原语，表内全灭不问系统 DNS（解析还是同一批 IP），表外才真名拨。
 async fn direct_h1_rally(key: &str, host: &str, want: usize, window: Duration, log: &LogFn) -> Vec<Channel> {
     let mut out: Vec<Channel> = Vec::new();
-    // 架拨号原语带回身份并记列头账；领/仍由架统一管。
     out.extend(rack::borrow(key, host, want, window, log).await);
     if out.is_empty() && want > 0 {
         if crate::pool::route::dial_targets(host).is_some() {
@@ -431,8 +424,7 @@ async fn direct_h1_rally(key: &str, host: &str, want: usize, window: Duration, l
     out
 }
 
-/// 镜像 h1.1 通道腿：按缓存 IP 拨（锁同一台服务器防速度账串味），TLS + h1 握手。
-/// 链条目带 scheme，拨号用裸域名，name 保留全串（模板查找与日志用）。
+/// 镜像 h1.1 通道腿：按锁定 IP 拨；链条目带 scheme，拨号用裸域名，name 保留全串供模板查找。
 async fn mirror_h1_channel(
     m: String,
     tx: tokio::sync::mpsc::Sender<Result<Channel, String>>,
@@ -459,14 +451,14 @@ async fn mirror_h1_channel(
         .await
         .map_err(|e| format!("{m} 按缓存 IP {ip} 拨号失败: {e}"))?;
         let up = upstream::h1_from_dialed(&bare, Dialed::Tls(tls)).await?;
-        // 镜像通道由架统一发号、带出生爬坡；拨成后由调用方入架（rally/topup）。
+        // 拨成交回调用方入架（rally/topup）。
         Ok::<Channel, String>(rack::new_channel(Some(m), bare, up, Some(t0.elapsed())))
     }
     .await;
     let _ = tx.send(r).await;
 }
 
-/// 建连+优选：并发建全套 h1.1（2.5s 收割窗）→ 零字节量爬坡 → 爬坡升序交货，全灭交空清单。
+/// 建连+优选：并发建全套 → 零字节量爬坡 → 爬坡升序交货，全灭交空。
 pub(crate) async fn rally(
     host: &str,
     chain_host: &str,
@@ -519,7 +511,7 @@ pub(crate) async fn rally(
             Err(_) => break, // 窗耗尽收割
         }
     }
-    // 建腿失败明细（镜像腿拨号原本全程静默，死没死、为什么死全靠这行）。
+    // 建腿失败明细，不然镜像腿死没死无从知晓。
     if !leg_errs.is_empty() {
         (log)(&format!(
             "[优选] {host} 建腿失败 {failed}: {}",
@@ -529,11 +521,11 @@ pub(crate) async fn rally(
     if built.is_empty() {
         return Vec::new();
     }
-    // 零字节爬坡优选：第一名出结果只等 200ms 收尾窗，窗到点没爬完的掐断——慢腿不值得进架。
+    // 零字节爬坡优选：按收尾窗收割，慢腿淘汰。
     let (ptx, mut prx) = tokio::sync::mpsc::channel(built.len());
     for mut ch in built {
         let Ok(probe) = clone_with_range(out, "bytes=0-0") else {
-            continue; // 探针构造失败（不至于发生）：这条腿不测了
+            continue; // 探针构造失败：这条腿不测了
         };
         let orig = orig_url.to_string();
         let log2 = log.clone();
@@ -580,7 +572,7 @@ pub(crate) async fn rally(
     ranked
 }
 
-/// 零字节优选：Range 0-0 量爬坡，读到 EOF 即连接存活；不支持 Range 的腿淘汰。
+/// 零字节优选：Range 0-0 量首字节爬坡，排空收尾帧保连接可复用；失败腿淘汰。
 async fn probe_owned(
     ch: &mut Channel,
     probe: hyper::Request<BoxBody>,
@@ -768,7 +760,7 @@ pub(crate) async fn fetch_on_chan(
                 .await
                 .pop()
                 .ok_or_else(|| format!("{target} 跟跳建腿失败"))?;
-            std::mem::swap(&mut ch.up, &mut hop_ch.up); // 通道句柄换血，旧连接随 Drop 断连
+            std::mem::swap(&mut ch.up, &mut hop_ch.up); // 换上跟跳新连接，旧连接随 Drop 断开
             hops += 1;
             (log)(&format!("[优选] 直连跟跳 {} -> {target} (第 {hops} 跳)", resp.status()));
             cur_url = next;
@@ -784,7 +776,7 @@ pub(crate) async fn fetch_on_chan(
     }
 }
 
-/// 腿响应校验：非 3xx、非 HTML；带 Range 必须 206；206 刀口必须对得上请求。
+/// 腿响应校验：非 3xx、非 HTML；带 Range 必须 206 且起点对得上请求。
 fn validate_leg(
     had_range: bool,
     resp: &hyper::Response<BoxBody>,
@@ -807,7 +799,7 @@ fn validate_leg(
     Ok(())
 }
 
-/// 加单补拨：镜像轮转 + 直连混编 n 条先建先用，未测爬坡排已测之后，上限账在架。
+/// 加单补拨：镜像轮转 + 直连混编 n 条先建先用（未测爬坡的排在已测之后）。
 pub(crate) async fn topup(
     key: &str,
     host: &str,
@@ -822,8 +814,7 @@ pub(crate) async fn topup(
     }
     let chain = mirror_chain(chain_host);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Channel, String>>(n);
-    // 直连份额开一场全量竞速收满（原每腿各开一场，输家已建成的连接全扔）；
-    // 无镜像配置时全走直连。
+    // 直连份额一场竞速收满；无镜像配置时全走直连。
     let direct_n = if chain.is_empty() { n } else { n.div_ceil(2) };
     {
         let host = host.to_string();
@@ -862,8 +853,7 @@ pub(crate) async fn topup(
     out
 }
 
-/// 救援快拨：并发发车（全链镜像 + 直连），先建先用；窗内全灭算失败。
-/// 用途：存货空且等不起 topup 全窗时单要一条。
+/// 救援快拨：并发发车先建先用，存货空且等不起 topup 全窗时单要一条。
 pub(crate) async fn fast_leg(host: &str, chain_host: &str, log: &LogFn) -> Result<Channel, String> {
     let chain = mirror_chain(chain_host);
     let (tx, mut rx) = tokio::sync::mpsc::channel(chain.len() + 1);
@@ -919,7 +909,6 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
         "[镜像] {mirror} 用法试探开始({} 种已知用法, 并发)",
         USAGE_TEMPLATES.len()
     ));
-    // 并发拉极小样本，按声明序取首个命中。
     let probes = USAGE_TEMPLATES.iter().map(|tpl| async move {
         let url = fill_template((*tpl).to_string(), mirror, SAMPLE);
         let mut verdict = String::new();
@@ -955,7 +944,6 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
                                     n += f.data_ref().map(|d| d.len()).unwrap_or(0);
                                 }
                                 Some(Err(e)) => {
-                                    // 体流错误与 EOF 分开处理。
                                     verdict = format!("体流错误: {e}");
                                     break;
                                 }

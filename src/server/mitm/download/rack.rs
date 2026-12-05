@@ -1,7 +1,6 @@
-//! h1.1 通道架：download 唯一的通道账本，镜像与直连记同一本，按完整 URL 分桶不串文件。
-//! 通道带身份与成绩（来源/编号/出生爬坡/稳态速度/等首字节），来源列头账（锁定 IP/建连估计/均速 30s 衰减）。
-//! 看货 snapshot、点名领 take_by_id、回写 write_speed 三口子是派活循环备而未用的地基（豁免 dead_code）。
-//! 上限是保险丝：单 IP 32 条、全架 128 条，闲置 90 秒惰性清；拨号原语保持无状态。
+//! h1.1 通道架：download 唯一通道账本，镜像与直连记同一本，按完整 URL 分桶不串文件。
+//! 通道记身份与成绩，来源列头账记锁定 IP、建连估计、衰减均速。
+//! snapshot/take_by_id/write_speed 为派活循环预留（产品代码未接线，豁免 dead_code）。
 #![allow(dead_code)]
 
 use crate::robot::hands as dial;
@@ -12,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// 单 IP 活跃通道死顶（库存 + 拨号中；在外通道从宽不计，保险丝不误伤）。
+/// 单 IP 活跃通道死顶：库存 + 拨号中计入，在外通道从宽不计。
 const PER_IP_CAP: usize = 32;
 /// 全架活跃通道总顶。
 const TOTAL_CAP: usize = 128;
@@ -23,7 +22,7 @@ const SPEED_DECAY: Duration = Duration::from_secs(30);
 /// 爬坡等价窗：与最快通道差 ≤200ms 视为同档，窗内按来源均衡发放。
 const EQUIV_TOL: Duration = Duration::from_millis(200);
 
-/// 稳态速度采样：字节/秒 + 采样时刻；读时按 30 秒线性衰减。
+/// 稳态速度采样：字节/秒 + 采样时刻。
 #[derive(Clone, Copy)]
 struct SpeedSample {
     bps: u64,
@@ -143,7 +142,7 @@ fn note_dial(key: &str, source: &str, ip: &str, dur: Duration) {
     });
 }
 
-/// 派活成绩回写列头历史平均速度（带衰减，权重 0.25）。
+/// 回写列头历史平均速度（带衰减，权重 0.25）。
 fn note_hist_speed(key: &str, source: &str, bps: u64) {
     let mut g = rlock();
     let h = head_mut(&mut g, key, source);
@@ -199,7 +198,7 @@ pub(crate) fn balanced_index(
     pick
 }
 
-/// 选取前按爬坡重排（归栈插队尾会打乱序，None 爬坡殿后），再走等价窗选源。
+/// 归还的通道插在桶尾会打乱爬坡序，选取前重排（None 殿后）再走等价窗选源。
 fn pick_index(chans: &[Channel], served: &HashMap<String, usize>) -> usize {
     let mut order: Vec<usize> = (0..chans.len()).collect();
     order.sort_by(|&a, &b| match (chans[a].ramp, chans[b].ramp) {
@@ -296,7 +295,7 @@ pub(crate) fn try_spare(key: &str) -> Option<Channel> {
     take(key, 1).into_iter().next()
 }
 
-/// 点名领：按编号精确取指定那条（ECT 赢家用），不在库存交 None。
+/// 点名领：按编号取指定通道（派活循环预留），不在库存交 None。
 pub(crate) fn take_by_id(key: &str, id: u64) -> Option<Channel> {
     let mut g = rlock();
     sweep(&mut g);
@@ -307,7 +306,7 @@ pub(crate) fn take_by_id(key: &str, id: u64) -> Option<Channel> {
     Some(c)
 }
 
-/// 回写稳态速度到指定通道（片完成成绩）；顺带喂历史平均速度列头。
+/// 回写通道稳态速度，顺带喂列头历史平均速度。
 pub(crate) fn write_speed(key: &str, id: u64, bps: u64) -> bool {
     let mut g = rlock();
     let sample = SpeedSample { bps, at: Instant::now() };
@@ -338,7 +337,6 @@ pub(crate) fn snapshot(key: &str) -> Vec<SourceView> {
     let mut g = rlock();
     sweep(&mut g);
     let bucket = g.stock.get(key);
-    // 先收集来源集合（有通道的 + 有列头的）。
     let mut sources: Vec<String> = Vec::new();
     if let Some(b) = bucket {
         for c in b {
@@ -377,10 +375,10 @@ pub(crate) fn snapshot(key: &str) -> Vec<SourceView> {
 }
 
 /// 拨号原语：直连 h1.1，按 IP 轮转、单 IP 单腿互斥、TCP 死亡退避，窗到点收多少算多少。
-/// 只拨号、不入账（入账由 put/note_borrowed 决定）；建连成绩回写列头；返回带身份的通道。
+/// 只拨号不入账（入账由 put/note_borrowed 决定），建连成绩回写列头。
 pub(crate) async fn borrow(key: &str, host: &str, want: usize, window: Duration, log: &LogFn) -> Vec<Channel> {
     let mut out: Vec<Channel> = Vec::new();
-    // ① 名额规划：候选滤死亡冷却与信封行，按 IP 轮转，单 IP/总量双双卡死顶；先预留防超订。
+    // ① 名额规划：滤掉死亡冷却与带 ECH 的候选，按 IP 轮转占名额防超订。
     let plan: Vec<String> = {
         let mut g = rlock();
         let total_alive = alive_count(&g);

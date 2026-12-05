@@ -35,7 +35,7 @@ pub fn probe_begin() -> bool {
 
 /// 串发建通道（TCP+TLS，建完即断）→ 写 latency → 落盘 routes.json + 清游标；前置 probe_begin() 为 true。
 pub async fn probe_serial_domains(log: &LogFn) -> String {
-    // ech 节点跳过：无 SNI 探针对 CF 系边缘必败（CF 拒无 SNI 连接），测了全是假红色。
+    // ech 节点跳过：无 SNI 探针对 CF 系边缘必败（CF 拒无 SNI 连接），测了必报不通。
     let all = route::probe_targets();
     let skipped = all.iter().filter(|t| t.ech.is_some()).count();
     let targets: Vec<_> = all.into_iter().filter(|t| t.ech.is_none()).collect();
@@ -73,7 +73,7 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
             }
             Err(e) => {
                 route::set_latency(&t.ip, 0);
-                // TCP 失败进死亡退避（60s 绕行）；TLS 失败只清基线。
+                // TCP 失败进死亡退避（60s 起递增）；TLS 失败只把 latency 置 0。
                 if msg_is_tcp_dead(&e) {
                     note_dead(&t.ip);
                 }

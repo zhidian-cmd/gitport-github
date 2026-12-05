@@ -1,8 +1,5 @@
-//! download：带 Range 请求的唯一接口——向优选机器人领货直通。
+//! download：带 Range 请求的唯一接口——向优选机器人领货直通；无 Range 整拉走总机普通通道。
 //! 资格判定在总机（wants：GET + 认得的 Range）；无 Range 整拉走总机普通通道。
-//! 领货：存货秒领，没有就 rally（每家镜像 1 条 + 直连 1 条，2.5s 收割窗，Range 0-0 量爬坡）；
-//! 全灭直接 502（门内直连与总机直连同路，再试纯属重复）。
-//! 冻结 3s 或源流报错就加单换通道续传拼接，救援连败 3 次截断交客户端断点续传。
 
 pub(crate) mod download_picker;
 pub(crate) mod merge;
@@ -26,14 +23,13 @@ use std::time::{Duration, Instant};
 use super::quiet;
 use download_picker as picker;
 
-/// 救援静默阈值：无数据满 3s 判冻结（固定值，不拿爬坡时延当帧间隔线防慢流误判）。
+/// 无数据满 3s 判冻结。
 const RESCUE_QUIET: Duration = Duration::from_secs(3);
-/// 救援尝试上限：连续失败 N 次放弃该流救援，回退客户端断点续传，杜绝拨号风暴。
+/// 救援连续失败 3 次放弃。
 const RESCUE_MAX_ATTEMPTS: u32 = 3;
-/// 救援续传请求预算：含响应头（通道来自存货秒领或快拨，拨号另计）。
+/// 救援续传请求预算。
 const RESCUE_HEAD_BUDGET: Duration = Duration::from_secs(6);
 
-// ── 资格判定（总机 switchboard 调用，判定前置不进门口）──
 
 /// 总机资格判定：GET + 认得的 Range（bytes=A-B / A-）才归下载门。
 /// 畸形/多段/后缀 Range 与无 Range 都不算——交总机原样转发。
@@ -174,24 +170,18 @@ fn url_host(url: &str) -> Option<String> {
     Some(url[start..end].to_lowercase())
 }
 
-// ───────────────────────── 门内调度：冻结救援 ─────────────────────────
 
-/// 冻结救援共享的只读参数（看门狗与后台任务共用）。
+/// 冻结救援共享的只读参数。
 struct RescueCtx {
-    /// 资产通道名（剥 Range 的初始 URL），兼续传请求的直连起点。
+    /// 资产键，兼续传请求的直连起点。
     key: String,
-    /// 原请求方法与头快照，续传按原样重放（Range 另行覆盖）。
+    /// 头快照，续传按原样重放。
     method: http::Method,
     headers: Vec<(http::header::HeaderName, http::header::HeaderValue)>,
-    /// 原请求 Range 起点。
     range_start: u64,
-    /// 原请求 Range 终点（含）。
     range_end: Option<u64>,
-    /// 整对象总长，对齐校验用。
     total: Option<u64>,
-    /// 镜像链键（救援快拨发车用）。
     chain_host: String,
-    /// 日志前缀 {host}{path}。
     label: String,
     log: LogFn,
 }

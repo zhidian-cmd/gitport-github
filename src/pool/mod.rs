@@ -17,7 +17,7 @@ const ROUTES_FILE: &str = "routes.json";
 
 const SEEDS_JSON: &str = include_str!("seeds.json");
 
-/// 种子用途：全新安装引导、给已有表补节点/边（不新建 hosts 行）。
+/// 种子用途：全新安装引导、routes.json 坏损时整表重建。
 fn seed_db() -> TopoDoc {
     let Some((doc, _)) = parse_routes_tolerant(SEEDS_JSON, None) else {
         return TopoDoc::default();
@@ -25,8 +25,6 @@ fn seed_db() -> TopoDoc {
     doc
 }
 
-// 手（dial→hands）已搬进机器人文件夹（src/robot/）：握手执行器、认领簿、游标。
-// 钥匙铺 keys（原 doh）同搬。调用面各自直连 crate::robot::hands。
 pub use crate::robot::hands::cursor_note;
 
 /// 测试专用串行锁：路由表/串发表为进程级全局态。
@@ -412,8 +410,6 @@ pub fn report_failure(up: &crate::pool::ledger::H2Upstream, host: &str, fresh: b
     }
 }
 
-// 下载门镜像链已整体挪到 download/mirror.rs：镜像与串发表（IP 通道退避/游标）
-// 无关，mirror::mirror_chain 直接查 settings.json 注册表，不走内存中转。
 
 #[cfg(test)]
 #[path = "../tests/pool/dial_tests.rs"]

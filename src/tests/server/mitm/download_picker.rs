@@ -52,7 +52,7 @@ fn mirror_request_strips_identity_and_hop_by_hop() {
     );
 }
 
-/// 实网验尸：h2 拉 Range 段，体必须读满 content-length（回归"头正常体 0B EOF"）。
+/// 实网回归：h2 拉 Range 段，体必须读满 content-length（回归"头正常体 0B EOF"）。
 #[tokio::test]
 #[ignore]
 async fn mirror_h2_body_probe() {
@@ -92,7 +92,7 @@ async fn mirror_h2_body_probe() {
         }
     }
     let resp = resp.expect("3 次尝试全失败");
-    // 靶子：体必须读满 content-length（回归"头正常体 0B EOF"）。
+    // 验证点：体必须读满 content-length（回归"头正常体 0B EOF"）。
     let status = resp.status().as_u16();
     assert!(
         status == 206 || status == 200,

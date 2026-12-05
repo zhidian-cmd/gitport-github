@@ -125,7 +125,7 @@ fn content_range_alignment() {
         content_range_mismatch(&hm, 1500, Some(9999), Some(9999)).is_some(),
         "总长不符必须拦"
     );
-    // 无 Content-Range：不在此拦（起点对齐由刀口校验兜住）。
+    // 无 Content-Range：不在此拦（起点对齐由对齐校验兜住）。
     let empty = http::HeaderMap::new();
     assert!(content_range_mismatch(&empty, 1500, None, None).is_none());
 }

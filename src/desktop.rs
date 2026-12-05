@@ -385,7 +385,7 @@ fn spawn_tray(
                 // 回执立即发，图标自检放后台。
                 let _ = tx.send((ok, err));
                 if ok {
-                    // NIM_ADD 的 TRUE 不可信：等 200ms 后反查真实位置。
+                    // 等 200ms 再反查真实位置。
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     match tray_self_check(hwnd, hicon) {
                         None => note(format!("[启动] 托盘: {}", tray_rect(hwnd))),
@@ -398,7 +398,6 @@ fn spawn_tray(
                     note(format!(
                         "[启动] 托盘: 注册失败 err={err} (进程完整性 {}), 后台重试中{}",
                         current_il(),
-                        // err=5 根因：exe 目录被设完整性标签（icacls 看 Mandatory Label）。
                         if err == 5 { "；若 WebView2 也报拒绝访问, 检查 exe 目录是否被设了完整性标签(icacls 看 Mandatory Label)" } else { "" }
                     ));
                     // shell 未就绪交定时器每 2s 重挂。
@@ -645,12 +644,11 @@ fn create_window(
             true
         }
         Err(e) => {
-            // 留住窗口并置 WV_FAILED，避免销毁→重建→再失败死循环。
+            // 留住窗口并置 WV_FAILED。
             WV_FAILED.store(true, Ordering::SeqCst);
             window.set_title("GitPort — WebView2 不可用，请安装或修复 WebView2 Runtime");
             g.win = Some(window);
             WIN_ALIVE.store(true, Ordering::SeqCst);
-            // 失败原因必须落 tray.log（GUI 无 stdout）。
             tray_log(&format!("[窗口] WebView2 建失败: {e}"));
             (log)(&format!(
                 "WebView2 不可用({e}), 已保留提示窗口, 未打开浏览器"
@@ -681,7 +679,7 @@ fn show_window(slot: &Mutex<WinSlot>) -> bool {
     true
 }
 
-/// 没有窗口就建；WebView2 不可用退回系统浏览器。
+/// 没有窗口就建；建失败只记原因，不开浏览器。
 fn show_or_open(
     slot: &Mutex<WinSlot>,
     elwt: &tao::event_loop::EventLoopWindowTarget<AppEvent>,
@@ -715,7 +713,6 @@ pub fn run(args: DesktopArgs) -> ! {
         wv: None,
     }));
 
-    // 托盘留到窗口建好后注册（WebView2 初始化会动 shell）。
     let quitting = Arc::new(AtomicBool::new(false));
     // 主动收托盘标记：供 Destroyed 区分自收与外部销毁。
     let tray_hidden = Arc::new(AtomicBool::new(false));

@@ -59,7 +59,7 @@ impl Breaker {
             Instant::now() + Duration::from_secs(self.ttl_secs),
         );
     }
-    /// 测试专用清账（下载门熔断已删，正式代码不再用）。
+    /// 测试专用清账。
     #[cfg(test)]
     pub fn clear(&self, host: &str) {
         self.lock().remove(host);
@@ -90,8 +90,8 @@ pub(crate) enum HostClass {
     Download,
 }
 
-/// 类别判定：content 走表；下载域走硬编码清单（下载域已并入 session，表内
-/// 不再有 download 分类）；其余单通道串发。
+/// 类别判定：content 走路由表；下载域走硬编码清单；其余归 session 单通道串发。
+
 pub(crate) fn host_class(host: &str) -> HostClass {
     if route::is_content(host) {
         HostClass::Content
@@ -207,7 +207,6 @@ pub async fn serial_dial_skip(
     if circle.is_empty() {
         return Err(format!("路由 [{key}] 没有可用候选 IP({host})"));
     }
-    // 尝试顺序：游标 IP 优先，其余按建连延迟升序、未测垫底。
     let start_ip = cursor_for(&key);
     let order = dial_order(&circle, start_ip.as_deref());
 
@@ -287,7 +286,6 @@ pub async fn serial_dial_skip(
                     || msg.contains("超时")
                     || msg.to_lowercase().contains("timed out");
                 if tls_handshake && !tcp_level && timed_out {
-                    // 握手超时也记 IP 粒度死亡退避。
                     note_dead(&p.ip);
                 }
                 continue;
@@ -426,7 +424,7 @@ pub async fn h2_from_dialed(
     })
 }
 
-/* ---------- h2 车间：单腿串发与多路竞速 ---------- */
+/* ---------- h2 建连：单腿串发与多路竞速 ---------- */
 
 /// 单通道拨号：串发选 IP → boring 握手（SNI 骗墙，证书按锚点校验）→ h2。
 pub(crate) async fn h2_dial(
@@ -477,9 +475,10 @@ pub(crate) struct RaceLeg {
     up: H2Upstream,
 }
 
-/// 内容域竞速：全部候选 IP 一 IP 一腿原地并发，首胜即收，其余当场斩杀。
+/// 竞速硬窗 8s。
 const RACE_WINDOW_SECS: u64 = 8;
 
+/// 内容域竞速：全部候选 IP 一 IP 一腿原地并发，首胜即收，其余当场斩杀。
 async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
     let cands = hands::dial_candidates(host);
     if cands.len() < 2 {
@@ -490,7 +489,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
         "[建连] {host} {} 路竞速(原地并发, 首胜即收)",
         cands.len()
     ));
-    // 认领上移父级：认上的 IP 才出生，任务内不碰认领——斩任务不漏锁。
+    // 认领上移父级：认上的 IP 才出生，任务内不碰认领，中止任务不漏释放。
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<RaceLeg, String>>(cands.len());
     let mut started: Vec<String> = Vec::new();
     let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -631,7 +630,7 @@ pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String
     if targets.is_empty() {
         return Err(format!("{host} 候选 IP 全部在边冷却中, 走 fallback"));
     }
-    // 内容域/下载域：多路竞速 + 首包排名，只留最快一条入池；其余单腿串发。
+    // 内容域/下载域：多路竞速首胜即收；其余单腿串发。
     if matches!(
         host_class(host),
         HostClass::Content | HostClass::Download

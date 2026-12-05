@@ -21,7 +21,7 @@ mod entry;
 pub(crate) mod quiet;
 mod redirect_memo;
 
-// download 平铺导出：enter 是下载四类唯一接口（通道池+首字节赛马）。
+// 平铺导出：镜像注册的用法试探入口（download 门本体在 switchboard 分诊）。
 pub(crate) use download::discover_template;
 use defuse::gh_defuse;
 
@@ -148,8 +148,7 @@ async fn mitm_http(
     }
 
     let info = UpstreamInfo::default();
-    // 媒体分片接管（模块→下载门→总机直连判序第一环）：资产/图片/视频
-    // 全走分片拉取器；带 Range 的浏览器请求（视频 seek）不接管。
+    // 判序第一环：无 Range 且域/媒体扩展名命中 → 分片拉取器；带 Range 交下载门。
     let full_path = path_of(req.uri());
     if req.method() == Method::GET
         && !req.headers().contains_key("range")
@@ -405,7 +404,7 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// 响应头预算按 host 分类：静态/其他 2s（REQUEST_BUDGET），会话域 4s。
+/// 响应头预算按 host 分类：静态/其他 2s（REQUEST_BUDGET），会话域 2.5s。
 fn request_budget(host: &str) -> Duration {
     if crate::robot::host_class(host) == crate::robot::HostClass::Session {
         SESSION_REQUEST_BUDGET
@@ -459,7 +458,6 @@ fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Dura
     e.last_text = text.clone();
 
     if e.n == 1 {
-        // 首条立刻留痕。
         (log)(&format!("[MITM] {host} 复用失败({text}), IP {ip}, 重新建连"));
         return;
     }
@@ -533,7 +531,6 @@ pub(super) async fn get_direct(
                 } else {
                     note_reuse_failure(log, host, &up.ip, &e, budget);
                 }
-                // 名额按通道算：复用失败烧 retried，新通道失败烧 fresh_retried。
                 let quota_left = if fresh { !fresh_retried } else { !retried };
                 if !quota_left {
                     return Err(e);
@@ -561,7 +558,7 @@ fn no_body_expected(resp: &hyper::Response<BoxBody>) -> bool {
         == Some("0")
 }
 
-/// 响应体计量 + 黑洞看门狗：头后 30s 无数据即判黑；只标记不杀在途请求，通道暂缓+换血。
+/// 响应体计量 + 黑洞看门狗：头后 30s 无数据即记日志判黑；只标记不杀在途请求。
 fn meter_body(
     log: &LogFn,
     host: &str,
@@ -587,7 +584,6 @@ fn meter_body(
             }
         }
     }
-    // 纯头响应（204/304/Content-Length: 0）没有数据阶段，不参与黑洞判定。
     let no_body = no_body_expected(&resp);
     let (parts, body) = resp.into_parts();
     let inner = Arc::new(WatchInner {
@@ -597,7 +593,7 @@ fn meter_body(
         bytes: std::sync::atomic::AtomicU64::new(0),
         first_frame: std::sync::Mutex::new(None),
     });
-    // 黑洞看门狗 30s；持 Weak，体结束静默退出；判黑只标记不杀在途请求。
+    // 持 Weak，体结束静默退出。
     if !no_body {
         let w = Arc::downgrade(&inner);
         tokio::spawn(async move {
@@ -639,7 +635,7 @@ fn write_upstream(
     host: &str,
     path: &str,
 ) -> axum::response::Response<BoxBody> {
-    // 每请求一行日志（host+路径+状态+科室）。
+    // 每请求一行日志（host+路径+状态+路由）。
     (log)(&format!("[请求] {host}{path} -> {} ({route})", resp.status()));
     let (mut parts, body) = resp.into_parts();
     parts.headers.remove("connection");

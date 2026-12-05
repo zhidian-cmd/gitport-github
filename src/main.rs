@@ -84,7 +84,6 @@ fn run() {
     }
     let web_url = format!("http://127.0.0.1:{}", config::webui_port());
 
-    // 日志 stdout 回显仅 headless（GUI 重定向会落浏览痕迹）。
     let logs = Arc::new(logger::Logger::new(headless));
     let log_fn: util::LogFn = {
         let l = logs.clone();
@@ -169,7 +168,7 @@ fn run() {
     }
 
     let on_quit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        // 退出时落盘延迟回流（内存态，无定时器）。
+        // 路由表平时只在内存，退出时立即落盘。
         pool::save_routes_now();
         // 系统代理还原失败必须留痕（PAC 死端口会整机断网）。
         let note = settings::remove_system_proxy();

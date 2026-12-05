@@ -611,7 +611,7 @@ struct SettingsFile {
     last_pac: String, // 最后写入的 PAC URL，用于识别自身残留
     #[serde(deserialize_with = "lenient")]
     last_ip: LastIpTable, // 串发游标，恒全量键位、规范序
-    /// 镜像注册表：settings.json 永久记录，启停只增删 routes.json 成员；camelCase/snake_case 都认。
+    /// 镜像注册表：settings.json 永久记录；camelCase/snake_case 都认。
     #[serde(
         alias = "worker_mirrors",
         deserialize_with = "lenient_mirrors"
@@ -1435,7 +1435,7 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// 镜像注册表（settings.json 永久记录，启停只增删 routes.json 成员）。
+/// 镜像注册表（settings.json 永久记录）。
 pub fn worker_mirrors() -> Vec<WorkerMirror> {
     state().worker_mirrors.lock().unwrap().clone()
 }
@@ -1448,7 +1448,6 @@ pub fn save_worker_mirrors(list: Vec<WorkerMirror>) {
 }
 
 /// 整表保存：校验并落盘，返回新增地址（调用方触发用法探测）。
-/// 链清单由 download 直查注册表，不再需要差集。
 pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<String>, String> {
     // 读旧表/写新表须同一把锁；写完先放锁再 save()，避免自锁。
     let mut norm: Vec<WorkerMirror> = Vec::new();

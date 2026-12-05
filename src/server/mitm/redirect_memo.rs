@@ -29,7 +29,7 @@ fn memo_key(path: &str, query: Option<&str>) -> String {
     }
 }
 
-/// 302 落点须为已知头像域（user-images/private-user-images/avatars.*.githubusercontent.com）。
+/// 跳转落点须为已知头像域（user-images/private-user-images/avatars.*.githubusercontent.com）。
 fn is_avatar_target(location: &str) -> bool {
     let host = location
         .strip_prefix("https://")

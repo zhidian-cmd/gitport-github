@@ -85,7 +85,7 @@ enum CacheMsg {
     Invalidate { host: String, path: String },
 }
 
-// ---------- 对外唯二入口 ----------
+// ---------- 对外入口 ----------
 
 /// 准入：github.com 的 GET 且非 no-cache。
 fn cache_eligible<B>(req: &hyper::Request<B>, host: &str) -> bool {
@@ -107,7 +107,7 @@ fn cache_eligible_rules(host: &str, method: &Method, cache_control: Option<&str>
             .unwrap_or(false)
 }
 
-/// 取路由：XHR 内存→首页 keep→上游；githubassets 由资产库分支接管。
+/// 取路由：XHR 内存→首页 keep→未命中回源。
 pub(super) fn cache_take<B>(
     log: &LogFn,
     req: &hyper::Request<B>,
@@ -175,7 +175,6 @@ pub(super) fn cache_take<B>(
                 return None;
             }
         };
-    // 回放适配：客户端解不了存的编码就现解压（单条目后唯一可能的口径差）。
     let Some((hdrs, body)) = replay_fit_client(req, hdrs, body) else {
         (log)(&format!(
             "[缓存] 命中失败 {path} (客户端解不了存档编码且现解压失败)"
@@ -186,7 +185,6 @@ pub(super) fn cache_take<B>(
     if super::quiet::first_time("cachehit", &path) {
         (log)(&format!("[缓存] 命中 {path} ({}) 本地", fmt_size(body.len())));
     }
-    // SWR：过期快照交旧 + 后台重拉。
     if swr_expired {
         (log)(&format!("[缓存] 页面快照过期, 交旧 + 后台重拉 {path}"));
         spawn_page_refetch(log, host, &key, &path, cookies);
@@ -315,7 +313,7 @@ pub(super) async fn cache_put(
     host: &str,
     resp: axum::response::Response<BoxBody>,
 ) -> axum::response::Response<BoxBody> {
-    // ① 页面缓存准入（原资产库分支已随资产库退役移除）。
+    // ① 页面缓存准入。
     if !cache_eligible(req, host) {
         return resp;
     }

@@ -1,6 +1,6 @@
 //! 通用分片拉取器：给 URL 还你完整内容；总机判序第一环（githubassets/camo/viewscreen 全域 + 媒体扩展名路径）。
-//! 姿势：要 h2 通道，128KB 初片探大小兼 1 号分片，剩余按粒度等分并发开流，到齐合并直回浏览器不落盘；
-//! 失败重试一次仍败 → 502。切这么碎是因为资产 IP 太闲，并发拉满换速度。
+//! 做法：h2 通道，128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并不落盘；重试一次仍败回 502。
+//! 切这么碎是因为资产 IP 太闲，并发拉满换速度。
 use super::download::merge;
 use crate::server::protocol::{self, BoxBody, Incoming};
 use crate::server::upstream;
@@ -8,7 +8,7 @@ use crate::util::LogFn;
 use bytes::Bytes;
 use http::StatusCode;
 
-/// 段粒度：初片探大小兼 1 号分片，剩余按此粒度向上取整等分并发拉。
+/// 段粒度：初片与续段统一按此切。
 const SEGMENT_BYTES: u64 = 128 * 1024;
 const HEAD_STALL_SECS: u64 = 30;
 const BODY_STALL_SECS: u64 = 30;
@@ -20,18 +20,17 @@ const SHARD_HOSTS: &[&str] = &[
     "viewscreen.githubusercontent.com",
 ];
 
-/// 媒体扩展名：任何域路径长这个长相就进模块（主站 .png 跳牌的落点、raw
-/// 图片、user-images 内嵌视频全被罩住）。
+/// 媒体扩展名：任何域的路径以此结尾就进模块（覆盖 raw 图片、user-images 视频等）。
 const MEDIA_EXTS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp4", ".webm", ".mov",
 ];
 
-/// 段数公式：剩余 ÷128KB 向上取整，无顶格。
+/// 段数 = 剩余 ÷ 粒度向上取整，无上限。
 fn strand_count(remaining: u64) -> u64 {
     remaining.div_ceil(SEGMENT_BYTES)
 }
 
-/// 引路判定：域级全域 + 任何域路径媒体扩展名。
+/// 接管判定：域级全域 + 任何域媒体扩展名路径。
 pub(super) fn takes(host: &str, path_with_query: &str) -> bool {
     let h = host.to_ascii_lowercase();
     if SHARD_HOSTS.contains(&h.as_str()) {
@@ -42,8 +41,7 @@ pub(super) fn takes(host: &str, path_with_query: &str) -> bool {
     MEDIA_EXTS.iter().any(|e| lower.ends_with(e))
 }
 
-/// 门入口：接管式拉取，返回 None 仅当请求不带 Range 且判定允许（总机不再
-/// 回落）。成功回完整内容响应；拉取失败回 502。
+/// 门入口：接管拉取，成功回完整内容响应，失败回 502。
 pub(super) async fn serve(
     log: &LogFn,
     req: &hyper::Request<Incoming>,
@@ -73,7 +71,7 @@ async fn fetch_full(
         .get("referer")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    // ① 通道：池子现款，有就给、没有现场建。
+    // ① 通道：池里有现成的就用，没有现场建。
     let (up, _fresh) = crate::pool::get_or_build(
         url.replacen("https://", "", 1)
             .split('/')
@@ -126,12 +124,12 @@ async fn fetch_full(
             ));
         }
         if total <= SEGMENT_BYTES {
-            // 小货：初片即全文件，头手术后回。
+            // 小文件：初片即全文件，修头后回。
             let hdrs = replay_headers(&parts.headers, first.len());
             (log)(&format!("[分片] {name} 初片即全部 ({}B)", first.len()));
             return Ok(build_response(StatusCode::OK, hdrs, first));
         }
-        // 大货：初片当 1 号分片，剩余开段并发拉，合并后回。
+        // 大文件：初片当 1 号分片，剩余开段并发拉，合并后回。
         let remaining = total - first.len() as u64;
         let strands = strand_count(remaining);
         (log)(&format!(
@@ -191,7 +189,7 @@ async fn fetch_full(
     Ok(build_response(parts.status, hdrs, collected))
 }
 
-/// 逐帧收体：只设停滞界不设总时限；连续 stall 零帧判装死。
+/// 逐帧收体：只设停滞界不设总时限，单帧停滞超时判装死。
 async fn collect_stall_bounded(
     mut body: BoxBody,
     stall: std::time::Duration,
@@ -223,7 +221,7 @@ fn parse_content_range(v: Option<&hyper::header::HeaderValue>) -> Option<(u64, u
     (start == 0).then_some((end, total))
 }
 
-/// 回放头手术：拼装成品按完整文件交付——剥 Range 痕迹与分段长度，补全文件长度。
+/// 回放头：成品按完整文件交付——剥分段痕迹，补全文件长度。
 fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = map
         .iter()
@@ -287,7 +285,7 @@ async fn pull_range_h2(
     Err(format!("段{a}-{b} 两拨皆败: {why}"))
 }
 
-/// 在 h2 通道上拉 [a,b] 并做全套一致性校验（与初片同一请求口径：AE 锚定同
+/// 在 h2 通道上拉 [a,b] 并做全套一致性校验（accept-encoding 与初片同锚，压缩表示一致段才拼得拢）。
 /// 一种压缩表示，段才拼得拢）。
 async fn pull_on_h2(
     up: &crate::pool::ledger::H2Upstream,

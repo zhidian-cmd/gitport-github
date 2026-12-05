@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// 换尽 IP 仍风控的落盘限频：同 host 30s 只留首条。
+/// 换尽 IP 仍风控的限频：同 host 30s 只留首条。
 static LAST_GIVEUP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 fn giveup_logged_recently(host: &str) -> bool {
@@ -137,14 +137,11 @@ pub(super) async fn gh_defuse(
             continue;
         }
         pool::cursor_note(host, &ip, false); // 数据层失败：前移游标，重试跳过该 IP
-                                                // 风控页记 10 分钟边冷却，免疫成功回写。
         if let Some(row) = pool::route::route_for(host) {
             pool::edges::mark_risk(&ip, &row.key);
         }
         crate::pool::ledger::drop_h2(&ip);
-        // 垫底后下一轮串发跳过该 IP。
         tried += 1;
-        // 垫底+拔连接须在判定前；seen 仅用于日志 IP 链。
         seen.push(ip.to_string());
         if !defuse_retry(false, empty_ip_retries, tried) {
             // 这是 GitHub 对本机出口 IP 的人机验证，不是本程序故障。

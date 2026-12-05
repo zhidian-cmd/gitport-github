@@ -41,7 +41,7 @@ pub const STREAM_HEAD_BUDGET_SECS: u64 = 1800;
 /// 镜像/后台拉取恒定浏览器 UA（CF 系镜像拦非浏览器 UA），全仓唯一一份。
 pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-/// hop-by-hop 头（RFC 7230 §6.1）；mirror_request 与 h2_request_head 单点共用。
+/// hop-by-hop 头（RFC 7230 §6.1）；镜像与 h2 请求头构造单点共用。
 pub fn is_hop_by_hop(name: &str) -> bool {
     matches!(
         name,
