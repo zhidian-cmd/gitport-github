@@ -53,3 +53,45 @@ fn snapshot_sees_entries() {
     let hit = registry::snapshot().into_iter().find(|(u, _)| *u == a);
     assert_eq!(hit, Some((a.clone(), Some(777))));
 }
+
+/// 交付覆盖账：乱序分片逐段记账，盖满 [0,总长) 那一刻报 true。
+#[test]
+fn covered_slices_complete_download() {
+    let a = unique("cover.zip");
+    registry::register(&a, Some(1000));
+    // 乱序来：尾段、中段、首段——拼拢前一律 false。
+    assert!(!registry::note_delivered(&a, 500, 999), "只有尾段未满");
+    assert!(!registry::note_delivered(&a, 100, 499), "缺首段未满");
+    assert!(
+        registry::note_delivered(&a, 0, 99),
+        "首段补上正好盖满 [0,1000) = 下载完成"
+    );
+    // registry 层只报判定；收尸动作（条目除名+通道+速度账）归门执行。
+    assert_eq!(registry::total_of(&a), Some(1000), "条目仍在, 收尸归门");
+}
+
+/// 覆盖账：总长未知永远不报满（只能走兜底收尸）；重叠/相邻区间正确合并。
+#[test]
+fn cover_unknown_total_never_full() {
+    let a = unique("unknown.bin");
+    registry::register(&a, None);
+    assert!(!registry::note_delivered(&a, 0, 99), "总长未知不判满");
+    let b = unique("overlap.bin");
+    registry::register(&b, Some(100));
+    assert!(!registry::note_delivered(&b, 0, 50));
+    assert!(!registry::note_delivered(&b, 40, 80), "重叠段并入未满");
+    assert!(
+        registry::note_delivered(&b, 81, 99),
+        "相邻段并上正好盖满"
+    );
+}
+
+/// 收尸除名后同 URL 重新登记 = 新会话（重走首片开场）。
+#[test]
+fn retired_url_starts_fresh() {
+    let a = unique("fresh.bin");
+    registry::register(&a, Some(10));
+    registry::retire(&a);
+    assert!(registry::register(&a, Some(10)), "除名后再登记 = 新会话首片");
+    assert!(!registry::raced(&a), "新会话竞速状态清零");
+}

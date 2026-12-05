@@ -321,6 +321,22 @@ pub(crate) fn retire_chan(key: &str, id: u64) {
     }
 }
 
+/// 该 URL 名下是否还有供数中的通道（兜底收尸前的活性复核）。
+pub(crate) fn has_busy(key: &str) -> bool {
+    let g = rlock();
+    g.buckets
+        .get(key)
+        .is_some_and(|b| b.chans.iter().any(|c| c.state == SlotState::Busy))
+}
+
+/// 会话收尸：整个桶除名。Idle 行连接随 Drop 断连；Busy 行的连接在供数方
+/// 手里，行删后供数方收工找不到户口即静默断连——收尸已确认无供数，
+/// 竞态窗口（检查后新片刚开供）极窄且只损一片，客户端自动重试。
+pub(crate) fn evict(key: &str) {
+    let mut g = rlock();
+    g.buckets.remove(key);
+}
+
 /// 在途通道数（忙碌行；补拨预算用）。
 pub(crate) fn borrowed_count(key: &str) -> usize {
     let mut g = rlock();

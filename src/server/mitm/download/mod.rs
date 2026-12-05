@@ -54,6 +54,49 @@ const DRAIN_WINDOW: Duration = Duration::from_secs(1);
 const SLICE_DEFAULT: u64 = 4 * 1024 * 1024;
 /// 后续片派发失败换腿重试上限（初次 + 2 次重试）。
 const DISPATCH_RETRIES: u32 = 2;
+/// 会话兜底收尸的闲置线：无完成信号的残局（取消/拖动）超过这么久无活动就清。
+const IDLE_REAP: Duration = Duration::from_secs(10);
+
+/// 会话收尸：退光该 URL 全部通道、清注册表与速度账（三处同清）。
+/// 供数中的场子不该进来（调用方负责活性复核）。
+fn reap_session(url: &str) {
+    rack::evict(url);
+    registry::retire(url);
+    speedman::forget(url);
+}
+
+/// 片交付完结算：把本片区间记进覆盖账；盖满 [0,总长) = 下载事件完成，
+/// 当场收尸（会话全销毁，零等待零猜测）。区间终点 open-ended 用总长截尾，
+/// 总长未知记不了账（只能走兜底）。
+fn settle_cover(
+    url: &str,
+    label: &str,
+    range_start: u64,
+    range_end: Option<u64>,
+    total: Option<u64>,
+    log: &LogFn,
+) {
+    let end = match range_end {
+        Some(e) => Some(e),
+        None => total.map(|t| t.saturating_sub(1)),
+    };
+    let Some(end) = end else { return };
+    if registry::note_delivered(url, range_start, end) {
+        (log)(&format!("[下载门] {label} 交付覆盖已满, 下载完成, 会话收尸"));
+        reap_session(url);
+    }
+}
+
+/// 兜底收尸：注册表里超时无活动且无供数的会话清掉——管取消/拖动这类
+/// 没有完成信号的残局。供数中的场子（长片慢拉）touched 旧但活跃，复核跳过。
+fn reap_idle_sessions() {
+    for url in registry::stale_sessions(IDLE_REAP) {
+        if rack::has_busy(&url) {
+            continue;
+        }
+        reap_session(&url);
+    }
+}
 
 /// 同资产并发分片共享一次建连+优选，谁先进门谁操盘。
 fn gates() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
@@ -86,6 +129,8 @@ pub(in crate::server::mitm) async fn enter(
     host: &str,
     _info: &super::UpstreamInfo,
 ) -> Option<hyper::Response<BoxBody>> {
+    // 进门顺手兜底收尸（超时无活动且无供数的残局会话）。
+    reap_idle_sessions();
     let path = super::path_of(out.uri());
     // 镜像链归属域（release 路径归 release-assets，其余归本身），建腿发车用。
     let chain_host = mirror::mirror_chain_host(host, &path);
@@ -792,6 +837,15 @@ impl http_body::Body for Watchdog {
                         Act::Rescue
                     }
                     Poll::Ready(None) => {
+                        // 片交付完：先记覆盖账（盖满=下载完成，当场收尸），再决定连接去向。
+                        settle_cover(
+                            &this.ctx.key,
+                            &this.ctx.label,
+                            this.ctx.range_start,
+                            this.ctx.range_end,
+                            this.ctx.total,
+                            &this.ctx.log,
+                        );
                         // 自然完结：先看队列有没有排队的片，有就原地续命服务
                         // （连接移交排队片）；没有才归架待命。
                         if let Some(c) = ch.take() {
@@ -881,6 +935,15 @@ impl Drop for Watchdog {
             None => self.ctx.total.map(|t| t.saturating_sub(self.ctx.range_start)),
         };
         if slice_len.is_some_and(|len| self.delivered >= len) {
+            // 读满 = 上游体也读完 = 片交付完：记覆盖账（盖满当场收尸）再归架。
+            settle_cover(
+                &self.ctx.key,
+                &self.ctx.label,
+                self.ctx.range_start,
+                self.ctx.range_end,
+                self.ctx.total,
+                &self.ctx.log,
+            );
             picker::restock(&self.ctx.key, c);
         } else {
             let id = c.id;
@@ -908,9 +971,19 @@ async fn serve_queued(key: String, mut ch: picker::Channel, job: rack::SliceJob,
             }
             let (parts, body) = resp.into_parts();
             // 排队片抄到的总长顺手补记注册表。
-            if let Some(t) = resp_total(&parts.headers) {
+            let total = resp_total(&parts.headers);
+            if let Some(t) = total {
                 registry::note_total(&key, t);
             }
+            // 本片请求区间（覆盖账记账用）与来源标识。
+            let (q_start, q_end) = job
+                .req
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_range)
+                .unwrap_or((0, None));
+            let ch_label = ch.label().to_string();
             let counted = CountingBody {
                 inner: body,
                 counter: ch.counter.clone(),
@@ -921,6 +994,11 @@ async fn serve_queued(key: String, mut ch: picker::Channel, job: rack::SliceJob,
                 expect: parts.headers.get(http::header::CONTENT_LENGTH).and_then(|v| {
                     v.to_str().ok().and_then(|v| v.parse::<u64>().ok())
                 }),
+                range_start: q_start,
+                range_end: q_end,
+                total,
+                label: ch_label,
+                log: log.clone(),
             };
             let _ = job.tx.send(hyper::Response::from_parts(parts, BoxBody::new(counted)));
         }
@@ -948,6 +1026,7 @@ async fn serve_queued(key: String, mut ch: picker::Channel, job: rack::SliceJob,
 /// 排队片响应的计数体：供数字节记进通道交付计数（助手测速）；
 /// 体流完连接归架；hyper 交付满即弃体（未必 poll 到 None），
 /// 弃时按已交付量对照片长判完结——读满归架复用，没读满除名断连。
+/// 片交付完同时记覆盖账（盖满=下载完成，当场收尸）。
 struct CountingBody {
     inner: BoxBody,
     counter: Arc<AtomicU64>,
@@ -956,6 +1035,28 @@ struct CountingBody {
     delivered: u64,
     /// 本片体长（206 的 Content-Length）；未知则弃时保守除名。
     expect: Option<u64>,
+    /// 本片请求区间（覆盖账记账用）。
+    range_start: u64,
+    range_end: Option<u64>,
+    /// 片响应抄到的总长（open-ended 截尾用）。
+    total: Option<u64>,
+    /// 日志标识与口。
+    label: String,
+    log: LogFn,
+}
+
+impl CountingBody {
+    /// 片交付完结算：记覆盖账；盖满当场收尸。
+    fn settle(&self) {
+        settle_cover(
+            &self.key,
+            &self.label,
+            self.range_start,
+            self.range_end,
+            self.total,
+            &self.log,
+        );
+    }
 }
 
 impl http_body::Body for CountingBody {
@@ -975,7 +1076,8 @@ impl http_body::Body for CountingBody {
                 Poll::Ready(Some(Ok(f)))
             }
             Poll::Ready(None) => {
-                // 片流完：在途账随 restock 清零，连接归架待命。
+                // 片流完：记覆盖账（盖满当场收尸）；在途账随 restock 清零，连接归架待命。
+                this.settle();
                 if let Some(ch) = this.ch.take() {
                     picker::restock(&this.key, ch);
                 }
@@ -996,9 +1098,10 @@ impl http_body::Body for CountingBody {
 
 impl Drop for CountingBody {
     fn drop(&mut self) {
-        // 中途被弃：读满片长 = 上游体读完、连接干净，归架复用；没读满除名断连。
+        // 中途被弃：读满片长 = 上游体读完、连接干净，记覆盖账（盖满收尸）后归架复用；没读满除名断连。
         if let Some(ch) = self.ch.take() {
             if self.expect.is_some_and(|len| self.delivered >= len) {
+                self.settle();
                 picker::restock(&self.key, ch);
             } else {
                 let id = ch.id;
