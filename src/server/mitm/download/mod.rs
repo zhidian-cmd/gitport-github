@@ -30,21 +30,6 @@ const RESCUE_MAX_ATTEMPTS: u32 = 3;
 /// 救援续传请求预算。
 const RESCUE_HEAD_BUDGET: Duration = Duration::from_secs(6);
 
-
-/// 总机资格判定：GET + 认得的 Range（bytes=A-B / A-）才归下载门。
-/// 畸形/多段/后缀 Range 与无 Range 都不算——交总机原样转发。
-pub(in crate::server::mitm) fn wants(
-    method: &http::Method,
-    headers: &http::HeaderMap,
-) -> bool {
-    method == http::Method::GET
-        && headers
-            .get("range")
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_range)
-            .is_some()
-}
-
 /// 同资产并发分片共享一次建连+优选，谁先进门谁操盘。
 fn gates() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
     static G: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
@@ -567,7 +552,7 @@ fn continuation_range(
 }
 
 /// "bytes=A-B" / "bytes=A-" → (A, Some(B)/None)；后缀或多段范围返回 None。
-fn parse_range(v: &str) -> Option<(u64, Option<u64>)> {
+pub(in crate::server::mitm) fn parse_range(v: &str) -> Option<(u64, Option<u64>)> {
     let rest = v.trim().strip_prefix("bytes")?.trim_start().strip_prefix('=')?.trim();
     if rest.contains(',') {
         return None;

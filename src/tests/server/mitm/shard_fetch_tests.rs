@@ -19,7 +19,7 @@ fn strand_count_formula() {
 /// 引路判定钉子：三域全域 + 媒体扩展名跨域命中，query 不碍事。
 #[test]
 fn takes_routing() {
-    use super::takes;
+    use crate::server::mitm::switchboard::takes;
     // 域级全域。
     assert!(takes("github.githubassets.com", "/assets/x.js"));
     assert!(takes("camo.githubusercontent.com", "/anything/noext"));

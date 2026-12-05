@@ -1,5 +1,6 @@
 //! download 门判定纯逻辑测试（镜像竞速直通版，不碰网络）。
 use super::*;
+use crate::server::mitm::switchboard::wants;
 use crate::server::mitm::download::download_picker::clone_with_range;
 
 /// 总机资格判定：GET + 认得的 Range 才归门；无 Range / HEAD / 畸形 /

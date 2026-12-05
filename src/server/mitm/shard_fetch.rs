@@ -1,6 +1,5 @@
-//! 通用分片拉取器：给 URL 还你完整内容；总机判序第一环（githubassets/camo/viewscreen 全域 + 媒体扩展名路径）。
-//! 做法：h2 通道，128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并不落盘；重试一次仍败回 502。
-//! 切这么碎是因为资产 IP 太闲，并发拉满换速度。
+//! 通用分片拉取器：总机送来的资产单，给 URL 还完整内容；h2 通道并发拉满换速度。
+//! 做法：128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并不落盘；重试一次仍败回 502。
 use super::download::merge;
 use crate::server::protocol::{self, BoxBody, Incoming};
 use crate::server::upstream;
@@ -13,32 +12,9 @@ const SEGMENT_BYTES: u64 = 128 * 1024;
 const HEAD_STALL_SECS: u64 = 30;
 const BODY_STALL_SECS: u64 = 30;
 
-/// 域级接管：三域全域进模块。
-const SHARD_HOSTS: &[&str] = &[
-    "github.githubassets.com",
-    "camo.githubusercontent.com",
-    "viewscreen.githubusercontent.com",
-];
-
-/// 媒体扩展名：任何域的路径以此结尾就进模块（覆盖 raw 图片、user-images 视频等）。
-const MEDIA_EXTS: &[&str] = &[
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp4", ".webm", ".mov",
-];
-
 /// 段数 = 剩余 ÷ 粒度向上取整，无上限。
 fn strand_count(remaining: u64) -> u64 {
     remaining.div_ceil(SEGMENT_BYTES)
-}
-
-/// 接管判定：域级全域 + 任何域媒体扩展名路径。
-pub(super) fn takes(host: &str, path_with_query: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    if SHARD_HOSTS.contains(&h.as_str()) {
-        return true;
-    }
-    let path = path_with_query.split('?').next().unwrap_or("");
-    let lower = path.to_ascii_lowercase();
-    MEDIA_EXTS.iter().any(|e| lower.ends_with(e))
 }
 
 /// 门入口：接管拉取，成功回完整内容响应，失败回 502。

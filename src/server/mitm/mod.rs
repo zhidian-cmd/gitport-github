@@ -1,4 +1,4 @@
-//! MITM：池内域名本地终结 TLS，按 route::master_route 分流；拦截页本地识别 gh_defuse。
+//! MITM 代理主体：池内域名本地终结 TLS、解密后请求收发与黑洞看门狗；分诊见 switchboard 总机。
 use super::protocol::{self, BoxBody, Incoming, REQUEST_BUDGET};
 use super::upstream::{self, stream_on, ERR_BUDGET_TIMEOUT};
 use crate::certgen::Authority;
@@ -68,7 +68,7 @@ pub async fn handle_connect_mitm<S>(
     let log = srv.log.clone();
     let svc = hyper::service::service_fn(move |req| {
         let log = log.clone();
-        async move { Ok::<_, std::convert::Infallible>(mitm_http(log, req).await) }
+        async move { Ok::<_, std::convert::Infallible>(proxy_http(log, req).await) }
     });
     let result = if alpn == b"h2" {
         hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -112,7 +112,9 @@ pub(super) type UpstreamInfo = Arc<Mutex<String>>;
 
 #[derive(Clone)]
 pub(super) struct PeekRaw(pub Vec<Bytes>);
-async fn mitm_http(
+/// 代理主体：TLS 拆封后的收发——受管域检查、请求整形、读体缓冲、流式直通；
+/// 分诊（缓存/302/分片/下载门/直连）全在 switchboard 总机，这里不含任何"归谁"判断。
+async fn proxy_http(
     log: LogFn,
     mut req: hyper::Request<Incoming>,
 ) -> axum::response::Response<BoxBody> {
@@ -148,35 +150,7 @@ async fn mitm_http(
     }
 
     let info = UpstreamInfo::default();
-    // 判序第一环：无 Range 且域/媒体扩展名命中 → 分片拉取器；带 Range 交下载门。
-    let full_path = path_of(req.uri());
-    if req.method() == Method::GET
-        && !req.headers().contains_key("range")
-        && shard_fetch::takes(&host, &full_path)
-    {
-        let resp = shard_fetch::serve(&log, &req, &host).await;
-        return write_upstream(&log, resp, "shard", &info, &host, &full_path);
-    }
-    // 页面缓存命中秒回；不加 SWR/ETag 验证。
-    if let Some(cached) = page_cache::cache_take(&log, &req, &host) {
-        return write_upstream(&log, cached, "cache", &info, &host, &path_of(req.uri()));
-    }
-    // 头像入口 302 记忆：本地直答稳定跳转。
-    if req.method() == Method::GET {
-        if let Some(loc) =
-            redirect_memo::cached_location(&host, req.uri().path(), req.uri().query())
-        {
-            let memo_path = path_of(req.uri());
-            let _ = http_body_util::BodyExt::collect(req.into_body()).await;
-            let resp = hyper::Response::builder()
-                .status(StatusCode::FOUND)
-                .header("location", loc)
-                .header("cache-control", "no-cache")
-                .body(protocol::full_body(Bytes::new()))
-                .unwrap();
-            return write_upstream(&log, resp, "302memo", &info, &host, &memo_path);
-        }
-    }
+    // 页面缓存/302 记忆/分片/下载门/直连的分诊全在 switchboard 总机。
     let Ok(out) = upstream::upstream_request(&req, &host) else {
         return mitm_unavailable(&req, &host, "上游请求构造失败, 代理正在按表自动重试。");
     };
