@@ -2,6 +2,7 @@
 //! 资格判定在总机（wants：GET + 认得的 Range）；无 Range 整拉走总机普通通道。
 
 pub(crate) mod download_picker;
+pub(crate) mod mirror;
 mod range;
 mod registry;
 mod speedman;
@@ -9,7 +10,7 @@ mod wire;
 pub(crate) mod merge;
 pub(crate) mod rack;
 
-pub(crate) use download_picker::discover_template;
+pub(crate) use mirror::discover_template;
 /// Range 尺子唯一实现的总机出口（资格判定 wants 在用）。
 pub(in crate::server::mitm) use range::parse_range;
 #[cfg(test)]
@@ -70,7 +71,7 @@ pub(in crate::server::mitm) async fn enter(
 ) -> Option<hyper::Response<BoxBody>> {
     let path = super::path_of(out.uri());
     // 镜像链归属域（release 路径归 release-assets，其余归本身），rally/补拨/救援发车用。
-    let chain_host = picker::mirror_chain_host(host, &path);
+    let chain_host = mirror::mirror_chain_host(host, &path);
     // 通道名：剥 Range 的初始 URL。
     let key = format!("https://{host}{path}");
 

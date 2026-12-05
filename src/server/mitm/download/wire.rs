@@ -2,6 +2,7 @@
 //! 纯"线上协议"件：URL 构造暂问机器人（⑥收拢后改问镜像手册），不碰通道架户口。
 
 use super::download_picker as picker;
+use super::mirror;
 use super::range;
 use crate::server::protocol::{self, BoxBody};
 use crate::server::upstream::{self, stream_on_h1, BROWSER_UA as MIRROR_UA};
@@ -187,7 +188,7 @@ pub(crate) async fn fetch_on_chan(
 ) -> Result<(hyper::Response<BoxBody>, Option<String>), String> {
     let had_range = out.headers().get("range").is_some();
     if let Some(m) = &ch.name {
-        let mut cur = picker::mirror_url(m, orig_url);
+        let mut cur = mirror::mirror_url(m, orig_url);
         let mut hops = 0usize;
         loop {
             let req = request_for_url(out, &cur)?;

@@ -50,7 +50,7 @@ fn gate_wants_get_with_parseable_range() {
 /// release 路径形状判定（镜像链归属在用，不该放太松）。
 #[test]
 fn release_download_path_shape_not_too_loose() {
-    use crate::server::mitm::download::download_picker::is_release_asset_path;
+    use crate::server::mitm::download::mirror::is_release_asset_path;
     assert!(is_release_asset_path(
         "github.com",
         "/cli/cli/releases/download/v2.0.0/gh.zip"
