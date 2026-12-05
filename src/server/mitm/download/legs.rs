@@ -14,8 +14,6 @@ use std::time::{Duration, Instant};
 pub(super) const BUILD_WINDOW: Duration = Duration::from_millis(2500);
 /// 首队窗：第一片开场给每个来源建首条通道，5 秒到点不等（竞速开场规则）。
 const FIRST_LEGS_WINDOW: Duration = Duration::from_secs(5);
-/// 加单补拨收割窗：先建先用，窗内全灭交空。
-const TOPUP_WINDOW: Duration = Duration::from_millis(1500);
 
 /// 直连 h1.1 通道腿：表内走架拨号原语，表内全灭不问系统 DNS（解析还是同一批 IP），表外才真名拨。
 pub(super) async fn direct_h1_rally(key: &str, host: &str, want: usize, window: Duration, log: &LogFn) -> Vec<rack::Channel> {
@@ -168,45 +166,4 @@ pub(super) async fn first_legs(key: &str, host: &str, chain_host: &str, log: &Lo
         total
     ));
     built
-}
-
-/// 救援快拨：并发发车先建先用，存货空且等不起建队全窗时单要一条。
-pub(crate) async fn fast_leg(host: &str, chain_host: &str, log: &LogFn) -> Result<rack::Channel, String> {
-    let chain = mirror::mirror_chain(chain_host);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(chain.len() + 1);
-    for m in &chain {
-        let m = m.clone();
-        let tx2 = tx.clone();
-        tokio::spawn(mirror_h1_channel(m, tx2));
-    }
-    {
-        let host = host.to_string();
-        let log2 = log.clone();
-        let tx2 = tx.clone();
-        tokio::spawn(async move {
-            // 救援通道用完即弃、不入架；列头账用 host 占位即可。
-            let r = match direct_h1_rally(&host, &host, 1, TOPUP_WINDOW, &log2).await.pop() {
-                Some(c) => Ok(c),
-                None => Err(format!("{host} 直连腿串发全灭")),
-            };
-            let _ = tx2.send(r).await;
-        });
-    }
-    drop(tx);
-    let deadline = Instant::now() + TOPUP_WINDOW;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(left, rx.recv()).await {
-            Ok(Some(Ok(ch))) => return Ok(ch),
-            Ok(Some(Err(e))) => {
-                (log)(&e);
-                continue;
-            }
-            _ => break,
-        }
-    }
-    Err(format!("救援通道拨号全灭({chain_host})"))
 }

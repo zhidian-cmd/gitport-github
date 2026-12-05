@@ -137,15 +137,6 @@ fn covers_all(covered: &[(u64, u64)], total: Option<u64>) -> bool {
     covered.len() == 1 && covered[0].0 == 0 && covered[0].1 >= total - 1
 }
 
-/// 只读快照（全局谁都能看原则）：URL → 总长，按 URL 排序。
-pub(crate) fn snapshot() -> Vec<(String, Option<u64>)> {
-    let g = table().lock().unwrap();
-    let mut out: Vec<(String, Option<u64>)> =
-        g.iter().map(|(k, e)| (k.clone(), e.total)).collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
-}
-
 #[cfg(test)]
 #[path = "../../../tests/server/mitm/registry.rs"]
 mod tests;

@@ -23,11 +23,6 @@ pub(crate) fn take(key: &str, n: usize) -> Vec<Channel> {
     rack::take(key, n)
 }
 
-/// 救援快取一条，绝不拨号。
-pub(crate) fn try_spare(key: &str) -> Option<Channel> {
-    rack::try_spare(key)
-}
-
 /// 户口除名（通道失效/被弃，本体由调用方 Drop 断连）。
 pub(crate) fn retire(key: &str, id: u64) {
     rack::retire_chan(key, id);

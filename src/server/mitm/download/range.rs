@@ -40,50 +40,6 @@ pub(crate) fn parse_content_range(v: &str) -> Option<(Option<u64>, Option<u64>, 
     ))
 }
 
-/// 续传 Range 值：绝对起点 = 原起点 + 已交付；终点沿用原区间（无则开区间）。
-pub(crate) fn continuation_range(
-    range_start: u64,
-    delivered: u64,
-    range_end: Option<u64>,
-) -> Result<String, String> {
-    let start = range_start + delivered;
-    match range_end {
-        Some(e) if e >= start => Ok(format!("bytes={start}-{e}")),
-        Some(_) => Err("续传起点越界".into()),
-        None => Ok(format!("bytes={start}-")),
-    }
-}
-
-/// 续传响应对齐校验：起点必须等于续传请求起点；终点/总长有据可查时必须一致。
-/// 无 Content-Range 时不在此拦（起点对齐已由刀口校验兜住）。
-pub(crate) fn content_range_mismatch(
-    headers: &http::HeaderMap,
-    want_start: u64,
-    want_end: Option<u64>,
-    want_total: Option<u64>,
-) -> Option<String> {
-    let Some(cr) = headers.get("content-range").and_then(|v| v.to_str().ok()) else {
-        return None;
-    };
-    let Some((s, e, t)) = parse_content_range(cr) else {
-        return Some(format!("Content-Range 无法解析: {cr}"));
-    };
-    if s != Some(want_start) {
-        return Some(format!("Content-Range 起点 {s:?} != 续传起点 {want_start}"));
-    }
-    if let (Some(we), Some(re)) = (want_end, e) {
-        if we != re {
-            return Some(format!("Content-Range 终点 {re} != 原区间终点 {we}"));
-        }
-    }
-    if let (Some(wt), Some(rt)) = (want_total, t) {
-        if wt != rt {
-            return Some(format!("Content-Range 总长 {rt} != 原对象总长 {wt}"));
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 #[path = "../../../tests/server/mitm/range.rs"]
 mod tests;

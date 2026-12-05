@@ -45,13 +45,12 @@ fn raced_flag_flips_once() {
     assert!(registry::raced(&a));
 }
 
-/// 快照：能看见登记项与总长（全局可读）。
+/// 登记后总长可查（register 记什么 total_of 就读什么）。
 #[test]
-fn snapshot_sees_entries() {
+fn registered_total_readable() {
     let a = unique("snap.bin");
     registry::register(&a, Some(777));
-    let hit = registry::snapshot().into_iter().find(|(u, _)| *u == a);
-    assert_eq!(hit, Some((a.clone(), Some(777))));
+    assert_eq!(registry::total_of(&a), Some(777));
 }
 
 /// 交付覆盖账：乱序分片逐段记账，盖满 [0,总长) 那一刻报 true。

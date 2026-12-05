@@ -25,11 +25,10 @@ pub(in crate::server::mitm) use range::parse_range;
 #[path = "../../../tests/server/mitm/download.rs"]
 mod tests;
 
-use crate::server::protocol::{self, BoxBody};
+use crate::server::protocol::BoxBody;
 use crate::util::LogFn;
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -37,15 +36,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use download_picker as picker;
-use range::{content_range_mismatch, continuation_range, parse_content_range};
+use range::parse_content_range;
 use wire::LegFail;
 
-/// 无数据满 3s 判冻结。
-const RESCUE_QUIET: Duration = Duration::from_secs(3);
-/// 救援连续失败 3 次放弃。
-const RESCUE_MAX_ATTEMPTS: u32 = 3;
-/// 救援续传请求预算。
-const RESCUE_HEAD_BUDGET: Duration = Duration::from_secs(6);
 /// 首片竞速收割窗：8s 内必有赢家（每腿头预算 5s，含跟跳的极慢腿由任务自收尾）。
 const RACE_WINDOW: Duration = Duration::from_secs(8);
 /// 输家排空窗：赢家交付后其余腿继续拉这么久（速度全测到）才掐。
@@ -542,29 +535,14 @@ fn resp_total(headers: &http::HeaderMap) -> Option<u64> {
 }
 
 
-/// 冻结救援共享的只读参数。
-struct RescueCtx {
-    /// 资产键，兼续传请求的直连起点。
-    key: String,
-    /// 头快照，续传按原样重放。
-    method: http::Method,
-    headers: Vec<(http::header::HeaderName, http::header::HeaderValue)>,
-    range_start: u64,
-    range_end: Option<u64>,
-    total: Option<u64>,
-    chain_host: String,
-    label: String,
-    log: LogFn,
-}
-
-/// 响应包看门狗：非 200/206 或范围不可解析的原样返回不包。
+/// 响应包计数体：非 200/206 或范围不可解析的原样返回不包。
 #[allow(clippy::too_many_arguments)]
 fn wrap_rescuable(
     resp: hyper::Response<BoxBody>,
     src: picker::Channel,
     key: &str,
     out: &hyper::Request<BoxBody>,
-    chain_host: &str,
+    _chain_host: &str,
     log: &LogFn,
     host: &str,
     path: &str,
@@ -588,369 +566,25 @@ fn wrap_rescuable(
     if let Some(t) = total {
         registry::note_total(key, t);
     }
-    let headers: Vec<_> = out
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let ctx = Arc::new(RescueCtx {
+    let (parts, body) = resp.into_parts();
+    // 本片体长（206/200 的 Content-Length，完结判据）。
+    let expect = parts.headers.get(http::header::CONTENT_LENGTH).and_then(|v| {
+        v.to_str().ok().and_then(|v| v.parse::<u64>().ok())
+    });
+    let counted = CountingBody {
+        inner: body,
+        counter: src.counter.clone(),
         key: key.to_string(),
-        method: out.method().clone(),
-        headers,
+        ch: Some(src),
+        delivered: 0,
+        expect,
         range_start,
         range_end,
         total,
-        chain_host: chain_host.to_string(),
         label: format!("{host}{path}"),
         log: log.clone(),
-    });
-    let (parts, body) = resp.into_parts();
-    let wd = Watchdog::new(body, src, ctx);
-    hyper::Response::from_parts(parts, BoxBody::new(wd))
-}
-
-/// 静默自唤醒定时器：冻结时底层 body 不再唤醒 waker，靠它到点主动唤醒判阻塞。
-struct QuietTimer {
-    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-}
-
-impl QuietTimer {
-    fn new() -> Self {
-        Self { sleep: None }
-    }
-
-    /// 注册唤醒并返回静默是否满阈值；deadline 随 last_data 前移重建。
-    fn poll(&mut self, cx: &mut Context<'_>, last_data: Instant, threshold: Duration) -> bool {
-        let deadline = tokio::time::Instant::from_std(last_data) + threshold;
-        match self.sleep.as_mut() {
-            Some(t) if t.deadline() == deadline => {}
-            _ => self.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
-        }
-        self.sleep.as_mut().unwrap().as_mut().poll(cx).is_ready()
-    }
-}
-
-/// 当前供数源。
-enum Source {
-    /// 直读体（1:1 读写）；ch = None 表示已被杀。
-    Live {
-        body: BoxBody,
-        ch: Option<picker::Channel>,
-    },
-}
-
-/// 供数一步的结局：返回 Pending / 完结 / 杀源重救。
-enum Act {
-    Wait,
-    /// 源死亡，杀源触发救援。
-    Rescue,
-    /// 自然完结。
-    Finish,
-}
-
-/// 看门狗响应体：冻结 3s 或源流报错就换通道续传拼接，救援连败 3 次截断。
-struct Watchdog {
-    source: Source,
-    /// 源已死标记：等救援结果，救援没了才截断。
-    dead: bool,
-    rescue: Option<tokio::sync::oneshot::Receiver<Result<(picker::Channel, BoxBody), String>>>,
-    /// 触发救援时的 delivered 快照：对比判"原源已复活"。
-    triggered_at: Option<u64>,
-    delivered: u64,
-    last_data: Instant,
-    /// 静默判阻塞自唤醒定时器。
-    timer: QuietTimer,
-    rescue_fails: u32,
-    done: bool,
-    failed: bool,
-    ctx: Arc<RescueCtx>,
-}
-
-impl Watchdog {
-    fn new(body: BoxBody, src: picker::Channel, ctx: Arc<RescueCtx>) -> Self {
-        Self {
-            source: Source::Live { body, ch: Some(src) },
-            dead: false,
-            rescue: None,
-            triggered_at: None,
-            delivered: 0,
-            last_data: Instant::now(),
-            timer: QuietTimer::new(),
-            rescue_fails: 0,
-            done: false,
-            failed: false,
-            ctx,
-        }
-    }
-
-    /// 当前源是否还活着（能供数）。
-    fn source_alive(&self) -> bool {
-        !self.dead
-    }
-
-    /// 杀掉当前源：通道销毁（Drop 断连）+ 户口除名；源标记为死。
-    fn kill_current(&mut self) {
-        let Source::Live { body, ch } = std::mem::replace(
-            &mut self.source,
-            Source::Live { body: protocol::empty_body(), ch: None },
-        );
-        drop(body);
-        if let Some(c) = &ch {
-            picker::retire(&self.ctx.key, c.id);
-        }
-        drop(ch);
-        self.dead = true;
-    }
-
-    /// 立即救援（源流报错/并行段中断，不等静默）。
-    fn spawn_rescue_now(&mut self) {
-        if self.rescue.is_some() || self.done || self.failed {
-            return;
-        }
-        if self.rescue_fails >= RESCUE_MAX_ATTEMPTS {
-            return;
-        }
-        self.triggered_at = Some(self.delivered);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let ctx = self.ctx.clone();
-        let delivered = self.delivered;
-        tokio::spawn(async move {
-            match rescue_run(&ctx, delivered).await {
-                Ok((rc, body)) => {
-                    let id = rc.id;
-                    if tx.send(Ok((rc, body))).is_err() {
-                        // 看门狗已没了：户口除名，连接随 Drop 断连。
-                        picker::retire(&ctx.key, id);
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(e));
-                }
-            }
-        });
-        self.rescue = Some(rx);
-    }
-
-    /// 截断收场：日志 + 标记 failed，调用方返回错误帧（客户端断点续传兜底）。
-    fn truncate(&mut self, msg: String) -> Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
-        self.failed = true;
-        (self.ctx.log)(&format!(
-            "[下载门] {} {msg}, 响应截断交客户端断点续传",
-            self.ctx.label
-        ));
-        Poll::Ready(Some(Err(std::io::Error::other("下载门源中断"))))
-    }
-
-    fn source_label(&self) -> &str {
-        match &self.source {
-            Source::Live { ch: Some(c), .. } => c.label(),
-            _ => "?",
-        }
-    }
-}
-
-impl http_body::Body for Watchdog {
-    type Data = Bytes;
-    type Error = std::io::Error;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        let this = self.get_mut();
-        loop {
-            // ── 1) 救援结果结算 ──
-            if let Some(rx) = this.rescue.as_mut() {
-                match Pin::new(rx).poll(cx) {
-                    Poll::Ready(Ok(Ok((rch, body)))) => {
-                        this.rescue = None;
-                        if this.triggered_at == Some(this.delivered) {
-                            (this.ctx.log)(&format!(
-                                "[下载门] {} 源静默未解, 救援通道 {} 从字节 {} 接管",
-                                this.ctx.label,
-                                rch.label(),
-                                this.delivered
-                            ));
-                            this.kill_current();
-                            this.source = Source::Live { body, ch: Some(rch) };
-                            this.dead = false;
-                            this.triggered_at = None;
-                        } else {
-                            (this.ctx.log)(&format!(
-                                "[下载门] {} 原源已恢复出数据, 救援作废",
-                                this.ctx.label
-                            ));
-                            drop(body);
-                            picker::retire(&this.ctx.key, rch.id);
-                            drop(rch);
-                            if !this.source_alive() {
-                                return this.truncate("源中断且救援作废".into());
-                            }
-                        }
-                    }
-                    Poll::Ready(Ok(Err(e))) => {
-                        this.rescue = None;
-                        if !this.source_alive() {
-                            return this.truncate(format!("救援失败({e})"));
-                        }
-                        // 源还活着（只是慢）：失败计入退避，封顶后放弃救援。
-                        this.rescue_fails += 1;
-                        if this.rescue_fails >= RESCUE_MAX_ATTEMPTS {
-                            (this.ctx.log)(&format!(
-                                "[下载门] {} 救援连续 {} 次失败, 放弃该流救援, 交客户端断点续传",
-                                this.ctx.label, RESCUE_MAX_ATTEMPTS
-                            ));
-                        }
-                    }
-                    Poll::Ready(Err(_)) => {
-                        this.rescue = None;
-                        if !this.source_alive() {
-                            return this.truncate("救援任务消失".into());
-                        }
-                        this.rescue_fails += 1;
-                    }
-                    Poll::Pending => {}
-                }
-            }
-            // ── 2) 源死且无救援在途 → 截断 ──
-            if !this.source_alive() {
-                if this.rescue.is_some() {
-                    return Poll::Pending;
-                }
-                return this.truncate("源中断".into());
-            }
-            // ── 3) 供数（不调用 &mut self 方法，靠 Act 在循环层执行）──
-            let act = match &mut this.source {
-                Source::Live { body, ch } => match Pin::new(body).poll_frame(cx) {
-                    Poll::Ready(Some(Ok(f))) => {
-                        let len = f.data_ref().map(|d| d.len() as u64).unwrap_or(0);
-                        this.delivered += len;
-                        this.last_data = Instant::now();
-                        // 供数计数进户口行共享计数器（智能助手盯这个测速）。
-                        if let Some(c) = ch {
-                            c.counter.fetch_add(len, Ordering::Relaxed);
-                        }
-                        return Poll::Ready(Some(Ok(f)));
-                    }
-                    Poll::Ready(Some(Err(_))) => {
-                        // 源流报错：杀源立即救援（流都断了，不等 3s 静默）。
-                        Act::Rescue
-                    }
-                    Poll::Ready(None) => {
-                        // 片交付完：先记覆盖账（盖满=下载完成，当场收尸），再决定连接去向。
-                        settle_cover(
-                            &this.ctx.key,
-                            &this.ctx.label,
-                            this.ctx.range_start,
-                            this.ctx.range_end,
-                            this.ctx.total,
-                            &this.ctx.log,
-                        );
-                        // 自然完结：先看队列有没有排队的片，有就原地续命服务
-                        // （连接移交排队片）；没有才归架待命。
-                        if let Some(c) = ch.take() {
-                            match rack::dequeue(&this.ctx.key, c.id) {
-                                Some(job) => {
-                                    let key2 = this.ctx.key.clone();
-                                    let log2 = this.ctx.log.clone();
-                                    tokio::spawn(serve_queued(key2, c, job, log2));
-                                    // 不 restock：连接跟着排队片走了。
-                                }
-                                None => picker::restock(&this.ctx.key, c),
-                            }
-                        }
-                        Act::Finish
-                    }
-                    Poll::Pending => {
-                        // 静默判阻塞（自唤醒定时器注册 waker）。
-                        let quiet_fired = this.timer.poll(cx, this.last_data, RESCUE_QUIET);
-                        if quiet_fired
-                            && this.last_data.elapsed() >= RESCUE_QUIET
-                            && this.rescue.is_none()
-                            && this.rescue_fails < RESCUE_MAX_ATTEMPTS
-                            && !this.done
-                        {
-                            this.triggered_at = Some(this.delivered);
-                            let label = this.source_label().to_string();
-                            (this.ctx.log)(&format!(
-                                "[下载门] {} 通道 {label} 静默 {:?}, 判阻塞, 拨救援通道",
-                                this.ctx.label,
-                                this.last_data.elapsed()
-                            ));
-                            Act::Rescue
-                        } else {
-                            Act::Wait
-                        }
-                    }
-                },
-            };
-            match act {
-                Act::Wait => return Poll::Pending,
-                Act::Finish => {
-                    this.done = true;
-                    return Poll::Ready(None);
-                }
-                Act::Rescue => {
-                    this.kill_current();
-                    this.spawn_rescue_now();
-                    if this.rescue.is_none() {
-                        // 救援不可用（次数封顶）：截断。
-                        return this.truncate("源中断且救援已放弃".into());
-                    }
-                    continue;
-                }
-            }
-        }
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        match &self.source {
-            Source::Live { body, .. } => body.size_hint(),
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.done || self.failed
-    }
-}
-
-impl Drop for Watchdog {
-    fn drop(&mut self) {
-        // 看门狗被弃：hyper 交付满 Content-Length 即弃体，未必 poll 到底层 None。
-        // 按已交付量对照片长判"自然完结"——读满片长即上游体也读完、连接干净，
-        // 归架复用；没读满即客户端中断，除名断连防幽灵行。
-        let (_, ch) = match std::mem::replace(
-            &mut self.source,
-            Source::Live { body: protocol::empty_body(), ch: None },
-        ) {
-            Source::Live { body, ch } => {
-                drop(body);
-                ((), ch)
-            }
-        };
-        let Some(c) = ch else { return };
-        // 片长：闭区间长；open-ended 用总长截尾（总长未知则无法判完结，保守除名）。
-        let slice_len = match self.ctx.range_end {
-            Some(e) => Some(e.saturating_sub(self.ctx.range_start).saturating_add(1)),
-            None => self.ctx.total.map(|t| t.saturating_sub(self.ctx.range_start)),
-        };
-        if slice_len.is_some_and(|len| self.delivered >= len) {
-            // 读满 = 上游体也读完 = 片交付完：记覆盖账（盖满当场收尸）再归架。
-            settle_cover(
-                &self.ctx.key,
-                &self.ctx.label,
-                self.ctx.range_start,
-                self.ctx.range_end,
-                self.ctx.total,
-                &self.ctx.log,
-            );
-            picker::restock(&self.ctx.key, c);
-        } else {
-            let id = c.id;
-            drop(c);
-            picker::retire(&self.ctx.key, id);
-        }
-    }
+    };
+    hyper::Response::from_parts(parts, BoxBody::new(counted))
 }
 
 /// 供数方服务排队片：连接移交，在同一通道上发排队请求，响应包计数体交回；
@@ -1076,10 +710,19 @@ impl http_body::Body for CountingBody {
                 Poll::Ready(Some(Ok(f)))
             }
             Poll::Ready(None) => {
-                // 片流完：记覆盖账（盖满当场收尸）；在途账随 restock 清零，连接归架待命。
+                // 片流完：记覆盖账（盖满=下载完成，当场收尸）；再看队列有没有
+                // 排队的片，有就原地续命服务（连接移交排队片）；没有才归架待命。
                 this.settle();
                 if let Some(ch) = this.ch.take() {
-                    picker::restock(&this.key, ch);
+                    match rack::dequeue(&this.key, ch.id) {
+                        Some(job) => {
+                            let key2 = this.key.clone();
+                            let log2 = this.log.clone();
+                            tokio::spawn(serve_queued(key2, ch, job, log2));
+                            // 不 restock：连接跟着排队片走了。
+                        }
+                        None => picker::restock(&this.key, ch),
+                    }
                 }
                 Poll::Ready(None)
             }
@@ -1110,78 +753,4 @@ impl Drop for CountingBody {
             }
         }
     }
-}
-
-/// 救援执行：存货秒领或快拨新通道，按已交付字节发续传 Range，对齐校验后交回。
-/// 救援通道失败即除名（try_spare 领的在架行若不除名会留 Busy 幽灵）。
-async fn rescue_run(
-    ctx: &RescueCtx,
-    delivered: u64,
-) -> Result<(picker::Channel, BoxBody), String> {
-    let mut rc = match picker::try_spare(&ctx.key) {
-        Some(ch) => ch,
-        None => legs::fast_leg(&ctx.chain_host, &ctx.chain_host, &ctx.log).await?,
-    };
-    let range_val = match continuation_range(ctx.range_start, delivered, ctx.range_end) {
-        Ok(v) => v,
-        Err(e) => {
-            picker::retire(&ctx.key, rc.id);
-            return Err(e);
-        }
-    };
-    let mut b = hyper::Request::builder().method(ctx.method.clone());
-    for (k, v) in &ctx.headers {
-        b = b.header(k, v);
-    }
-    let mut req = match b.body(protocol::empty_body()) {
-        Ok(r) => r,
-        Err(e) => {
-            picker::retire(&ctx.key, rc.id);
-            return Err(e.to_string());
-        }
-    };
-    req.headers_mut().remove("range");
-    let hv = match http::HeaderValue::from_str(&range_val) {
-        Ok(v) => v,
-        Err(e) => {
-            picker::retire(&ctx.key, rc.id);
-            return Err(e.to_string());
-        }
-    };
-    req.headers_mut().insert("range", hv);
-    let fut = wire::fetch_on_chan(&mut rc, &req, &ctx.key, &ctx.log);
-    let (resp, resolved) = match tokio::time::timeout(RESCUE_HEAD_BUDGET, fut).await {
-        Ok(Ok(v)) => v,
-        Ok(Err(fail)) => {
-            let id = rc.id;
-            let label = rc.label().to_string();
-            drop(rc);
-            picker::retire(&ctx.key, id); // 救援通道作废除名（不入架的行本就不存在，无害）
-            match fail {
-                LegFail::Kick(url) => {
-                    // 救援遇甩单：记账学真源（建成的入架待命），本次救援换腿重试。
-                    if let Some(new_ch) = note_kick_build(&ctx.key, &label, &url, &ctx.log).await {
-                        rack::register_channel(&ctx.key, new_ch);
-                    }
-                    return Err("救援通道甩单, 记账后换腿重试".to_string());
-                }
-                LegFail::Dead(e) => return Err(e),
-            }
-        }
-        Err(_) => {
-            let id = rc.id;
-            drop(rc);
-            picker::retire(&ctx.key, id); // 超时同样除名
-            return Err("救援续传请求超时".to_string());
-        }
-    };
-    if let Some(url) = resolved {
-        rc.resolved = Some(url);
-    }
-    if let Some(e) = content_range_mismatch(resp.headers(), ctx.range_start + delivered, ctx.range_end, ctx.total) {
-        picker::retire(&ctx.key, rc.id);
-        return Err(e);
-    }
-    let (_, body) = resp.into_parts();
-    Ok((rc, body))
 }

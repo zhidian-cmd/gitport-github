@@ -347,11 +347,6 @@ pub(crate) fn borrowed_count(key: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// 非阻塞取一条闲通道（救援用）：库存空 = None，绝不拨号。
-pub(crate) fn try_spare(key: &str) -> Option<Channel> {
-    take(key, 1).into_iter().next()
-}
-
 /// 排队：忙碌通道接下的片挂进户口队列。
 pub(crate) fn enqueue(key: &str, id: u64, job: SliceJob) -> bool {
     let mut g = rlock();
