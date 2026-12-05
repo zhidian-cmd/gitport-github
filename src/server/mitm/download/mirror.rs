@@ -119,18 +119,9 @@ pub(super) async fn mirror_do(
 pub(super) fn mirror_url(mirror: &str, orig_url: &str) -> String {
     let tpl = crate::settings::mirror_template(mirror);
     if tpl.is_empty() {
-        return format!("{mirror}/{}", url_for_suffix(orig_url));
+        return format!("{mirror}/{orig_url}");
     }
     fill_template(tpl, mirror, orig_url)
-}
-
-/// 拼到镜像路径后的原链接：带 query 先编码，否则签名参数被镜像吞成自己的 query 而 404。
-fn url_for_suffix(orig_url: &str) -> String {
-    if orig_url.contains('?') {
-        utf8_percent_encode(orig_url, UNRESERVED_SET).to_string()
-    } else {
-        orig_url.to_string()
-    }
 }
 
 /// {url_enc} 转义集：字母数字与 . - _ ~ 之外全转义(RFC 3986 unreserved)。
@@ -156,11 +147,10 @@ fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String {
     } else {
         String::new()
     };
-    // {url} 同口径：带 query 就编码（缘由见 url_for_suffix）。
-    let url_value = url_for_suffix(orig_url);
+    // {url} 一律裸拼原样（实测镜像吃带签名 query 的裸路径，编码形态反而全线 404）。
     let mut out = tpl
         .replace("{mirror}", mirror)
-        .replace("{url}", &url_value)
+        .replace("{url}", orig_url)
         .replace("{owner}", owner)
         .replace("{repo}", repo)
         .replace("{ref}", reference)
