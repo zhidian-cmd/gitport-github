@@ -1,5 +1,6 @@
 //! gh_defuse：GitHub 风控拦截页(403 restricted / 400 Whoa)本地嗅探与 IP 轮换化解。
-use super::{get_direct, PeekRaw, UpstreamInfo};
+use super::switchboard::get_direct;
+use super::{PeekRaw, UpstreamInfo};
 use crate::pool;
 use crate::server::protocol::BoxBody;
 use crate::util::{lock, LogFn};

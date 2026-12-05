@@ -181,6 +181,8 @@ fn codeload_alias_rewrites_host_keeps_path() {
 /// 复用失败：超时写明响应超时(Ns)，真断链才叫连接已断。
 #[test]
 fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
+    use crate::server::mitm::switchboard::reuse_failure_text;
+    use crate::server::upstream::ERR_BUDGET_TIMEOUT;
     assert_eq!(
         reuse_failure_text(ERR_BUDGET_TIMEOUT, Duration::from_secs(4)),
         "响应超时(4s) 放弃复用"
