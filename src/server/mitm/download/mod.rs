@@ -8,6 +8,7 @@ mod range;
 mod registry;
 mod speedman;
 mod wire;
+mod dispatch;
 pub(crate) mod merge;
 pub(crate) mod rack;
 
