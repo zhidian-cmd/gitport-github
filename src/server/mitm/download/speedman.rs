@@ -128,14 +128,6 @@ fn tick() {
             }
         }
     }
-    // ③ 防漏上限（同注册表清法）。
-    if g.track.len() >= 512 {
-        g.track.clear();
-    }
-    if g.chan.len() >= 1024 || g.source.len() >= 1024 {
-        g.chan.clear();
-        g.source.clear();
-    }
 }
 
 /// 查通道速度（架拼候选视图时转问）。

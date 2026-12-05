@@ -278,36 +278,18 @@ async fn drain_for_speed(body: &mut BoxBody, counter: &AtomicU64, log: &LogFn, l
     got
 }
 
-/// 甩单护栏：只跟 https、拒裸 IP（含十进制变体）、拒带端口、拒本机/内网域名。
-/// 通过返回归一 origin（https://域名），不合规返回 None。
+/// 跳转目标的 origin（scheme://host）：记来源户口、建腿用，不挑不拣。
 fn kick_origin(kick_url: &str) -> Option<String> {
-    let rest = kick_url.strip_prefix("https://")?;
+    let (scheme, rest) = kick_url.split_once("://")?;
     let host = rest.split('/').next()?;
-    // 带端口或 IPv6 字面量一律不跟（镜像恒 443；IPv6 多为内网形态）。
-    if host.contains(':') {
+    if host.is_empty() {
         return None;
     }
-    let h = host.to_lowercase();
-    // 裸 IP（点分/十进制变体全无字母）不跟。
-    if !h.is_empty() && h.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return None;
-    }
-    // 本机/内网域名不跟。
-    if h == "localhost"
-        || h.ends_with(".localhost")
-        || h.ends_with(".local")
-        || h.ends_with(".lan")
-        || h.ends_with(".internal")
-        || h.ends_with(".home.arpa")
-    {
-        return None;
-    }
-    Some(format!("https://{h}"))
+    Some(format!("{scheme}://{host}"))
 }
 
-/// 甩单处理：记账（甩单源出局 + 真源登记；已出局不回炉、已有通道不重复）。
-/// 真源缺通道时建一条交回，入架方式（待命/即开工）归调用方定；
-/// 护栏拒/建腿失败/无需建 = None。
+/// 甩单处理：甩单源出局 + 真源登记；真源缺通道时建一条交回，
+/// 入架方式（待命/即开工）归调用方定；提取不了 origin/建腿失败 = None。
 async fn note_kick_build(
     key: &str,
     kicked_source: &str,
@@ -316,13 +298,7 @@ async fn note_kick_build(
 ) -> Option<picker::Channel> {
     (log)(&format!("[下载门] 甩单记账: {kicked_source} -> {kick_url}"));
     rack::mark_kicked(key, kicked_source);
-    let Some(origin) = kick_origin(kick_url) else {
-        (log)(&format!("[下载门] 甩单目标 {kick_url} 不合规(非 https/裸 IP/内网), 不跟"));
-        return None;
-    };
-    if rack::source_kicked(key, &origin) {
-        return None; // 甩单环：真源也出过局，不再回炉
-    }
+    let origin = kick_origin(kick_url)?;
     rack::note_jump_source(key, &origin);
     if rack::has_source_chan(key, &origin) {
         return None; // 真源已有通道，记账即止

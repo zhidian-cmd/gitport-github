@@ -414,14 +414,15 @@ pub(crate) fn source_kicked(key: &str, source: &str) -> bool {
         .is_some_and(|h| h.kicked)
 }
 
-/// 甩单学到的真源：登记来源户口（已有/已出局都不动）。
+/// 甩单学到的真源：登记来源户口（已有就不动）。
 pub(crate) fn note_jump_source(key: &str, source: &str) {
     let mut g = rlock();
-    let b = g.buckets.entry(key.to_string()).or_default();
-    if b.heads.get(source).is_some_and(|h| h.kicked) {
-        return; // 甩单环（A 甩 B、B 甩回 A）：已出局的不再回炉
-    }
-    b.heads.entry(source.to_string()).or_default();
+    g.buckets
+        .entry(key.to_string())
+        .or_default()
+        .heads
+        .entry(source.to_string())
+        .or_default();
 }
 
 /// 该来源名下是否已有通道（甩单接手时避免重复建腿）。

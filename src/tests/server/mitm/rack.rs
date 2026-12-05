@@ -215,7 +215,7 @@ fn unified_account_mirror_in_and_out() {
 }
 
 /// 甩单出局：标记后新建虚拟位消失（这个资产永不再选它）；
-/// 甩单环（真源也出过局）不再回炉；真源登记后新建位出现。
+/// 真源登记后新建位出现。
 #[test]
 fn kicked_source_never_selected_again() {
     let key = uniq("kick");
@@ -226,15 +226,6 @@ fn kicked_source_never_selected_again() {
     assert!(
         candidates(&key, &["mirror-A"]).is_empty(),
         "出局源不再生成新建位（永不再选）"
-    );
-
-    // 甩单环：真源 mirror-B 也出过局后，甩单记账不得让它回炉。
-    mark_kicked(&key, "mirror-B");
-    note_jump_source(&key, "mirror-B");
-    assert!(source_kicked(&key, "mirror-B"), "出局的真源不回炉");
-    assert!(
-        candidates(&key, &["mirror-B"]).is_empty(),
-        "回炉失败的真源照样不参赛"
     );
 
     // 正常真源：登记即有户口，没通道时新建位照常生成。
