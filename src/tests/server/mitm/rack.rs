@@ -213,3 +213,49 @@ fn unified_account_mirror_in_and_out() {
     restock(&key, taken.into_iter().next().unwrap());
     assert_eq!(borrowed_count(&key), 0, "收工回空闲");
 }
+
+/// 甩单出局：标记后新建虚拟位消失（这个资产永不再选它）；
+/// 甩单环（真源也出过局）不再回炉；真源登记后新建位出现。
+#[test]
+fn kicked_source_never_selected_again() {
+    let key = uniq("kick");
+    assert!(!candidates(&key, &["mirror-A"]).is_empty(), "正常来源有新建位");
+
+    mark_kicked(&key, "mirror-A");
+    assert!(source_kicked(&key, "mirror-A"), "出局标记生效");
+    assert!(
+        candidates(&key, &["mirror-A"]).is_empty(),
+        "出局源不再生成新建位（永不再选）"
+    );
+
+    // 甩单环：真源 mirror-B 也出过局后，甩单记账不得让它回炉。
+    mark_kicked(&key, "mirror-B");
+    note_jump_source(&key, "mirror-B");
+    assert!(source_kicked(&key, "mirror-B"), "出局的真源不回炉");
+    assert!(
+        candidates(&key, &["mirror-B"]).is_empty(),
+        "回炉失败的真源照样不参赛"
+    );
+
+    // 正常真源：登记即有户口，没通道时新建位照常生成。
+    note_jump_source(&key, "mirror-C");
+    assert!(!source_kicked(&key, "mirror-C"));
+    assert!(!candidates(&key, &["mirror-C"]).is_empty(), "真源登记后参赛");
+    assert!(!has_source_chan(&key, "mirror-C"), "登记不等于有通道");
+}
+
+/// 会话收尸：evict 整桶除名（Idle 行连接断），has_busy 只看供数中的行。
+#[test]
+fn evict_clears_bucket_and_busy_check() {
+    let key = uniq("evict");
+    let m = fake_chan("m", Some("mirror-A"));
+    stock_put(&key, vec![m]);
+    assert!(!has_busy(&key), "全空闲不算供数中");
+    let pkg = take(&key, 1).pop().unwrap();
+    assert!(has_busy(&key), "开工即供数中");
+
+    evict(&key);
+    assert!(candidates(&key, &["mirror-A"]).len() == 1, "整桶除名后只剩新建位");
+    assert!(!has_busy(&key), "桶没了自然无供数");
+    drop(pkg);
+}
