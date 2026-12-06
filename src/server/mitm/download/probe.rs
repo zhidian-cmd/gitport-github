@@ -92,7 +92,11 @@ pub async fn probe_all(
         let handle = tokio::spawn(async move {
             let mut ch = match open_source(&dial_host, &log).await {
                 Ok(c) => c,
-                Err(_) => return,
+                // 建连失败也要回执，否则主流程收不满 n 条死等。
+                Err(_) => {
+                    let _ = open_tx.send((host.clone(), String::new(), 0)).await;
+                    return;
+                }
             };
             let _ = open_tx.send((host.clone(), ch.ip.clone(), ch.dial_ms)).await;
             let req = match probe_req(&dial_host, &murl) {
@@ -149,11 +153,17 @@ pub async fn probe_all(
     drop(head_tx);
     drop(open_tx);
 
-    // 先收所有"建连成功"报告。
+    // 先收所有"建连回执"（失败的 ip 为空，过滤掉）。
     let mut opens: Vec<(String, String, u64)> = Vec::new();
-    while opens.len() < n {
+    let mut got = 0usize;
+    while got < n {
         match open_rx.recv().await {
-            Some(o) => opens.push(o),
+            Some((host, ip, ms)) => {
+                got += 1;
+                if !ip.is_empty() {
+                    opens.push((host, ip, ms));
+                }
+            }
             None => break,
         }
     }
@@ -171,13 +181,20 @@ pub async fn probe_all(
             handle.abort();
         }
     }
-    // 等赢家读满 16KB。
-    let (head_host, head, total) = tokio::time::timeout(FILL_BUDGET, head_rx.recv())
-        .await
-        .map_err(|_| "赢家读满 16KB 超时".to_string())?
-        .ok_or_else(|| "赢家没交出 16KB".to_string())?;
-    if head_host != win_host {
-        return Err(format!("赢家不一致: {win_host} vs {head_host}"));
+    // 等赢家读满 16KB：其他通道可能抢先发了 head，只认赢家那条。
+    let (head, total) = tokio::time::timeout(FILL_BUDGET, async {
+        loop {
+            match head_rx.recv().await {
+                Some((h, b, t)) if h == win_host => break (b, t),
+                Some(_) => continue,
+                None => break (Bytes::new(), 0),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "赢家读满 16KB 超时".to_string())?;
+    if head.is_empty() {
+        return Err(format!("赢家 {win_host} 没交出 16KB"));
     }
     for (_, handle) in handles.iter() {
         handle.abort();

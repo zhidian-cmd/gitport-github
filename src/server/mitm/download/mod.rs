@@ -98,6 +98,76 @@ fn mirror_url(mirror: &str, template: &str, orig_url: &str) -> String {
     }
 }
 
+/// 301/302/307 相对 Location 解析成绝对 URL。
+fn resolve_location(base: &str, loc: &str) -> String {
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return loc.to_string();
+    }
+    if let Some(scheme_at) = base.find("://") {
+        let scheme = &base[..scheme_at];
+        let rest = &base[scheme_at + 3..];
+        let host_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..host_end];
+        if loc.starts_with('/') {
+            return format!("{scheme}://{authority}{loc}");
+        }
+        let base_path = if host_end < rest.len() {
+            &rest[host_end..]
+        } else {
+            "/"
+        };
+        let dir = base_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        return format!("{scheme}://{authority}{dir}/{loc}");
+    }
+    loc.to_string()
+}
+
+/// 直连地址先跟跳一次到最终地址（github.com release 会 302 到 release-assets，
+/// 通道若死守 github.com 只会拿到 302）。镜像若也 3xx 则视为该来源不可用，不在这里处理。
+async fn resolve_final(url: &str, log: &LogFn) -> String {
+    let mut cur = url.to_string();
+    for _ in 0..6 {
+        let host = host_of(&cur);
+        let opened = if let Some(ips) = h1_channel::candidate_ips(&host) {
+            match ips.first() {
+                Some(ip) => h1_channel::open_at(ip, log).await,
+                None => return cur,
+            }
+        } else {
+            h1_channel::open_by_name(&host, log).await
+        };
+        let Ok(mut ch) = opened else { return cur };
+        let Ok(uri) = cur.parse::<http::Uri>() else {
+            return cur;
+        };
+        let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        let req = match hyper::Request::builder()
+            .method(http::Method::GET)
+            .uri(pq)
+            .header(http::header::HOST, &host)
+            .header(http::header::USER_AGENT, BROWSER_UA)
+            .header(http::header::RANGE, "bytes=0-0")
+            .body(crate::server::protocol::empty_body())
+        {
+            Ok(r) => r,
+            Err(_) => return cur,
+        };
+        let Ok(resp) = ch.send(req, HEAD_BUDGET).await else {
+            return cur;
+        };
+        if resp.status().is_redirection() {
+            if let Some(loc) = resp.headers().get(http::header::LOCATION) {
+                if let Ok(loc) = loc.to_str() {
+                    cur = resolve_location(&cur, loc);
+                    continue;
+                }
+            }
+        }
+        return cur;
+    }
+    cur
+}
+
 /// 从 URL 取 host。
 fn host_of(url: &str) -> String {
     url.split_once("://")
@@ -208,7 +278,12 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         .filter(|w| w.on && !w.invalid)
         .map(|w| (host_of(&w.url), mirror_url(&w.url, &w.template, url)))
         .collect();
-    mirrors.push(("直连".to_string(), url.to_string()));
+    // 直连先跟跳到最终地址（github.com release → release-assets），否则直连只会拿到 302。
+    let direct_url = resolve_final(url, log).await;
+    if direct_url != url {
+        (log)(&format!("[下载器] 直连跟跳: {} -> {}", host_of(url), host_of(&direct_url)));
+    }
+    mirrors.push(("直连".to_string(), direct_url));
     let probes = probe::probe_all(mirrors, log).await?;
     let win = probes
         .iter()
@@ -348,21 +423,23 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                 if done >= total && chans.iter().all(|c| !c.busy) {
                     break;
                 }
-                // 四种切法试算，选总 ect 最小的（日志留档）。
-                let pending_bytes: u64 = pending.iter().map(|c| c.len()).sum();
-                if pending_bytes > 0 {
-                    let snaps: Vec<Snap> = chans.iter().filter(|c| !c.dead).map(|c| c.snap()).collect();
-                    if !snaps.is_empty() {
-                        let (st, secs, _) = schedule::best_strategy(&snaps, pending_bytes);
-                        (log)(&format!(
-                            "[下载器] 切法试算: {st:?} 预计 {secs:.1}s, 待派 {} 片",
-                            pending.len()
-                        ));
-                    }
+                // 剩余字节 = 待派 + 在跑未下部分。
+                let remaining_bytes = remaining_total(&chans, &pending);
+                if remaining_bytes > 0 {
+                    let snaps: Vec<Snap> =
+                        chans.iter().filter(|c| !c.dead).map(|c| c.snap()).collect();
+                    let gect = schedule::global_ect(&snaps, remaining_bytes);
+                    (log)(&format!(
+                        "[下载器] 全局 ect {gect:.1}s, 剩余 {remaining_bytes}B, 待派 {} 片, 活通道 {}",
+                        pending.len(),
+                        snaps.len()
+                    ));
                 }
-                // ect 体检：切掉慢于最小 ect + 1s 的在跑通道。
+                // ① ect 体检：切掉慢于最小 ect + 1s 的在跑通道。
                 cut_slow(&mut chans, &mut pending, log);
-                // 派片（无可用通道则补拨一条）。
+                // ② 试建最能拉低全局 ect 的新通道（划算才建）。
+                try_build_best(&mut chans, &mut pending, &tx, log);
+                // ③ 派片。
                 dispatch(&mut chans, &mut pending, &tx, log);
                 // 全灭检测：还有片没派完但一条活通道都没有 → 计次，超限失败（防死循环）。
                 if !pending.is_empty()
@@ -408,6 +485,115 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
 /// 扫缓存目录，返回所有 .part 长度之和。
 fn scan_done() -> u64 {
     cache::existing_parts().iter().map(|(_, l)| *l).sum()
+}
+
+/// 剩余字节 = 待派片 + 在跑通道未下完的部分。
+fn remaining_total(chans: &[Chan], pending: &VecDeque<Chunk>) -> u64 {
+    let p: u64 = pending.iter().map(|c| c.len()).sum();
+    let r: u64 = chans
+        .iter()
+        .filter(|c| !c.dead)
+        .map(|c| {
+            c.running
+                .map(|ch| {
+                    let in_chunk = c.sent.load(Ordering::Relaxed).saturating_sub(c.chunk_base_sent);
+                    ch.len().saturating_sub(in_chunk)
+                })
+                .unwrap_or(0)
+        })
+        .sum();
+    p + r
+}
+
+/// 预计某条通道的速度：优先自己历史速度，其次同来源活通道均速，再次全局均速。
+fn est_speed(chans: &[Chan], i: usize) -> f64 {
+    if chans[i].speed > 0.0 {
+        return chans[i].speed;
+    }
+    let label = chans[i].label.clone();
+    let same: Vec<f64> = chans
+        .iter()
+        .filter(|c| !c.dead && c.label == label)
+        .map(|c| c.speed)
+        .filter(|s| *s > 0.0)
+        .collect();
+    if !same.is_empty() {
+        return same.iter().sum::<f64>() / same.len() as f64;
+    }
+    let all: Vec<f64> = chans
+        .iter()
+        .filter(|c| !c.dead)
+        .map(|c| c.speed)
+        .filter(|s| *s > 0.0)
+        .collect();
+    if all.is_empty() {
+        1.0
+    } else {
+        all.iter().sum::<f64>() / all.len() as f64
+    }
+}
+
+/// 试建一条新通道：遍历死通道候选，算"建它后全局 ect"，选降得最多且低于当前的建。
+fn try_build_best(
+    chans: &mut Vec<Chan>,
+    pending: &mut VecDeque<Chunk>,
+    tx: &mpsc::Sender<Msg>,
+    log: &LogFn,
+) -> bool {
+    let remaining = remaining_total(chans, pending);
+    if remaining == 0 {
+        return false;
+    }
+    let alive: Vec<Snap> = chans.iter().filter(|c| !c.dead).map(|c| c.snap()).collect();
+    let cur = schedule::global_ect(&alive, remaining);
+    let mut best: Option<(usize, f64)> = None;
+    for i in (0..chans.len()).filter(|&k| chans[k].dead && chans[k].handle.is_none()) {
+        let speed = est_speed(chans, i);
+        let ect = schedule::global_ect_with_new(
+            &alive,
+            remaining,
+            speed,
+            chans[i].dial_ms,
+            chans[i].ramp_ms,
+        );
+        if ect < cur && best.map(|(_, b)| ect < b).unwrap_or(true) {
+            best = Some((i, ect));
+        }
+    }
+    match best {
+        Some((i, ect)) => {
+            (log)(&format!(
+                "[下载器] 试建 {} 能让全局 ect {cur:.1}s → {ect:.1}s, 建",
+                chans[i].label
+            ));
+            do_revive(chans, i, tx, log);
+            true
+        }
+        None => false,
+    }
+}
+
+/// 实际复活某条死通道：用记忆的 ip 重开，通道号不变。
+fn do_revive(chans: &mut Vec<Chan>, i: usize, tx: &mpsc::Sender<Msg>, log: &LogFn) {
+    let c = &mut chans[i];
+    let (ctx, crx) = mpsc::channel::<Chunk>(8);
+    let id = c.id;
+    let dial_host = c.dial_host.clone();
+    let url = c.url.clone();
+    let ip = c.ip.clone();
+    let sent = c.sent.clone();
+    let tx2 = tx.clone();
+    let log2 = log.clone();
+    let label = c.label.clone();
+    let handle = tokio::spawn(async move {
+        worker(id, dial_host, url, ip, crx, tx2, sent, log2).await;
+    });
+    c.tx = Some(ctx);
+    c.handle = Some(handle);
+    c.dead = false;
+    c.busy = false;
+    c.chunk_base_sent = c.sent.load(Ordering::Relaxed);
+    (log)(&format!("[下载器] 补拨通道 {label} (ip {})", c.ip));
 }
 
 /// ect 体检：在跑的通道按「剩余未下 / 速度」算 ect，切掉大于最小 ect + 1s 的，至少留一条。
@@ -480,18 +666,18 @@ fn dispatch(
         let i = match best {
             Some((i, _)) => i,
             None => {
-                // 没有空闲活通道：补拨划算才补（ect_new 小于等现有最快通道的时间）。
-                if revive_if_worth(chans, &chunk, tx, log) {
-                    pending.push_front(chunk);
-                    let again = (0..chans.len())
-                        .find(|&i| !chans[i].busy && !chans[i].dead && chans[i].tx.is_some());
-                    match again {
-                        Some(i) => i,
-                        None => break,
-                    }
-                } else {
+                // 没有空闲活通道：补拨一条死通道（没别的选择，直接补）。
+                let Some(i) = chans.iter().position(|c| c.dead && c.handle.is_none()) else {
                     pending.push_front(chunk);
                     break;
+                };
+                do_revive(chans, i, tx, log);
+                pending.push_front(chunk);
+                match (0..chans.len())
+                    .find(|&k| !chans[k].busy && !chans[k].dead && chans[k].tx.is_some())
+                {
+                    Some(i) => i,
+                    None => break,
                 }
             }
         };
@@ -509,60 +695,6 @@ fn dispatch(
             break;
         }
     }
-}
-
-/// 补拨判断：没活通道必补；有活通道则比 ect_new 与等现有最快通道的时间，划算才补。
-fn revive_if_worth(
-    chans: &mut Vec<Chan>,
-    chunk: &Chunk,
-    tx: &mpsc::Sender<Msg>,
-    log: &LogFn,
-) -> bool {
-    let Some(i) = chans.iter().position(|c| c.dead && c.handle.is_none()) else {
-        return false;
-    };
-    let alive: Vec<usize> = (0..chans.len()).filter(|&k| !chans[k].dead).collect();
-    let fastest = alive
-        .iter()
-        .map(|&k| schedule::current_ect(&chans[k].snap()))
-        .fold(f64::MAX, f64::min);
-    let avg = if alive.is_empty() {
-        1.0
-    } else {
-        alive
-            .iter()
-            .map(|&k| chans[k].speed.max(1.0))
-            .sum::<f64>()
-            / alive.len() as f64
-    };
-    let new_ect = schedule::ect_new(avg, chans[i].ramp_ms, chans[i].dial_ms, chunk.len());
-    (log)(&format!(
-        "[下载器] 补拨评估 {}: 新 ect {new_ect:.1}s vs 等最快 {fastest:.1}s",
-        chans[i].label
-    ));
-    if !alive.is_empty() && new_ect >= fastest {
-        return false;
-    }
-    let c = &mut chans[i];
-    let (ctx, crx) = mpsc::channel::<Chunk>(8);
-    let id = c.id;
-    let dial_host = c.dial_host.clone();
-    let url = c.url.clone();
-    let ip = c.ip.clone();
-    let sent = c.sent.clone();
-    let tx2 = tx.clone();
-    let log2 = log.clone();
-    let label = c.label.clone();
-    let handle = tokio::spawn(async move {
-        worker(id, dial_host, url, ip, crx, tx2, sent, log2).await;
-    });
-    c.tx = Some(ctx);
-    c.handle = Some(handle);
-    c.dead = false;
-    c.busy = false;
-    c.chunk_base_sent = c.sent.load(Ordering::Relaxed);
-    (log)(&format!("[下载器] 补拨通道 {label} (ip {})", c.ip));
-    true
 }
 
 /// 通道任务：常驻，循环领片 → 下载写盘 → 回报。
