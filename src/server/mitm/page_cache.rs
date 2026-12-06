@@ -163,8 +163,7 @@ pub(super) fn cache_take<B>(
     if !is_home_path(req.uri().path()) {
         return None; // 首页以外无磁盘骨架
     }
-    let variant = keep_lookup_variant(req.uri().path(), accept);
-    let key = live_cache_key(req.uri(), host, variant);
+    let key = live_cache_key(req.uri(), host, "-html");
     let ((status, hdrs, body), swr_expired) = match load_disk_entry_reason(&key) {
             Ok(v) => v,
             Err(reason) => {
@@ -624,30 +623,6 @@ fn session_fingerprint(cookies: Option<&str>) -> String {
 /// 拒存日志用：键去掉 "GET host" 前缀，露出路径+查询。
 fn dbg_path(key: &str) -> &str {
     key.split_once(' ').map(|(_, rest)| rest).unwrap_or(key)
-}
-
-/// 搜索页内容分钥匙：存侧按 Content-Type、取侧按 Accept 预测。
-fn search_variant(accept: Option<&str>) -> &'static str {
-    let wants_json = accept
-        .map(|a| {
-            let a = a.to_ascii_lowercase();
-            a.contains("application/json") && !a.contains("text/html")
-        })
-        .unwrap_or(false);
-    if wants_json {
-        "-json"
-    } else {
-        "-html"
-    }
-}
-
-/// 取侧骨架变体：首页恒 "-html"，搜索页按 Accept 预测。
-fn keep_lookup_variant(path: &str, accept: Option<&str>) -> &'static str {
-    if is_search_page(path) {
-        search_variant(accept)
-    } else {
-        "-html"
-    }
 }
 
 /// keep 骨架键 = 方法 + host + 路径查询 + 变体；编码不分桶，回放按客户端解压能力适配。

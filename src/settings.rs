@@ -1494,19 +1494,6 @@ pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<String>, String
     Ok(result)
 }
 
-/// 镜像用法模板：查不到/未探测为空（用前缀拼接）。
-pub fn mirror_template(url: &str) -> String {
-    let u = url.trim().trim_end_matches('/');
-    state()
-        .worker_mirrors
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|w| w.url == u)
-        .map(|w| w.template.clone())
-        .unwrap_or_default()
-}
-
 /// 写入单条镜像的用法模板（探测命中时调用）并落盘。
 pub fn set_mirror_template(url: &str, template: String) {
     update_mirror(url, |w| {

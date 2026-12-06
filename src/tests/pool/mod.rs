@@ -18,11 +18,6 @@ fn tmpdir() -> PathBuf {
     d
 }
 
-/// 生产路径：settings 只存注册表；download 建链直查，无需推送。
-fn apply_worker_mirrors(list: Vec<crate::settings::WorkerMirror>) -> Result<(), String> {
-    crate::settings::set_worker_mirrors(list).map(|_| ())
-}
-
 /// 当前路由键下的候选 IP 序列（便捷断言用）。
 fn target_ips(host: &str) -> Vec<String> {
     route::dial_targets(host)

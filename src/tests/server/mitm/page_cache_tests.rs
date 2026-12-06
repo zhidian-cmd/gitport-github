@@ -844,22 +844,12 @@ fn xhr_body_types_cover_json_family_and_ndjson() {
     }
 }
 
-/// 首页骨架取存两侧键须一致。
+/// 首页骨架键形状：取侧恒 "-html"，与落盘变体一致才命中。
 #[test]
 fn home_keep_lookup_variant_matches_store() {
     let uri: http::Uri = "https://github.com/".parse().unwrap();
-    let lookup = live_cache_key(&uri, "github.com", keep_lookup_variant("/", None));
-    let store = live_cache_key(&uri, "github.com", "-html");
-    assert_eq!(lookup, store, "首页取侧键必须与存侧键一致，否则骨架永不命中");
-    // 搜索页按 Accept 预测保持不变
-    assert_eq!(
-        keep_lookup_variant("/search", Some("text/html,application/json")),
-        "-html"
-    );
-    assert_eq!(
-        keep_lookup_variant("/search", Some("application/json")),
-        "-json"
-    );
+    let key = live_cache_key(&uri, "github.com", "-html");
+    assert!(key.contains("-html-k"), "首页骨架键须带 -html 变体: {key}");
 }
 
 /// 回放适配（单条目键配套）：浏览器声明 gzip → 压缩体原样回放；
@@ -1021,26 +1011,3 @@ fn xhr_cache_evicts_oldest_at_cap() {
     page_cache_clear();
 }
 
-// ---------- v7 资产库 ----------
-
-/// 日志捕获：断言 [资产] 行。
-fn log_capture() -> (LogFn, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    let cap = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = cap.clone();
-    (
-        std::sync::Arc::new(move |s: &str| {
-            sink.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(s.to_string());
-        }),
-        cap,
-    )
-}
-
-fn get_req(uri: &str) -> hyper::Request<BoxBody> {
-    hyper::Request::builder()
-        .method(hyper::Method::GET)
-        .uri(uri)
-        .body(protocol::empty_body())
-        .unwrap()
-}

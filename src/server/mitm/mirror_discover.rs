@@ -13,7 +13,8 @@ const UNRESERVED_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 /// 填模板：把原链接拆段（scheme://host/seg0/seg1/seg2/rest…）逐占位符替换。
-fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String {
+/// 下载器也用这份（含 {url_enc}），与用法探测同一实现，避免两处漂移。
+pub(crate) fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String {
     let after_scheme = orig_url
         .split_once("://")
         .map(|(_, r)| r)

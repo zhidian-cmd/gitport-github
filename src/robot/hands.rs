@@ -381,66 +381,6 @@ pub async fn dial_tls_simple_budget(
     tls_handshake(ssl, tcp, "镜像 ", tls_ms).await
 }
 
-/// 带 SNI 的 h1.1 拨号原语（镜像/表外腿共用）：SNI=host、ALPN 只报 http/1.1、不验证书、票据复用。
-pub async fn dial_h1_named(host: &str, tcp_ms: u64, tls_ms: u64) -> std::io::Result<BoringTls> {
-    let mut ssl = client_ssl()?;
-    ssl.set_hostname(host)
-        .map_err(|e| io_err(format!("SNI 设置失败: {e}")))?;
-    ssl.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
-    apply_cached_session(&mut ssl, host);
-    let addrs = resolve(host, 443).await?;
-    let tcp = tokio::time::timeout(
-        Duration::from_millis(tcp_ms),
-        TcpStream::connect(&addrs[..]),
-    )
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "镜像拨号超时"))??;
-    let _ = tcp.set_nodelay(true);
-    let tls = tls_handshake(ssl, tcp, "镜像 ", tls_ms).await?;
-    // 快速失败：服务器不守约选了别的协议（报价 h1.1 只可能回它或空）。
-    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-    if !proto.is_empty() && proto != b"http/1.1" {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!("上游未协商出 http/1.1(得到 {:?})", String::from_utf8_lossy(proto)),
-        ));
-    }
-    Ok(tls)
-}
-
-/// 按 IP 拨 + SNI 指定域名（镜像解析缓存专用）：SNI=sni、ALPN http/1.1、不验证书；解析归调用方。
-pub async fn dial_h1_at_ip(
-    ip: &str,
-    sni: &str,
-    tcp_ms: u64,
-    tls_ms: u64,
-) -> std::io::Result<BoringTls> {
-    let mut ssl = client_ssl()?;
-    ssl.set_hostname(sni)
-        .map_err(|e| io_err(format!("SNI 设置失败: {e}")))?;
-    ssl.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
-    apply_cached_session(&mut ssl, sni);
-    let addr = format!("{ip}:{}", dial_port());
-    let tcp = tokio::time::timeout(
-        Duration::from_millis(tcp_ms),
-        TcpStream::connect(&addr),
-    )
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "按 IP 拨号超时"))??;
-    let _ = tcp.set_nodelay(true);
-    let tls = tls_handshake(ssl, tcp, "镜像 ", tls_ms).await?;
-    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-    if !proto.is_empty() && proto != b"http/1.1" {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!("上游未协商出 http/1.1(得到 {:?})", String::from_utf8_lossy(proto)),
-        ));
-    }
-    Ok(tls)
-}
-
 // ---------- 公共拨号簿记：游标 / 死亡退避 / 拨号认领 / 候选表 ----------
 // h2 机器人与 h1.1 通道架共用同一份状态：一台 IP 死了大家都看得见。
 

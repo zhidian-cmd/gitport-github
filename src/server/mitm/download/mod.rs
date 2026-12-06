@@ -89,32 +89,17 @@ fn set_status(f: impl FnOnce(&mut DownloadStatus)) {
     f(&mut g);
 }
 
-/// URL 拼镜像：按注册表模板填占位符；无模板走前缀裸拼。
+/// URL 拼镜像：无模板走前缀裸拼；有模板共用用法探测的 fill_template（含 {url_enc}）。
 fn mirror_url(mirror: &str, template: &str, orig_url: &str) -> String {
     if template.is_empty() {
-        return format!("{mirror}/{orig_url}");
-    }
-    let after_scheme = orig_url
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(orig_url);
-    let (_, path) = after_scheme.split_once('/').unwrap_or((after_scheme, ""));
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let owner = segs.first().copied().unwrap_or("");
-    let repo = segs.get(1).copied().unwrap_or("");
-    let reference = segs.get(2).copied().unwrap_or("");
-    let path_rest = if segs.len() > 3 {
-        segs[3..].join("/")
+        format!("{mirror}/{orig_url}")
     } else {
-        String::new()
-    };
-    template
-        .replace("{mirror}", mirror)
-        .replace("{url}", orig_url)
-        .replace("{owner}", owner)
-        .replace("{repo}", repo)
-        .replace("{ref}", reference)
-        .replace("{path}", &path_rest)
+        crate::server::mitm::mirror_discover::fill_template(
+            template.to_string(),
+            mirror,
+            orig_url,
+        )
+    }
 }
 
 /// 301/302 相对 Location 解析成绝对 URL。
@@ -183,7 +168,7 @@ async fn fetch_range(
             r.map(|b| crate::server::protocol::BoxBody::new(b.map_err(std::io::Error::other)))
         } else {
             // 受管域：路由表 h2 通道。
-            let host = url_host(&cur);
+            let host = host_of(&cur);
             let (up, _) = crate::pool::get_or_build(&host, log)
                 .await
                 .map_err(|e| format!("要通道失败: {e}"))?;
@@ -219,16 +204,6 @@ async fn fetch_range(
         return Ok((body, total));
     }
     Err("跟跳超过上限".to_string())
-}
-
-fn url_host(url: &str) -> String {
-    url.split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or(url)
-        .to_string()
 }
 
 /// 通道任务与主控之间的消息。
