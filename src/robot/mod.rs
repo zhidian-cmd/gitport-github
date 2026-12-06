@@ -2,6 +2,7 @@
 //! 只管"造"，交付进池子收录；不查池、不分配。IP 测速（probe）也在此：借手拨号量延迟，回写登记处。
 
 pub mod hands;
+pub mod h1_channel;
 pub mod keys;
 pub mod probe;
 

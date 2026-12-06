@@ -10,7 +10,7 @@
 pub(crate) mod merge;
 
 use crate::server::protocol::empty_body;
-use crate::server::upstream::{self, BROWSER_UA};
+use crate::server::upstream::BROWSER_UA;
 use crate::util::LogFn;
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -135,22 +135,21 @@ fn chunk_end(i: usize, chunk: u64, total: u64) -> u64 {
 }
 
 /// 发一个带 Range 的 GET，跟跳（最多 6 跳），返回 (数据, 总大小)。
-/// via_pool=true 走路由表 h2 通道（github.com/release-assets 等受管域，系统 DNS 直连不通）；
-/// via_pool=false 走镜像客户端（镜像域名不在路由表）。
+/// 每次请求开一条独占 h1.1 通道（ALPN 只报 http/1.1），跑完即弃。
 async fn fetch_range(
     url: String,
     start: u64,
     end: u64,
-    via_pool: bool,
     log: &LogFn,
 ) -> Result<(Bytes, u64), String> {
-    let client = if via_pool {
-        None
-    } else {
-        Some(upstream::mirror_client(log))
-    };
     let mut cur = url;
     for _ in 0..MAX_REDIRECTS {
+        let host = host_of(&cur);
+        let mut ch = crate::robot::h1_channel::open(&host, log).await?;
+        (log)(&format!(
+            "[h1通道] {host} 片 {start}-{end} 建连 {}ms ({})",
+            ch.dial_ms, ch.ip
+        ));
         let req = hyper::Request::builder()
             .method(http::Method::GET)
             .uri(&cur)
@@ -158,31 +157,20 @@ async fn fetch_range(
             .header(http::header::RANGE, format!("bytes={start}-{end}"))
             .body(empty_body())
             .map_err(|e| format!("请求构造失败: {e}"))?;
-        let resp = if let Some(c) = client {
-            // 镜像域名：mirror_client 直连，体统一包成 BoxBody。
-            let r = match tokio::time::timeout(HEAD_BUDGET, c.request(req)).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => return Err(format!("镜像请求失败: {e}")),
-                Err(_) => return Err("镜像响应头预算超时".to_string()),
-            };
-            r.map(|b| crate::server::protocol::BoxBody::new(b.map_err(std::io::Error::other)))
-        } else {
-            // 受管域：路由表 h2 通道。
-            let host = host_of(&cur);
-            let (up, _) = crate::pool::get_or_build(&host, log)
-                .await
-                .map_err(|e| format!("要通道失败: {e}"))?;
-            match tokio::time::timeout(HEAD_BUDGET, upstream::h2_send(&up, &req, &None::<Bytes>)).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => return Err(format!("直连请求失败: {e}")),
-                Err(_) => return Err("直连响应头预算超时".to_string()),
-            }
-        };
+        ch.send
+            .ready()
+            .await
+            .map_err(|e| format!("h1 通道不可用: {e}"))?;
+        let resp = tokio::time::timeout(HEAD_BUDGET, ch.send.send_request(req))
+            .await
+            .map_err(|_| "h1 响应头预算超时".to_string())?
+            .map_err(|e| format!("h1 请求失败: {e}"))?;
         let status = resp.status();
         if status.is_redirection() {
             if let Some(loc) = resp.headers().get(http::header::LOCATION) {
                 let loc = loc.to_str().map_err(|e| format!("跳转地址非法: {e}"))?;
                 cur = resolve_location(&cur, loc);
+                drop(ch); // 跳转前的通道用完即弃，下一跳开新通道
                 continue;
             }
         }
@@ -260,7 +248,7 @@ pub fn start(url: String, path: String, log: LogFn) -> Result<(), String> {
 
 async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     // ① 探测：16KB 小片走直连（原 URL），拿总大小；这片留作文件开头。
-    let (head, total) = fetch_range(url.to_string(), 0, PROBE_LEN - 1, true, log).await?;
+    let (head, total) = fetch_range(url.to_string(), 0, PROBE_LEN - 1, log).await?;
     if head.len() as u64 != PROBE_LEN {
         return Err(format!("探测片只收到 {}B, 期望 {PROBE_LEN}B", head.len()));
     }
@@ -371,8 +359,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                 };
                 let s = chunk_start(i, chunk);
                 let e = chunk_end(i, chunk, total);
-                let via_pool = me + 1 == n; // 最后一条是直连（受管域走路由表通道）
-                match fetch_range(base.clone(), s, e - 1, via_pool, &log).await {
+                match fetch_range(base.clone(), s, e - 1, &log).await {
                     Ok((data, _)) => {
                         let len = data.len() as u64;
                         {
