@@ -31,6 +31,10 @@ const TICK: Duration = Duration::from_millis(1500);
 const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// 慢通道切除阈值：ect 大于最小 ect 这么多秒就切。
 const CUT_MARGIN_SECS: f64 = 1.0;
+/// 只剩一条在跑时，它的 ect 超过这么多秒且有 idle 能接管，就切掉重派。
+const TAKE_OVER_SECS: f64 = 30.0;
+/// 长时间（这么多轮 × 1.5s）一个字节都没进展就判失败，防死循环。
+const NO_PROGRESS_ROUNDS: u32 = 40;
 
 /// 单个通道的对外状态。
 #[derive(Clone, Serialize)]
@@ -204,6 +208,8 @@ struct Chan {
     dial_host: String,
     url: String,
     ip: String,
+    /// 这条通道被切/失败过几次（补拨时优先选失败少的来源，避免反复拨回坏来源）。
+    fail_count: u32,
     dial_ms: u64,
     ramp_ms: u64,
     /// 累计已传字节（worker 实时累加，主循环读）。
@@ -350,6 +356,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             dial_host: p.dial_host.clone(),
             url: p.url.clone(),
             ip: p.ip.clone(),
+            fail_count: 0,
             dial_ms: p.dial_ms,
             ramp_ms: p.ramp_ms,
             sent,
@@ -387,6 +394,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     let mut revive_attempts = 0u32;
     // 连续"全场零速"的轮数：数据还没到就跳过决策，连续 3 轮才强制切。
     let mut no_speed_rounds = 0u32;
+    // 每个片被重派的次数（防同一片来回震荡永远下不完）。
+    let mut retried: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    // 长时间零进展兜底：防止所有通道都卡死时无限空转。
+    let mut no_progress_rounds = 0u32;
+    let mut last_done = 0u64;
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -421,9 +433,24 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     s.done = done;
                     s.percent = if s.total > 0 { done as f64 / s.total as f64 * 100.0 } else { 0.0 };
                 });
-                // 完成：落盘总长 == 总大小且无在跑。
-                if done >= total && chans.iter().all(|c| !c.busy) {
+                // 完成：落盘总长 == 总大小即算下完（不管是否有通道还挂着 busy）。
+                if done >= total {
                     break;
+                }
+                // 长时间零进展：全卡死就判失败，不无限空转。
+                if done > last_done {
+                    last_done = done;
+                    no_progress_rounds = 0;
+                } else {
+                    no_progress_rounds += 1;
+                    if no_progress_rounds >= NO_PROGRESS_ROUNDS {
+                        return Err(format!(
+                            "长时间无进展（{} 轮约 {} 秒落盘停在 {}B）",
+                            no_progress_rounds,
+                            no_progress_rounds * 3 / 2,
+                            done
+                        ));
+                    }
                 }
                 // 剩余字节 = 待派 + 在跑未下部分。
                 let remaining_bytes = remaining_total(&chans, &pending);
@@ -444,14 +471,14 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                 if any_speed {
                     no_speed_rounds = 0;
                     // ① ect 体检：切掉慢于最小 ect + 1s 的在跑通道。
-                    cut_slow(&mut chans, &mut pending, log);
+                    cut_slow(&mut chans, &mut pending, &mut retried, log);
                     // ② 试建最能拉低全局 ect 的新通道（划算才建）。
                     try_build_best(&mut chans, &mut pending, &tx, log);
                 } else {
                     no_speed_rounds += 1;
                     if no_speed_rounds >= 3 {
                         // 连续 3 轮一个字节都没采到：真全卡了，强制切掉除进度最多之外的重来。
-                        force_cut(&mut chans, &mut pending, log);
+                        force_cut(&mut chans, &mut pending, &mut retried, log);
                         no_speed_rounds = 0;
                     }
                 }
@@ -565,13 +592,14 @@ fn try_build_best(
     let mut best: Option<(usize, f64)> = None;
     for i in (0..chans.len()).filter(|&k| chans[k].dead && chans[k].handle.is_none()) {
         let speed = est_speed(chans, i);
+        // 失败过的来源加惩罚，优先试没怎么失败过的来源（同来源 IP 不换，只能换来源）。
         let ect = schedule::global_ect_with_new(
             &alive,
             remaining,
             speed,
             chans[i].dial_ms,
             chans[i].ramp_ms,
-        );
+        ) + chans[i].fail_count as f64 * 5.0;
         if ect < cur && best.map(|(_, b)| ect < b).unwrap_or(true) {
             best = Some((i, ect));
         }
@@ -596,11 +624,13 @@ fn do_revive(chans: &mut Vec<Chan>, i: usize, tx: &mpsc::Sender<Msg>, log: &LogF
     let id = c.id;
     let dial_host = c.dial_host.clone();
     let url = c.url.clone();
+    // 补拨严格用记忆的 IP，不轮换同来源的其他 IP（要换就换来源）。
     let ip = c.ip.clone();
     let sent = c.sent.clone();
     let tx2 = tx.clone();
     let log2 = log.clone();
     let label = c.label.clone();
+    let ip_for_log = ip.clone();
     let handle = tokio::spawn(async move {
         worker(id, dial_host, url, ip, crx, tx2, sent, log2).await;
     });
@@ -609,24 +639,29 @@ fn do_revive(chans: &mut Vec<Chan>, i: usize, tx: &mpsc::Sender<Msg>, log: &LogF
     c.dead = false;
     c.busy = false;
     c.chunk_base_sent = c.sent.load(Ordering::Relaxed);
-    (log)(&format!("[下载器] 补拨通道 {label} (ip {})", c.ip));
+    (log)(&format!("[下载器] 补拨通道 {label} (ip {ip_for_log})"));
 }
 
-/// ect 体检：在跑的通道按「剩余未下 / 速度」算 ect，切掉大于最小 ect + 1s 的，至少留一条。
-fn cut_slow(chans: &mut [Chan], pending: &mut VecDeque<Chunk>, log: &LogFn) {
-    // 在跑的全参与体检：1.5 秒内正常通道早有数据，没数据的（零速）就该切。
+/// ect 体检：在跑的通道按「剩余未下 / 速度」算 ect，切掉大于最小 ect + 1s 的。
+/// 只剩 1 条在跑但慢到爆、且有空闲通道能接手时也切（否则最后一个片会死等卡死通道）。
+fn cut_slow(
+    chans: &mut [Chan],
+    pending: &mut VecDeque<Chunk>,
+    retried: &mut std::collections::HashMap<u64, u32>,
+    log: &LogFn,
+) {
     let busy: Vec<usize> = (0..chans.len())
         .filter(|&i| chans[i].busy && !chans[i].dead)
         .collect();
-    if busy.len() <= 1 {
+    if busy.is_empty() {
         return;
     }
+    let idle_exists = chans.iter().any(|c| !c.busy && !c.dead && c.tx.is_some());
     let ects: Vec<f64> = busy
         .iter()
         .map(|&i| schedule::current_ect(&chans[i].snap()))
         .collect();
     let min_ect = ects.iter().cloned().fold(f64::MAX, f64::min);
-    // 保留 ect 最小的那条，其余 ect 超阈值的切掉。
     let keep = ects
         .iter()
         .enumerate()
@@ -635,17 +670,30 @@ fn cut_slow(chans: &mut [Chan], pending: &mut VecDeque<Chunk>, log: &LogFn) {
         .unwrap();
     let mut cut = 0usize;
     for (k, &i) in busy.iter().enumerate() {
-        if i == keep || ects[k] <= min_ect + CUT_MARGIN_SECS {
+        let should = if i == keep {
+            // 唯一在跑一条：慢到爆且有 idle 能接管才切。
+            busy.len() == 1 && idle_exists && ects[k] > TAKE_OVER_SECS
+        } else {
+            ects[k] > min_ect + CUT_MARGIN_SECS
+        };
+        if !should {
             continue;
         }
         let c = &mut chans[i];
         if let Some(ch) = c.running.take() {
+            // 同一片重派太多次就别再切，免得来回震荡永远下不完。
+            if *retried.get(&ch.start).unwrap_or(&0) >= 20 {
+                c.running = Some(ch);
+                continue;
+            }
+            *retried.entry(ch.start).or_insert(0) += 1;
             pending.push_back(ch);
         }
         if let Some(h) = c.handle.take() {
             h.abort();
         }
         c.tx = None;
+        c.fail_count += 1;
         c.dead = true;
         c.busy = false;
         cut += 1;
@@ -659,30 +707,51 @@ fn cut_slow(chans: &mut [Chan], pending: &mut VecDeque<Chunk>, log: &LogFn) {
 }
 
 /// 兜底强切：连续多轮全场零速（真全卡了），留进度最多的一条，其余切掉重来。
-fn force_cut(chans: &mut [Chan], pending: &mut VecDeque<Chunk>, log: &LogFn) {
+fn force_cut(
+    chans: &mut [Chan],
+    pending: &mut VecDeque<Chunk>,
+    retried: &mut std::collections::HashMap<u64, u32>,
+    log: &LogFn,
+) {
     let busy: Vec<usize> = (0..chans.len())
         .filter(|&i| chans[i].busy && !chans[i].dead)
         .collect();
-    if busy.len() <= 1 {
+    let idle_exists = chans.iter().any(|c| !c.busy && !c.dead && c.tx.is_some());
+    // 只有 1 条在跑且没有 idle 能接手时不切（切了没人补）；有 idle 就允许切。
+    if busy.len() <= 1 && !idle_exists {
         return;
     }
-    let keep = *busy
-        .iter()
-        .max_by_key(|&&i| chans[i].sent.load(Ordering::Relaxed))
-        .unwrap();
+    // 只有 1 条在跑但有 idle 能接手：不设 keep，直接切掉让它重派。
+    let keep = if busy.len() == 1 && idle_exists {
+        None
+    } else {
+        Some(
+            *busy
+                .iter()
+                .max_by_key(|&&i| chans[i].sent.load(Ordering::Relaxed))
+                .unwrap(),
+        )
+    };
     let mut cut = 0usize;
     for &i in &busy {
-        if i == keep {
+        if keep == Some(i) {
             continue;
         }
         let c = &mut chans[i];
         if let Some(ch) = c.running.take() {
+            // 同一片重派太多次就别再切了，让它慢慢跑完（防无限切同一片）。
+            if *retried.get(&ch.start).unwrap_or(&0) >= 20 {
+                c.running = Some(ch);
+                continue;
+            }
+            *retried.entry(ch.start).or_insert(0) += 1;
             pending.push_back(ch);
         }
         if let Some(h) = c.handle.take() {
             h.abort();
         }
         c.tx = None;
+        c.fail_count += 1;
         c.dead = true;
         c.busy = false;
         cut += 1;
@@ -714,8 +783,11 @@ fn dispatch(
         let i = match best {
             Some((i, _)) => i,
             None => {
-                // 没有空闲活通道：补拨一条死通道（没别的选择，直接补）。
-                let Some(i) = chans.iter().position(|c| c.dead && c.handle.is_none()) else {
+                // 没有空闲活通道：补拨一条死通道，优先选失败少的来源。
+                let Some(i) = (0..chans.len())
+                    .filter(|&k| chans[k].dead && chans[k].handle.is_none())
+                    .min_by_key(|&k| chans[k].fail_count)
+                else {
                     pending.push_front(chunk);
                     break;
                 };
@@ -812,6 +884,7 @@ async fn download_chunk(
     if resp.status() != http::StatusCode::PARTIAL_CONTENT {
         return Err(format!("期望 206, 实得 {}", resp.status()));
     }
+    let need = chunk.end - from;
     let mut body = resp.into_body();
     let mut written = 0u64;
     while let Some(frame) = body.frame().await {
@@ -823,10 +896,13 @@ async fn download_chunk(
             file.write_all(d).map_err(|e| format!("写盘失败 {e}"))?;
             written += d.len() as u64;
             sent.fetch_add(d.len() as u64, Ordering::Relaxed);
+            // 读满片长就停：别等服务器关流（keep-alive 不关会让 worker 卡 busy）。
+            if written >= need {
+                break;
+            }
         }
     }
     let _ = file.flush();
-    let need = chunk.end - from;
     if written < need {
         return Err(format!(
             "片 [{},{}) 只下 {written}/{need}B",
