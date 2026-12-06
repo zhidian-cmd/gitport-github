@@ -109,14 +109,14 @@
       <section id="view-download" class="view">
         <div class="panel">
           <h2>下载文件</h2>
-          <p class="hint">填写原始地址与本地保存路径，程序按镜像和直连切分并行下载，3 秒后按实测速度重新分配。</p>
+          <p class="hint">填写原始地址与本地保存文件夹，文件按原名存入该文件夹。程序按镜像和直连切分并行下载，3 秒后按实测速度重新分配。</p>
           <div class="field">
             <label for="dlUrl">下载 URL</label>
             <input id="dlUrl" class="text-input" type="text" placeholder="https://github.com/owner/repo/releases/download/.../file.exe" />
           </div>
           <div class="field">
-            <label for="dlPath">保存路径</label>
-            <input id="dlPath" class="text-input" type="text" placeholder="D:\Downloads\file.exe" />
+            <label for="dlPath">保存文件夹</label>
+            <input id="dlPath" class="text-input" type="text" placeholder="D:\下载" />
           </div>
           <button class="btn primary" id="dlStart" style="margin-top:12px">开始下载</button>
           <span id="dlMsg" class="hint" style="margin-left:12px"></span>

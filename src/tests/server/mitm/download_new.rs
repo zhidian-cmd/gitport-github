@@ -3,6 +3,20 @@
 use super::*;
 
 #[test]
+fn file_name_from_url_strips_query() {
+    assert_eq!(
+        file_name_of("https://github.com/a/b/releases/download/v1/DevSidecar.exe"),
+        "DevSidecar.exe"
+    );
+    assert_eq!(
+        file_name_of("https://release-assets.githubusercontent.com/asset/abc?sp=r&sig=xyz&filename=DevSidecar.exe"),
+        "abc",
+        "签名参数整段剥掉, 不留 ? 后面的东西"
+    );
+    assert_eq!(file_name_of("https://github.com/a/b/"), "download.bin");
+}
+
+#[test]
 fn mirror_url_template_and_bare() {
     let orig = "https://github.com/cli/cli/releases/download/v2.0.0/gh.zip";
     assert_eq!(

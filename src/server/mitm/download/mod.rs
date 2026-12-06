@@ -283,12 +283,15 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     channels.push(url.to_string()); // 直连垫底
     let n = channels.len();
 
+    // 保存路径是文件夹：建好并拼上 URL 自带的文件名。
+    let full_path = target_path(path, url)?;
+    (log)(&format!("[下载器] 落盘: {}", full_path.display()));
     // 生成目标文件并预占全长：各片 seek 到自己的偏移写，互不重叠。
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .open(path)
+        .open(&full_path)
         .map_err(|e| format!("打开目标文件失败: {e}"))?;
     file.set_len(total)
         .map_err(|e| format!("预分配文件失败: {e}"))?;
@@ -459,7 +462,10 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     if final_size != total {
         return Err(format!("文件大小不符: {final_size} ≠ {total}"));
     }
-    (log)(&format!("[下载器] 完成: {path} ({total}B)"));
+    (log)(&format!(
+        "[下载器] 完成: {} ({total}B)",
+        full_path.display()
+    ));
     set_status(|s| {
         s.running = false;
         s.stage = "完成".to_string();
@@ -553,6 +559,25 @@ fn host_of(url: &str) -> String {
         .next()
         .unwrap_or(url)
         .to_string()
+}
+
+/// 从原始 URL 末尾取文件名：剥掉 ? 后面（签名/参数），空名兜底 download.bin。
+fn file_name_of(url: &str) -> String {
+    let without_query = url.split('?').next().unwrap_or(url);
+    without_query
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download.bin")
+        .to_string()
+}
+
+/// 保存路径按文件夹处理：建好文件夹，拼上 URL 里自带的文件名，返回完整路径。
+fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
+    let folder = std::path::Path::new(dir);
+    std::fs::create_dir_all(folder)
+        .map_err(|e| format!("创建保存文件夹失败: {e}"))?;
+    Ok(folder.join(file_name_of(url)))
 }
 
 #[cfg(test)]

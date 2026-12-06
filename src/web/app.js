@@ -218,7 +218,7 @@ $('dlStart').onclick = async () => {
   const url = $('dlUrl').value.trim();
   const path = $('dlPath').value.trim();
   const msg = $('dlMsg');
-  if (!url || !path) { msg.textContent = '请填写 URL 和保存路径'; return; }
+  if (!url || !path) { msg.textContent = '请填写 URL 和保存文件夹'; return; }
   msg.textContent = '启动中…';
   let r;
   try { r = await postJSON('/api/download', {url, path}); } catch (e) { msg.textContent = '请求失败: ' + e; return; }
