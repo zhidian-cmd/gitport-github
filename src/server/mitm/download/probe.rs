@@ -10,8 +10,8 @@ use http_body_util::BodyExt;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// 探测片大小。
-pub const PROBE_LEN: u64 = 16 * 1024;
+/// 探测片大小（首片）。
+pub const PROBE_LEN: u64 = 8 * 1024;
 /// 探测响应头预算。
 const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// 赢家读满 16KB 的预算。
@@ -119,21 +119,17 @@ pub async fn probe_all(
                 .and_then(|v| v.rsplit('/').next())
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
+            // 响应头一到就算"到达"（大小也拿到了），立刻报，不等 body 拉完。
+            let ramp = t_first.elapsed().as_millis() as u64;
+            let _ = arrive_tx.send((host.clone(), ramp)).await;
+            // 头之后继续拉满 8KB 当首片（赢家才用得上；输家会被掐）。
             let mut body = resp.into_body();
-            // 读第一块数据 = 首字节到达。
             let mut buf: Vec<u8> = Vec::with_capacity(PROBE_LEN as usize);
-            let mut got_first = false;
             let fill = tokio::time::timeout(FILL_BUDGET, async {
                 while let Some(frame) = body.frame().await {
                     let Ok(f) = frame else { break };
                     if let Some(d) = f.data_ref() {
                         if !d.is_empty() {
-                            if !got_first {
-                                got_first = true;
-                                // 首字节到达：报时间，主任务据此判赢家。
-                                let ramp = t_first.elapsed().as_millis() as u64;
-                                let _ = arrive_tx.send((host.clone(), ramp)).await;
-                            }
                             buf.extend_from_slice(d);
                             if buf.len() as u64 >= PROBE_LEN {
                                 break;

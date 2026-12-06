@@ -29,6 +29,8 @@ use tokio::sync::mpsc;
 const TICK: Duration = Duration::from_millis(1500);
 /// 单请求响应头预算。
 const HEAD_BUDGET: Duration = Duration::from_secs(20);
+/// 分片数：剩余字节固定切成这么多片。
+const PIECES: u64 = 24;
 /// 慢通道切除阈值：ect 大于最小 ect 这么多秒就切。
 const CUT_MARGIN_SECS: f64 = 1.0;
 /// 只剩一条在跑时，它的 ect 超过这么多秒且有 idle 能接管，就切掉重派。
@@ -310,12 +312,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     (log)(&format!("[下载器] 落盘: {}", full_path.display()));
     std::fs::write(cache::part_path(0), &head).map_err(|e| format!("写首片失败: {e}"))?;
 
-    // ③ 片边界：剩余按来源数切一次（之后固定）。
-    let n = probes.len() as u64;
+    // ③ 片边界：剩余（总大小 − 8KB 首片）平均切 24 片，之后固定。
     let remaining = total.saturating_sub(probe::PROBE_LEN);
-    let chunk_sz = remaining.div_ceil(n.max(1)).max(1);
+    let chunk_sz = remaining.div_ceil(PIECES).max(1);
     let mut pending: VecDeque<Chunk> = VecDeque::new();
-    for i in 0..n {
+    for i in 0..PIECES {
         let start = probe::PROBE_LEN + i * chunk_sz;
         if start >= total {
             break;
@@ -326,7 +327,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         });
     }
     (log)(&format!(
-        "[下载器] 总 {total}B, 首片 {}B, 剩余 {remaining}B 按 {n} 来源切 {chunk_sz}B/片",
+        "[下载器] 总 {total}B, 首片 {}B, 剩余 {remaining}B 切 {PIECES} 片 {chunk_sz}B/片",
         head.len()
     ));
 
@@ -414,6 +415,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                             c.dead = true;
                             c.tx = None;
                         }
+                        // 通道刚空出来：立刻抢最慢通道的片，别白等 1.5 秒。
+                        if pending.is_empty() {
+                            steal_one(&mut chans, &mut pending, &tx, &mut retried, log);
+                            dispatch(&mut chans, &mut pending, &tx, log);
+                        }
                     }
                     None => break,
                 }
@@ -429,9 +435,20 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     c.speed = delta as f64 / dt;
                     c.last_sent = now;
                 }
+                // 每通道已传字节，供 UI 显示各自进度。
+                let per: Vec<(u64, bool)> = chans
+                    .iter()
+                    .map(|c| (c.sent.load(Ordering::Relaxed), !c.dead))
+                    .collect();
                 set_status(|s| {
                     s.done = done;
                     s.percent = if s.total > 0 { done as f64 / s.total as f64 * 100.0 } else { 0.0 };
+                    for (i, ci) in s.channels.iter_mut().enumerate() {
+                        if let Some(&(d, alive)) = per.get(i) {
+                            ci.done = d;
+                            ci.alive = alive;
+                        }
+                    }
                 });
                 // 完成：落盘总长 == 总大小即算下完（不管是否有通道还挂着 busy）。
                 if done >= total {
@@ -704,6 +721,66 @@ fn cut_slow(
             pending.len()
         ));
     }
+}
+
+/// 抢活：有空闲通道、待派队列空时，把全场 ect 最大的在跑通道的片抢过来，
+/// 空闲通道续传（.part 已下部分保留），比一比划算才抢。
+fn steal_one(
+    chans: &mut Vec<Chan>,
+    pending: &mut VecDeque<Chunk>,
+    tx: &mpsc::Sender<Msg>,
+    retried: &mut std::collections::HashMap<u64, u32>,
+    log: &LogFn,
+) {
+    // 找空闲活通道。
+    let Some(idle_i) = (0..chans.len())
+        .find(|&i| !chans[i].busy && !chans[i].dead && chans[i].tx.is_some())
+    else {
+        return;
+    };
+    // 找在跑通道里 ect 最大的。
+    let Some(slow_i) = (0..chans.len())
+        .filter(|&i| chans[i].busy && !chans[i].dead)
+        .max_by(|&a, &b| {
+            schedule::current_ect(&chans[a].snap())
+                .partial_cmp(&schedule::current_ect(&chans[b].snap()))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    else {
+        return;
+    };
+    if slow_i == idle_i {
+        return;
+    }
+    let Some(piece) = chans[slow_i].running else {
+        return;
+    };
+    // 同一片抢太多次就不再抢（防抖动）。
+    if *retried.get(&piece.start).unwrap_or(&0) >= 20 {
+        return;
+    }
+    let slow_ect = schedule::current_ect(&chans[slow_i].snap());
+    let take_ect = schedule::ect_after(&chans[idle_i].snap(), piece.len());
+    if take_ect >= slow_ect {
+        return;
+    }
+    // 切掉慢通道，片回待派。
+    let c = &mut chans[slow_i];
+    if let Some(ch) = c.running.take() {
+        *retried.entry(ch.start).or_insert(0) += 1;
+        pending.push_back(ch);
+    }
+    if let Some(h) = c.handle.take() {
+        h.abort();
+    }
+    c.tx = None;
+    c.fail_count += 1;
+    c.dead = true;
+    c.busy = false;
+    (log)(&format!(
+        "[下载器] 抢活: 空闲通道接管慢通道片, 原 ect {slow_ect:.1}s → 接手 {take_ect:.1}s"
+    ));
+    let _ = tx;
 }
 
 /// 兜底强切：连续多轮全场零速（真全卡了），留进度最多的一条，其余切掉重来。
