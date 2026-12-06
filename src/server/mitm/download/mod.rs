@@ -26,17 +26,21 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// 巡检周期。
-const TICK: Duration = Duration::from_millis(1500);
+const TICK: Duration = Duration::from_millis(500);
+/// 派片后这么多秒内不记速（爬坡期），之后才开始算窗口速度。
+const SPEED_WARMUP_SECS: u64 = 1;
 /// 单请求响应头预算。
 const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// 分片数：剩余字节固定切成这么多片。
 const PIECES: u64 = 24;
-/// 慢通道切除阈值：ect 大于最小 ect 这么多秒就切。
-const CUT_MARGIN_SECS: f64 = 1.0;
+/// 慢通道切除阈值：ect 大于最小 ect 这么多秒才切（500ms 采样波动大，留点余量）。
+const CUT_MARGIN_SECS: f64 = 2.0;
 /// 只剩一条在跑时，它的 ect 超过这么多秒且有 idle 能接管，就切掉重派。
 const TAKE_OVER_SECS: f64 = 30.0;
-/// 长时间（这么多轮 × 1.5s）一个字节都没进展就判失败，防死循环。
-const NO_PROGRESS_ROUNDS: u32 = 40;
+/// 长时间（这么多轮 × 0.5s）一个字节都没进展就判失败，防死循环。
+const NO_PROGRESS_ROUNDS: u32 = 120;
+/// 连续多少轮全场零速才强制切（0.5s × 6 = 3 秒）。
+const NO_SPEED_ROUNDS: u32 = 6;
 
 /// 单个通道的对外状态。
 #[derive(Clone, Serialize)]
@@ -56,6 +60,8 @@ pub struct DownloadStatus {
     pub total: u64,
     pub done: u64,
     pub percent: f64,
+    /// 总速度（字节/秒，各在跑通道区间速度之和）。
+    pub speed: u64,
     pub channels: Vec<ChannelInfo>,
     pub error: String,
 }
@@ -70,6 +76,7 @@ impl Default for DownloadStatus {
             total: 0,
             done: 0,
             percent: 0.0,
+            speed: 0,
             channels: Vec::new(),
             error: String::new(),
         }
@@ -203,27 +210,38 @@ fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
     Ok(folder.join(file_name_of(url)))
 }
 
-/// 一条通道的运行时状态。
-struct Chan {
-    id: u32,
+/// 一个来源（镜像/直连）：可以开多条通道。
+struct Source {
     label: String,
     dial_host: String,
     url: String,
     ip: String,
-    /// 这条通道被切/失败过几次（补拨时优先选失败少的来源，避免反复拨回坏来源）。
-    fail_count: u32,
     dial_ms: u64,
     ramp_ms: u64,
+    /// 当前活通道数。
+    active: u32,
+    /// 失败次数（多了就少用）。
+    #[allow(dead_code)]
+    fail_count: u32,
+}
+
+/// 一条通道的运行时状态。
+struct Chan {
+    /// 所属来源下标（sources 里的位置）。
+    src: usize,
+    label: String,
+    /// 这条通道被切/失败过几次。
+    fail_count: u32,
     /// 累计已传字节（worker 实时累加，主循环读）。
     sent: Arc<AtomicU64>,
     /// 派片时的 sent 快照（算本片已传）。
     chunk_base_sent: u64,
-    /// 上轮采样点累计。
-    last_sent: u64,
-    /// 区间速度（字节/秒）。
-    speed: f64,
+    /// 实时速度（字节/秒），由该通道自己的下载线程计时写入。
+    speed: Arc<AtomicU64>,
     busy: bool,
     running: Option<Chunk>,
+    /// 本片派发时刻（爬坡期 1 秒内不记速）。
+    dispatched_at: Option<Instant>,
     dead: bool,
     tx: Option<mpsc::Sender<Chunk>>,
     handle: Option<tokio::task::JoinHandle<()>>,
@@ -238,7 +256,7 @@ impl Chan {
             .map(|c| c.len().saturating_sub(in_chunk))
             .unwrap_or(0);
         Snap {
-            speed: self.speed.max(1.0),
+            speed: (self.speed.load(Ordering::Relaxed) as f64).max(1.0),
             busy: self.busy,
             remain,
         }
@@ -331,24 +349,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         head.len()
     ));
 
-    // ④ 建通道并起跑。
+    // ④ 构建来源池 + 每来源起一条通道。
     let (tx, mut rx) = mpsc::channel::<Msg>(64);
-    let mut chans: Vec<Chan> = Vec::with_capacity(probes.len());
-    for p in probes.iter() {
-        let (ctx, crx) = mpsc::channel::<Chunk>(8);
-        let dial_host = p.dial_host.clone();
-        let url = p.url.clone();
-        let ip = p.ip.clone();
-        let log2 = log.clone();
-        let tx2 = tx.clone();
-        let sent = Arc::new(AtomicU64::new(0));
-        let sent2 = sent.clone();
-        let id = chans.len() as u32;
-        let handle = tokio::spawn(async move {
-            worker(id, dial_host, url, ip, crx, tx2, sent2, log2).await;
-        });
-        chans.push(Chan {
-            id,
+    let mut sources: Vec<Source> = probes
+        .iter()
+        .map(|p| Source {
             label: if p.host == "直连" {
                 format!("直连 {}", p.ip)
             } else {
@@ -357,19 +362,15 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             dial_host: p.dial_host.clone(),
             url: p.url.clone(),
             ip: p.ip.clone(),
-            fail_count: 0,
             dial_ms: p.dial_ms,
             ramp_ms: p.ramp_ms,
-            sent,
-            chunk_base_sent: 0,
-            last_sent: 0,
-            speed: 0.0,
-            busy: false,
-            running: None,
-            dead: false,
-            tx: Some(ctx),
-            handle: Some(handle),
-        });
+            active: 0,
+            fail_count: 0,
+        })
+        .collect();
+    let mut chans: Vec<Chan> = Vec::new();
+    for i in 0..sources.len() {
+        spawn_chan(&mut chans, &mut sources, i, &tx, log);
     }
     set_status(|s| {
         s.stage = "下载中".to_string();
@@ -386,12 +387,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     });
 
     // 起跑：每个空闲通道派一片。
-    dispatch(&mut chans, &mut pending, &tx, log);
+    dispatch(&mut chans, &mut sources, &mut pending, &tx, log);
 
     // ⑤ 主循环。
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_tick = Instant::now();
     let mut revive_attempts = 0u32;
     // 连续"全场零速"的轮数：数据还没到就跳过决策，连续 3 轮才强制切。
     let mut no_speed_rounds = 0u32;
@@ -408,6 +408,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                         let c = &mut chans[id as usize];
                         c.busy = false;
                         c.running = None;
+                        c.dispatched_at = None;
                         if !ok {
                             if let Some(e) = err {
                                 (log)(&format!("[下载器] {} 通道退出: {e}", c.label));
@@ -417,32 +418,27 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                         }
                         // 通道刚空出来：立刻抢最慢通道的片，别白等 1.5 秒。
                         if pending.is_empty() {
-                            steal_one(&mut chans, &mut pending, &tx, &mut retried, log);
-                            dispatch(&mut chans, &mut pending, &tx, log);
+                            steal_one(&mut chans, &mut sources, &mut pending, &tx, &mut retried, log);
+                            dispatch(&mut chans, &mut sources, &mut pending, &tx, log);
                         }
                     }
                     None => break,
                 }
             }
             _ = ticker.tick() => {
-                let dt = last_tick.elapsed().as_secs_f64().max(0.1);
-                last_tick = Instant::now();
                 // 扫盘：更新进度 + 采样区间速度。
                 let done = scan_done();
-                for c in chans.iter_mut() {
-                    let now = c.sent.load(Ordering::Relaxed);
-                    let delta = now.saturating_sub(c.last_sent);
-                    c.speed = delta as f64 / dt;
-                    c.last_sent = now;
-                }
+                // 速度由各通道下载线程自己计时维护，这里不再集中采样。
                 // 每通道已传字节，供 UI 显示各自进度。
                 let per: Vec<(u64, bool)> = chans
                     .iter()
                     .map(|c| (c.sent.load(Ordering::Relaxed), !c.dead))
                     .collect();
+                let total_speed: f64 = chans.iter().map(|c| c.speed.load(Ordering::Relaxed) as f64).sum();
                 set_status(|s| {
                     s.done = done;
                     s.percent = if s.total > 0 { done as f64 / s.total as f64 * 100.0 } else { 0.0 };
+                    s.speed = total_speed as u64;
                     for (i, ci) in s.channels.iter_mut().enumerate() {
                         if let Some(&(d, alive)) = per.get(i) {
                             ci.done = d;
@@ -484,23 +480,21 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                 // 数据驱动：有速度样本才判；全场零速（数据没到）先跳过，连续 3 轮才强制切。
                 let any_speed = chans
                     .iter()
-                    .any(|c| !c.dead && c.busy && c.speed > 0.0);
+                    .any(|c| !c.dead && c.busy && c.speed.load(Ordering::Relaxed) > 0);
                 if any_speed {
                     no_speed_rounds = 0;
                     // ① ect 体检：切掉慢于最小 ect + 1s 的在跑通道。
-                    cut_slow(&mut chans, &mut pending, &mut retried, log);
-                    // ② 试建最能拉低全局 ect 的新通道（划算才建）。
-                    try_build_best(&mut chans, &mut pending, &tx, log);
+                    cut_slow(&mut chans, &mut sources, &mut pending, &mut retried, log);
                 } else {
                     no_speed_rounds += 1;
-                    if no_speed_rounds >= 3 {
+                    if no_speed_rounds >= NO_SPEED_ROUNDS {
                         // 连续 3 轮一个字节都没采到：真全卡了，强制切掉除进度最多之外的重来。
-                        force_cut(&mut chans, &mut pending, &mut retried, log);
+                        force_cut(&mut chans, &mut sources, &mut pending, &mut retried, log);
                         no_speed_rounds = 0;
                     }
                 }
                 // ③ 派片。
-                dispatch(&mut chans, &mut pending, &tx, log);
+                dispatch(&mut chans, &mut sources, &mut pending, &tx, log);
                 // 全灭检测：还有片没派完但一条活通道都没有 → 计次，超限失败（防死循环）。
                 if !pending.is_empty()
                     && !chans.iter().any(|c| !c.dead && c.tx.is_some())
@@ -565,16 +559,54 @@ fn remaining_total(chans: &[Chan], pending: &VecDeque<Chunk>) -> u64 {
     p + r
 }
 
-/// 预计某条通道的速度：优先自己历史速度，其次同来源活通道均速，再次全局均速。
-fn est_speed(chans: &[Chan], i: usize) -> f64 {
-    if chans[i].speed > 0.0 {
-        return chans[i].speed;
-    }
-    let label = chans[i].label.clone();
+/// 新建一条通道：挂在指定来源下，用该来源的记忆 IP。
+fn spawn_chan(
+    chans: &mut Vec<Chan>,
+    sources: &mut Vec<Source>,
+    src: usize,
+    tx: &mpsc::Sender<Msg>,
+    log: &LogFn,
+) {
+    let (label, dial_host, url, ip) = {
+        let s = &sources[src];
+        (s.label.clone(), s.dial_host.clone(), s.url.clone(), s.ip.clone())
+    };
+    let (ctx, crx) = mpsc::channel::<Chunk>(8);
+    let sent = Arc::new(AtomicU64::new(0));
+    let sent2 = sent.clone();
+    let speed = Arc::new(AtomicU64::new(0));
+    let speed2 = speed.clone();
+    let id = chans.len() as u32;
+    let log2 = log.clone();
+    let tx2 = tx.clone();
+    let handle = tokio::spawn(async move {
+        worker(id, dial_host, url, ip, crx, tx2, sent2, speed2, log2).await;
+    });
+    chans.push(Chan {
+        src,
+        label: label.clone(),
+        fail_count: 0,
+        sent,
+        chunk_base_sent: 0,
+        busy: false,
+        running: None,
+        dispatched_at: None,
+        dead: false,
+        speed,
+        tx: Some(ctx),
+        handle: Some(handle),
+    });
+    sources[src].active += 1;
+    let ip_for_log = sources[src].ip.clone();
+    (log)(&format!("[下载器] 新建通道 {label} (ip {ip_for_log})"));
+}
+
+/// 某来源的预计速度：优先该来源现有活通道均速，没有才用全局均速，再没有给 1。
+fn source_speed(chans: &[Chan], src: usize) -> f64 {
     let same: Vec<f64> = chans
         .iter()
-        .filter(|c| !c.dead && c.label == label)
-        .map(|c| c.speed)
+        .filter(|c| c.src == src && !c.dead)
+        .map(|c| c.speed.load(Ordering::Relaxed) as f64)
         .filter(|s| *s > 0.0)
         .collect();
     if !same.is_empty() {
@@ -583,7 +615,7 @@ fn est_speed(chans: &[Chan], i: usize) -> f64 {
     let all: Vec<f64> = chans
         .iter()
         .filter(|c| !c.dead)
-        .map(|c| c.speed)
+        .map(|c| c.speed.load(Ordering::Relaxed) as f64)
         .filter(|s| *s > 0.0)
         .collect();
     if all.is_empty() {
@@ -593,82 +625,83 @@ fn est_speed(chans: &[Chan], i: usize) -> f64 {
     }
 }
 
-/// 试建一条新通道：遍历死通道候选，算"建它后全局 ect"，选降得最多且低于当前的建。
-fn try_build_best(
+/// 抢活：有空闲通道、待派队列空时，把全场 ect 最大的在跑通道的片抢过来续传，
+/// 比一比划算才抢（省掉它干等 1.5 秒）。
+fn steal_one(
     chans: &mut Vec<Chan>,
+    sources: &mut Vec<Source>,
     pending: &mut VecDeque<Chunk>,
     tx: &mpsc::Sender<Msg>,
+    retried: &mut std::collections::HashMap<u64, u32>,
     log: &LogFn,
-) -> bool {
-    let remaining = remaining_total(chans, pending);
-    if remaining == 0 {
-        return false;
+) {
+    let Some(idle_i) = (0..chans.len())
+        .find(|&i| !chans[i].busy && !chans[i].dead && chans[i].tx.is_some())
+    else {
+        return;
+    };
+    let Some(slow_i) = (0..chans.len())
+        .filter(|&i| chans[i].busy && !chans[i].dead)
+        .max_by(|&a, &b| {
+            schedule::current_ect(&chans[a].snap())
+                .partial_cmp(&schedule::current_ect(&chans[b].snap()))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    else {
+        return;
+    };
+    if slow_i == idle_i {
+        return;
     }
-    let alive: Vec<Snap> = chans.iter().filter(|c| !c.dead).map(|c| c.snap()).collect();
-    let cur = schedule::global_ect(&alive, remaining);
-    let mut best: Option<(usize, f64)> = None;
-    for i in (0..chans.len()).filter(|&k| chans[k].dead && chans[k].handle.is_none()) {
-        let speed = est_speed(chans, i);
-        // 失败过的来源加惩罚，优先试没怎么失败过的来源（同来源 IP 不换，只能换来源）。
-        let ect = schedule::global_ect_with_new(
-            &alive,
-            remaining,
-            speed,
-            chans[i].dial_ms,
-            chans[i].ramp_ms,
-        ) + chans[i].fail_count as f64 * 5.0;
-        if ect < cur && best.map(|(_, b)| ect < b).unwrap_or(true) {
-            best = Some((i, ect));
-        }
+    let Some(piece) = chans[slow_i].running else {
+        return;
+    };
+    if *retried.get(&piece.start).unwrap_or(&0) >= 20 {
+        return;
     }
-    match best {
-        Some((i, ect)) => {
-            (log)(&format!(
-                "[下载器] 试建 {} 能让全局 ect {cur:.1}s → {ect:.1}s, 建",
-                chans[i].label
-            ));
-            do_revive(chans, i, tx, log);
-            true
-        }
-        None => false,
+    let slow_ect = schedule::current_ect(&chans[slow_i].snap());
+    let take_ect = schedule::ect_after(&chans[idle_i].snap(), piece.len());
+    if take_ect >= slow_ect {
+        return;
     }
-}
-
-/// 实际复活某条死通道：用记忆的 ip 重开，通道号不变。
-fn do_revive(chans: &mut Vec<Chan>, i: usize, tx: &mpsc::Sender<Msg>, log: &LogFn) {
-    let c = &mut chans[i];
-    let (ctx, crx) = mpsc::channel::<Chunk>(8);
-    let id = c.id;
-    let dial_host = c.dial_host.clone();
-    let url = c.url.clone();
-    // 补拨严格用记忆的 IP，不轮换同来源的其他 IP（要换就换来源）。
-    let ip = c.ip.clone();
-    let sent = c.sent.clone();
-    let tx2 = tx.clone();
-    let log2 = log.clone();
-    let label = c.label.clone();
-    let ip_for_log = ip.clone();
-    let handle = tokio::spawn(async move {
-        worker(id, dial_host, url, ip, crx, tx2, sent, log2).await;
-    });
-    c.tx = Some(ctx);
-    c.handle = Some(handle);
-    c.dead = false;
+    let src = chans[slow_i].src;
+    let c = &mut chans[slow_i];
+    if let Some(ch) = c.running.take() {
+        *retried.entry(ch.start).or_insert(0) += 1;
+        pending.push_back(ch);
+    }
+    if let Some(h) = c.handle.take() {
+        h.abort();
+    }
+    c.tx = None;
+    c.fail_count += 1;
+    sources[src].active = sources[src].active.saturating_sub(1);
+    c.dead = true;
     c.busy = false;
-    c.chunk_base_sent = c.sent.load(Ordering::Relaxed);
-    (log)(&format!("[下载器] 补拨通道 {label} (ip {ip_for_log})"));
+    (log)(&format!(
+        "[下载器] 抢活: 空闲通道接管慢通道片, 原 ect {slow_ect:.1}s → 接手 {take_ect:.1}s"
+    ));
+    let _ = tx;
 }
 
-/// ect 体检：在跑的通道按「剩余未下 / 速度」算 ect，切掉大于最小 ect + 1s 的。
-/// 只剩 1 条在跑但慢到爆、且有空闲通道能接手时也切（否则最后一个片会死等卡死通道）。
+/// ect 体检：在跑的通道按「剩余未下 / 速度」算 ect，大于最小 ect + 1s 的全切掉，
+/// 片回待派（断点续传），由派发立即新建通道顶上。
 fn cut_slow(
-    chans: &mut [Chan],
+    chans: &mut Vec<Chan>,
+    sources: &mut Vec<Source>,
     pending: &mut VecDeque<Chunk>,
     retried: &mut std::collections::HashMap<u64, u32>,
     log: &LogFn,
 ) {
     let busy: Vec<usize> = (0..chans.len())
-        .filter(|&i| chans[i].busy && !chans[i].dead)
+        .filter(|&i| {
+            chans[i].busy
+                && !chans[i].dead
+                && chans[i]
+                    .dispatched_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(SPEED_WARMUP_SECS))
+                    .unwrap_or(false)
+        })
         .collect();
     if busy.is_empty() {
         return;
@@ -688,7 +721,6 @@ fn cut_slow(
     let mut cut = 0usize;
     for (k, &i) in busy.iter().enumerate() {
         let should = if i == keep {
-            // 唯一在跑一条：慢到爆且有 idle 能接管才切。
             busy.len() == 1 && idle_exists && ects[k] > TAKE_OVER_SECS
         } else {
             ects[k] > min_ect + CUT_MARGIN_SECS
@@ -696,9 +728,9 @@ fn cut_slow(
         if !should {
             continue;
         }
+        let src = chans[i].src;
         let c = &mut chans[i];
         if let Some(ch) = c.running.take() {
-            // 同一片重派太多次就别再切，免得来回震荡永远下不完。
             if *retried.get(&ch.start).unwrap_or(&0) >= 20 {
                 c.running = Some(ch);
                 continue;
@@ -711,6 +743,7 @@ fn cut_slow(
         }
         c.tx = None;
         c.fail_count += 1;
+        sources[src].active = sources[src].active.saturating_sub(1);
         c.dead = true;
         c.busy = false;
         cut += 1;
@@ -723,69 +756,10 @@ fn cut_slow(
     }
 }
 
-/// 抢活：有空闲通道、待派队列空时，把全场 ect 最大的在跑通道的片抢过来，
-/// 空闲通道续传（.part 已下部分保留），比一比划算才抢。
-fn steal_one(
-    chans: &mut Vec<Chan>,
-    pending: &mut VecDeque<Chunk>,
-    tx: &mpsc::Sender<Msg>,
-    retried: &mut std::collections::HashMap<u64, u32>,
-    log: &LogFn,
-) {
-    // 找空闲活通道。
-    let Some(idle_i) = (0..chans.len())
-        .find(|&i| !chans[i].busy && !chans[i].dead && chans[i].tx.is_some())
-    else {
-        return;
-    };
-    // 找在跑通道里 ect 最大的。
-    let Some(slow_i) = (0..chans.len())
-        .filter(|&i| chans[i].busy && !chans[i].dead)
-        .max_by(|&a, &b| {
-            schedule::current_ect(&chans[a].snap())
-                .partial_cmp(&schedule::current_ect(&chans[b].snap()))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-    else {
-        return;
-    };
-    if slow_i == idle_i {
-        return;
-    }
-    let Some(piece) = chans[slow_i].running else {
-        return;
-    };
-    // 同一片抢太多次就不再抢（防抖动）。
-    if *retried.get(&piece.start).unwrap_or(&0) >= 20 {
-        return;
-    }
-    let slow_ect = schedule::current_ect(&chans[slow_i].snap());
-    let take_ect = schedule::ect_after(&chans[idle_i].snap(), piece.len());
-    if take_ect >= slow_ect {
-        return;
-    }
-    // 切掉慢通道，片回待派。
-    let c = &mut chans[slow_i];
-    if let Some(ch) = c.running.take() {
-        *retried.entry(ch.start).or_insert(0) += 1;
-        pending.push_back(ch);
-    }
-    if let Some(h) = c.handle.take() {
-        h.abort();
-    }
-    c.tx = None;
-    c.fail_count += 1;
-    c.dead = true;
-    c.busy = false;
-    (log)(&format!(
-        "[下载器] 抢活: 空闲通道接管慢通道片, 原 ect {slow_ect:.1}s → 接手 {take_ect:.1}s"
-    ));
-    let _ = tx;
-}
-
 /// 兜底强切：连续多轮全场零速（真全卡了），留进度最多的一条，其余切掉重来。
 fn force_cut(
-    chans: &mut [Chan],
+    chans: &mut Vec<Chan>,
+    sources: &mut Vec<Source>,
     pending: &mut VecDeque<Chunk>,
     retried: &mut std::collections::HashMap<u64, u32>,
     log: &LogFn,
@@ -829,6 +803,7 @@ fn force_cut(
         }
         c.tx = None;
         c.fail_count += 1;
+        sources[c.src].active = sources[c.src].active.saturating_sub(1);
         c.dead = true;
         c.busy = false;
         cut += 1;
@@ -836,9 +811,11 @@ fn force_cut(
     (log)(&format!("[下载器] 连续多轮零速, 强制切 {cut} 条, 待派 {} 片", pending.len()));
 }
 
-/// 派片：待派片逐片给"加上后 ect 最小"的空闲活通道；全没空闲就补拨一条死通道。
+/// 派片：对一片，把所有候选放在一起比 ect——空闲通道（片/它速度）和未建通道
+/// （片/同源均速 + 爬坡 + 建连），谁最小就给谁；未建赢了就建一条派给它。
 fn dispatch(
     chans: &mut Vec<Chan>,
+    sources: &mut Vec<Source>,
     pending: &mut VecDeque<Chunk>,
     tx: &mpsc::Sender<Msg>,
     log: &LogFn,
@@ -847,35 +824,47 @@ fn dispatch(
         let Some(chunk) = pending.pop_front() else {
             break;
         };
-        let mut best: Option<(usize, f64)> = None;
+        // 候选1：空闲通道。
+        let mut best_chan: Option<(usize, f64)> = None;
         for (i, c) in chans.iter().enumerate() {
             if c.busy || c.dead || c.tx.is_none() {
                 continue;
             }
             let v = schedule::ect_after(&c.snap(), chunk.len());
-            if best.map(|(_, bv)| v < bv).unwrap_or(true) {
-                best = Some((i, v));
+            if best_chan.map(|(_, bv)| v < bv).unwrap_or(true) {
+                best_chan = Some((i, v));
             }
         }
-        let i = match best {
-            Some((i, _)) => i,
-            None => {
-                // 没有空闲活通道：补拨一条死通道，优先选失败少的来源。
-                let Some(i) = (0..chans.len())
-                    .filter(|&k| chans[k].dead && chans[k].handle.is_none())
-                    .min_by_key(|&k| chans[k].fail_count)
-                else {
-                    pending.push_front(chunk);
-                    break;
-                };
-                do_revive(chans, i, tx, log);
-                pending.push_front(chunk);
-                match (0..chans.len())
-                    .find(|&k| !chans[k].busy && !chans[k].dead && chans[k].tx.is_some())
-                {
-                    Some(i) => i,
-                    None => break,
+        // 候选2：未建通道（每来源一条，名额内）。
+        let mut best_new: Option<(usize, f64)> = None;
+        for (si, src) in sources.iter().enumerate() {
+            let speed = source_speed(chans, si);
+            let ect = chunk.len() as f64 / speed.max(1.0)
+                + (src.ramp_ms + src.dial_ms) as f64 / 1000.0;
+            if best_new.map(|(_, bv)| ect < bv).unwrap_or(true) {
+                best_new = Some((si, ect));
+            }
+        }
+        // 谁最小。
+        let i = match (best_chan, best_new) {
+            (Some((ci, cv)), Some((si, nv))) => {
+                if cv <= nv {
+                    ci
+                } else {
+                    let before = chans.len();
+                    spawn_chan(chans, sources, si, tx, log);
+                    before // spawn 后新通道就在这个下标
                 }
+            }
+            (Some((ci, _)), None) => ci,
+            (None, Some((si, _))) => {
+                let before = chans.len();
+                spawn_chan(chans, sources, si, tx, log);
+                before
+            }
+            (None, None) => {
+                pending.push_front(chunk);
+                break;
             }
         };
         let c = &mut chans[i];
@@ -887,6 +876,7 @@ fn dispatch(
             c.busy = true;
             c.chunk_base_sent = c.sent.load(Ordering::Relaxed);
             c.running = Some(chunk);
+            c.dispatched_at = Some(Instant::now());
         } else {
             pending.push_front(chunk);
             break;
@@ -903,6 +893,7 @@ async fn worker(
     mut rx: mpsc::Receiver<Chunk>,
     tx: mpsc::Sender<Msg>,
     sent: Arc<AtomicU64>,
+    speed: Arc<AtomicU64>,
     log: LogFn,
 ) {
     let opened = if h1_channel::candidate_ips(&dial_host).is_some() {
@@ -918,7 +909,7 @@ async fn worker(
         }
     };
     while let Some(chunk) = rx.recv().await {
-        match download_chunk(&mut ch, &url, &dial_host, chunk, &sent, &log).await {
+        match download_chunk(&mut ch, &url, &dial_host, chunk, &sent, &speed, &log).await {
             Ok(()) => {
                 let _ = tx.send(Msg::ChunkDone(id, true, None)).await;
             }
@@ -937,6 +928,7 @@ async fn download_chunk(
     dial_host: &str,
     chunk: Chunk,
     sent: &AtomicU64,
+    speed: &AtomicU64,
     log: &LogFn,
 ) -> Result<(), String> {
     let (mut file, have) = cache::open_part_append(chunk.start)?;
@@ -964,6 +956,10 @@ async fn download_chunk(
     let need = chunk.end - from;
     let mut body = resp.into_body();
     let mut written = 0u64;
+    // 本通道自己计时：前 1 秒爬坡不记速，之后每 500ms 刷新一次自己的速度。
+    let t0 = Instant::now();
+    let mut win_start = Instant::now();
+    let mut win_bytes = 0u64;
     while let Some(frame) = body.frame().await {
         let Ok(f) = frame else { break };
         if let Some(d) = f.data_ref() {
@@ -973,11 +969,26 @@ async fn download_chunk(
             file.write_all(d).map_err(|e| format!("写盘失败 {e}"))?;
             written += d.len() as u64;
             sent.fetch_add(d.len() as u64, Ordering::Relaxed);
+            win_bytes += d.len() as u64;
+            let el = win_start.elapsed();
+            if t0.elapsed() >= Duration::from_secs(SPEED_WARMUP_SECS)
+                && el >= Duration::from_millis(500)
+            {
+                let bps = (win_bytes as f64 * 1000.0 / el.as_millis().max(1) as f64) as u64;
+                speed.store(bps, Ordering::Relaxed);
+                win_start = Instant::now();
+                win_bytes = 0;
+            }
             // 读满片长就停：别等服务器关流（keep-alive 不关会让 worker 卡 busy）。
             if written >= need {
                 break;
             }
         }
+    }
+    // 收尾：用整片平均速度（最后一块窗口太短会算出虚高值）。
+    let total_el = t0.elapsed().as_millis().max(1) as u64;
+    if t0.elapsed() >= Duration::from_secs(SPEED_WARMUP_SECS) {
+        speed.store(written.saturating_mul(1000) / total_el, Ordering::Relaxed);
     }
     let _ = file.flush();
     if written < need {

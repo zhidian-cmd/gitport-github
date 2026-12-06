@@ -207,7 +207,8 @@ async function refreshDownload() {
   $('dlBar').style.width = (s.percent || 0).toFixed(1) + '%';
   $('dlPercent').textContent = (s.percent || 0).toFixed(1) + '%';
   $('dlStage').textContent = '状态: ' + (s.stage || '') + (s.error ? ' · ' + s.error : '');
-  $('dlSize').textContent = fmtBytes(s.done || 0) + ' / ' + fmtBytes(s.total || 0);
+  $('dlSize').textContent = fmtBytes(s.done || 0) + ' / ' + fmtBytes(s.total || 0)
+    + (s.speed ? ' · ' + fmtBytes(s.speed) + '/s' : '');
   const chans = s.channels || [];
   $('dlChannels').innerHTML = chans.map(c =>
     '<div class="meta">' + esc(c.label) + ' — ' + fmtBytes(c.done || 0) + (c.alive ? ' · 进行中' : ' · 已停') + '</div>'

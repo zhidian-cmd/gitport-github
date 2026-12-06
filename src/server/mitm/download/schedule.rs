@@ -51,6 +51,7 @@ pub fn global_ect(chans: &[Snap], remaining: u64) -> f64 {
 }
 
 /// 加一条速度为 speed 的新通道后，全局 ect 变成多少（含建连+爬坡成本）。
+#[allow(dead_code)]
 pub fn global_ect_with_new(
     chans: &[Snap],
     remaining: u64,
