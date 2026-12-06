@@ -1,36 +1,25 @@
 //! 孤岛下载器：不挂代理总机、不转发浏览器 Range。
-//! webui 给一个原始 URL 和本地保存路径，本模块：
-//! ① 发 16KB 小片走直连探总大小（这片就是文件开头）；
-//! ② 剩余字节按大小均分成片，平均分给每个镜像 + 一条直连；
-//! ③ 满 3 秒按实测速度从断点重分剩余片（快的多领、慢的少领、零速掐断）；
-//! ④ 各片按偏移写进目标文件，拼成完整文件。
-//! merge.rs 是分片拼装纯工具（shard_fetch 也在用），本模块直接 seek 写偏移，
-//! 各片区间互不重叠，无需拼装缓冲。
+//! 第一期：探路（16KB 并发、首字节赢）→ 按来源数切一次 → 每来源一条通道跑一片 → 合并。
+//! 每片流式落盘 `.cache/tmp/{起点}.part`，断点即文件长度。
+//! merge.rs 是分片拼装纯工具（shard_fetch 也在用），本模块走 cache.rs 自己的落盘。
 
+pub(crate) mod cache;
 pub(crate) mod merge;
+pub(crate) mod probe;
+pub(crate) mod registry;
 
-use crate::server::protocol::empty_body;
+use crate::robot::h1_channel;
 use crate::server::upstream::BROWSER_UA;
 use crate::util::LogFn;
-use bytes::Bytes;
+use http_body_util::BodyExt;
 use serde::Serialize;
-use std::collections::VecDeque;
-use std::io::{Seek, SeekFrom, Write};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::io::Write;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+use tokio::sync::mpsc;
 
-/// 探测片大小：发 16KB 小片探总大小，这片留作文件开头。
-const PROBE_LEN: u64 = 16 * 1024;
-/// 重分决策点：开场 3 秒后按实测速度重切剩余片。
-const REGROUP_AFTER: Duration = Duration::from_secs(3);
-/// 单片目标大小下限：保证片数够多，重分才有意义。
-const CHUNK_MIN: u64 = 256 * 1024;
 /// 单请求响应头预算。
 const HEAD_BUDGET: Duration = Duration::from_secs(20);
-/// 单片体预算。
-const BODY_BUDGET: Duration = Duration::from_secs(120);
-/// 跟跳上限。
-const MAX_REDIRECTS: usize = 6;
 
 /// 单个通道的对外状态。
 #[derive(Clone, Serialize)]
@@ -101,117 +90,43 @@ fn mirror_url(mirror: &str, template: &str, orig_url: &str) -> String {
     }
 }
 
-/// 301/302 相对 Location 解析成绝对 URL。
-fn resolve_location(base: &str, loc: &str) -> String {
-    if loc.starts_with("http://") || loc.starts_with("https://") {
-        return loc.to_string();
-    }
-    if let Some(scheme_at) = base.find("://") {
-        let scheme = &base[..scheme_at];
-        let rest = &base[scheme_at + 3..];
-        let host_end = rest.find('/').unwrap_or(rest.len());
-        let authority = &rest[..host_end];
-        if loc.starts_with('/') {
-            return format!("{scheme}://{authority}{loc}");
-        }
-        let base_path = if host_end < rest.len() {
-            &rest[host_end..]
-        } else {
-            "/"
-        };
-        let dir = base_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        return format!("{scheme}://{authority}{dir}/{loc}");
-    }
-    loc.to_string()
+/// 从 URL 取 host。
+fn host_of(url: &str) -> String {
+    url.split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url)
+        .to_string()
 }
 
-/// 片起点 / 终点：按 16KB 开头之后的偏移切。
-fn chunk_start(i: usize, chunk: u64) -> u64 {
-    PROBE_LEN + i as u64 * chunk
-}
-fn chunk_end(i: usize, chunk: u64, total: u64) -> u64 {
-    chunk_start(i, chunk).saturating_add(chunk).min(total)
+/// 从原始 URL 末尾取文件名：剥掉 ? 后面（签名/参数），空名兜底 download.bin。
+fn file_name_of(url: &str) -> String {
+    let without_query = url.split('?').next().unwrap_or(url);
+    without_query
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download.bin")
+        .to_string()
 }
 
-/// 发一个带 Range 的 GET，跟跳（最多 6 跳），返回 (数据, 总大小)。
-/// 每次请求走 h1.1 通道：按延迟升序逐个 IP 试真实请求，拿到响应头即交付。
-async fn fetch_range(
-    url: String,
-    start: u64,
-    end: u64,
-    log: &LogFn,
-) -> Result<(Bytes, u64), String> {
-    let mut cur = url;
-    for _ in 0..MAX_REDIRECTS {
-        let host = host_of(&cur);
-        let target = cur.clone();
-        let host_hdr = host.clone();
-        let f = crate::robot::h1_channel::fetch(
-            &host,
-            || {
-                // 裸 h1 通道要 origin-form：路径+查询走请求行，Host 单独给头。
-                let uri: http::Uri = target
-                    .parse()
-                    .map_err(|e| format!("URL 解析失败: {e}"))?;
-                let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-                hyper::Request::builder()
-                    .method(http::Method::GET)
-                    .uri(pq)
-                    .header(http::header::HOST, &host_hdr)
-                    .header(http::header::USER_AGENT, BROWSER_UA)
-                    .header(http::header::RANGE, format!("bytes={start}-{end}"))
-                    .body(empty_body())
-                    .map_err(|e| format!("请求构造失败: {e}"))
-            },
-            log,
-            HEAD_BUDGET,
-            BODY_BUDGET,
-        )
-        .await?;
-        if f.status.is_redirection() {
-            if let Some(loc) = f.headers.get(http::header::LOCATION) {
-                let loc = loc.to_str().map_err(|e| format!("跳转地址非法: {e}"))?;
-                cur = resolve_location(&cur, loc);
-                continue;
-            }
-        }
-        if f.status != http::StatusCode::PARTIAL_CONTENT {
-            return Err(format!("期望 206, 实得 {}", f.status));
-        }
-        let total = f
-            .headers
-            .get(http::header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.rsplit('/').next())
-            .and_then(|v| v.parse::<u64>().ok())
-            .ok_or_else(|| "响应缺 Content-Range 总长".to_string())?;
-        return Ok((f.body, total));
-    }
-    Err("跟跳超过上限".to_string())
+/// 保存路径按文件夹处理：建好文件夹，拼上 URL 里自带的文件名，返回完整路径。
+fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
+    let folder = std::path::Path::new(dir);
+    std::fs::create_dir_all(folder).map_err(|e| format!("创建保存文件夹失败: {e}"))?;
+    Ok(folder.join(file_name_of(url)))
 }
 
 /// 通道任务与主控之间的消息。
 enum Msg {
-    /// 某片下载完成：(片起点, 数据, 通道号)。
-    Data(u64, Bytes, usize),
-    /// 某通道收工。
-    Done(usize),
-    /// 某通道失败后退出。
-    Failed(usize, String),
-}
-
-/// 共享调度状态：阶段一各通道领专属片，阶段二从公共池抢片。
-struct Shared {
-    /// 阶段一：每个通道的专属片队列（片索引）。
-    queues: Vec<VecDeque<usize>>,
-    /// 阶段二：公共片池。
-    pool: VecDeque<usize>,
-    /// 1 = 均分阶段，2 = 重分后抢片阶段。
-    phase: u8,
-    /// 每通道已完成字节（实测速度分子）。
-    done: Vec<u64>,
-    /// 每通道是否存活。
-    alive: Vec<bool>,
+    /// 本片新增落盘字节。
+    Data(u64),
+    /// 某片跑完。
+    Done,
+    /// 某片失败。
+    Failed(String),
 }
 
 /// 启动一次下载（后台任务，不阻塞 webui）。
@@ -243,210 +158,133 @@ pub fn start(url: String, path: String, log: LogFn) -> Result<(), String> {
 }
 
 async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
-    // ① 探测：16KB 小片走直连（原 URL），拿总大小；这片留作文件开头。
-    let (head, total) = fetch_range(url.to_string(), 0, PROBE_LEN - 1, log).await?;
-    if head.len() as u64 != PROBE_LEN {
-        return Err(format!("探测片只收到 {}B, 期望 {PROBE_LEN}B", head.len()));
-    }
-    (log)(&format!(
-        "[下载器] 探测完成: 总大小 {total}B, 开头 {}B 已到手",
-        head.len()
-    ));
-    set_status(|s| {
-        s.stage = "分配通道".to_string();
-        s.total = total;
-        s.done = head.len() as u64;
-    });
-
-    // ② 通道清单：每个启用的镜像 + 一条直连（原 URL）。
-    let mut channels: Vec<String> = crate::settings::worker_mirrors()
+    // ① 来源清单：每个启用的镜像 + 一条直连（原 URL）。
+    let mut mirrors: Vec<(String, String)> = crate::settings::worker_mirrors()
         .into_iter()
         .filter(|w| w.on && !w.invalid)
-        .map(|w| mirror_url(&w.url, &w.template, url))
+        .map(|w| (host_of(&w.url), mirror_url(&w.url, &w.template, url)))
         .collect();
-    channels.push(url.to_string()); // 直连垫底
-    let n = channels.len();
+    mirrors.push(("直连".to_string(), url.to_string()));
 
-    // 保存路径是文件夹：建好并拼上 URL 自带的文件名。
-    let full_path = target_path(path, url)?;
-    (log)(&format!("[下载器] 落盘: {}", full_path.display()));
-    // 生成目标文件并预占全长：各片 seek 到自己的偏移写，互不重叠。
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&full_path)
-        .map_err(|e| format!("打开目标文件失败: {e}"))?;
-    file.set_len(total)
-        .map_err(|e| format!("预分配文件失败: {e}"))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| format!("文件定位失败: {e}"))?;
-    file.write_all(&head)
-        .map_err(|e| format!("写入探测片失败: {e}"))?;
-
-    // ③ 把剩余 [PROBE_LEN, total) 切成片。用户明确：总大小要减去 16KB。
-    let remaining = total.saturating_sub(PROBE_LEN);
-    let chunk = CHUNK_MIN.max(remaining / (n as u64 * 8).max(1));
-    let chunk_count = if remaining == 0 {
-        0
-    } else {
-        ((remaining + chunk - 1) / chunk) as usize
-    };
-    // 阶段一均分：片 i 轮转给通道 i % n。
-    let mut queues = vec![VecDeque::new(); n];
-    for i in 0..chunk_count {
-        queues[i % n].push_back(i);
+    // ② 探路：16KB 并发，首字节赢，其余掐断。
+    let probes = probe::probe_all(mirrors, log).await?;
+    let win = probes
+        .iter()
+        .find(|p| p.win)
+        .ok_or_else(|| "探测无赢家".to_string())?;
+    let total = win.total;
+    let head = win.head.clone();
+    if total == 0 {
+        return Err("探测没拿到文件总大小".to_string());
     }
-    let shared = Arc::new(Mutex::new(Shared {
-        queues,
-        pool: VecDeque::new(),
-        phase: 1,
-        done: vec![0u64; n],
-        alive: vec![true; n],
-    }));
+    if head.is_empty() {
+        return Err("探测没拿到第一片".to_string());
+    }
+
+    // ③ 目标路径 + 缓存目录。
+    let full_path = target_path(path, url)?;
+    cache::reset()?;
+    (log)(&format!("[下载器] 落盘: {}", full_path.display()));
+    // 片 0 = [0, 16KB)，赢家已拿到，直接写盘。
+    std::fs::write(cache::part_path(0), &head).map_err(|e| format!("写首片失败: {e}"))?;
+
+    // ④ 账本：每个建连成功的来源一条通道（赢家 id=0，其他 id=1）。
+    let mut reg = registry::Registry::default();
+    for p in &probes {
+        let mut src = registry::Source::new(p.host.clone(), p.url.clone());
+        let id = if p.win { 0 } else { 1 };
+        src.add_channel(id, p.ip.clone(), p.dial_ms, p.ramp_ms);
+        reg.insert(src);
+    }
+
+    // ⑤ 切分：片 0 已有，剩余按来源数切（每来源一片）。
+    let n = probes.len() as u64;
+    let remaining = total.saturating_sub(probe::PROBE_LEN);
+    let chunk = if n == 0 {
+        remaining
+    } else {
+        remaining.div_ceil(n).max(1)
+    };
+    (log)(&format!(
+        "[下载器] 总 {total}B, 首片 {}B, 剩余 {remaining}B 按 {n} 来源切 {chunk}B/片",
+        head.len()
+    ));
+
+    // ⑥ 起跑：每个来源 spawn 一条通道任务跑自己那片。
     set_status(|s| {
         s.stage = "下载中".to_string();
-        s.channels = channels
+        s.total = total;
+        s.done = head.len() as u64;
+        s.channels = probes
             .iter()
-            .enumerate()
-            .map(|(i, u)| ChannelInfo {
-                label: if i + 1 == n {
-                    format!("直连 {}", host_of(u))
+            .map(|p| ChannelInfo {
+                label: if p.host == "直连" {
+                    format!("直连 {}", p.ip)
                 } else {
-                    host_of(u)
+                    p.host.clone()
                 },
                 done: 0,
                 alive: true,
             })
             .collect();
     });
-    (log)(&format!(
-        "[下载器] 剩余 {remaining}B 切成 {chunk_count} 片(每片 {chunk}B), 均分给 {n} 条通道"
-    ));
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Msg>(chunk_count.max(16));
-    let mut handles = Vec::new();
-    for (me, base) in channels.iter().enumerate() {
-        let base = base.clone();
-        let sh = shared.clone();
-        let tx = tx.clone();
+    let (tx, mut rx) = mpsc::channel::<Msg>(64);
+    let mut expect = 0usize;
+    for (i, p) in probes.iter().enumerate() {
+        let start = probe::PROBE_LEN + i as u64 * chunk;
+        if start >= total {
+            break;
+        }
+        let end = (start + chunk).min(total);
+        expect += 1;
+        let host = p.host.clone();
+        let url = p.url.clone();
+        let ip = p.ip.clone();
         let log = log.clone();
-        handles.push(tokio::spawn(async move {
-            loop {
-                // 取片：均分阶段领专属片，重分阶段从公共池抢片。
-                let idx = {
-                    let mut g = sh.lock().unwrap();
-                    if g.phase == 1 {
-                        g.queues[me].pop_front()
-                    } else if g.alive[me] {
-                        g.pool.pop_front()
-                    } else {
-                        None
-                    }
-                };
-                let Some(i) = idx else {
-                    if sh.lock().unwrap().phase == 2 {
-                        let _ = tx.send(Msg::Done(me)).await;
-                        break;
-                    }
-                    // 专属片领完了但还没到重分点：等 50ms 再看。
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                };
-                let s = chunk_start(i, chunk);
-                let e = chunk_end(i, chunk, total);
-                match fetch_range(base.clone(), s, e - 1, &log).await {
-                    Ok((data, _)) => {
-                        let len = data.len() as u64;
-                        {
-                            let mut g = sh.lock().unwrap();
-                            g.done[me] = g.done[me].saturating_add(len);
-                        }
-                        if tx.send(Msg::Data(s, data, me)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        (log)(&format!("[下载器] 通道 {me} 片 {i} 失败: {e}"));
-                        // 失败片的索引退回公共池，交给别的通道重下。
-                        {
-                            let mut g = sh.lock().unwrap();
-                            g.alive[me] = false;
-                            g.phase = 2;
-                            let rest: Vec<usize> = g.queues[me].drain(..).collect();
-                            g.pool.push_back(i);
-                            for r in rest {
-                                g.pool.push_back(r);
-                            }
-                        }
-                        let _ = tx.send(Msg::Failed(me, e)).await;
-                        break;
-                    }
-                }
-            }
-        }));
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            channel_task(host, url, ip, start, end, log, tx).await;
+        });
     }
     drop(tx);
 
-    // ④ 主控：收片写文件 + 3 秒重分。
-    let mut wrote = PROBE_LEN;
+    // ⑦ 收消息。
+    let mut done_bytes = head.len() as u64;
     let mut finished = 0usize;
-    let mut regrouped = false;
-    let regroup_at = tokio::time::Instant::now() + REGROUP_AFTER;
-
-    loop {
-        if regrouped {
-            if finished >= n {
-                break;
+    let mut errs: Vec<String> = Vec::new();
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            Msg::Data(n) => {
+                done_bytes += n;
+                set_status(|s| s.done = done_bytes);
             }
-            let Some(msg) = rx.recv().await else { break };
-            handle_msg(msg, &mut file, &mut wrote, total, &mut finished, log)?;
-        } else {
-            let now = tokio::time::Instant::now();
-            let sleep = if now >= regroup_at {
-                Duration::from_millis(0)
-            } else {
-                regroup_at - now
-            };
-            tokio::select! {
-                msg = rx.recv() => {
-                    let Some(msg) = msg else { break };
-                    handle_msg(msg, &mut file, &mut wrote, total, &mut finished, log)?;
+            Msg::Done => {
+                finished += 1;
+                if finished == expect {
+                    break;
                 }
-                _ = tokio::time::sleep(sleep) => {
-                    regroup(&shared, n, log);
-                    regrouped = true;
+            }
+            Msg::Failed(e) => {
+                errs.push(e);
+                finished += 1;
+                if finished == expect {
+                    break;
                 }
             }
         }
     }
 
-    for h in handles {
-        let _ = h.await;
+    // ⑧ 合并 + 校验。
+    if !errs.is_empty() {
+        (log)(&format!("[下载器] {} 片失败: {}", errs.len(), errs.join("; ")));
     }
-
-    // 重分若没触发（下载在 3 秒内就完了）也要收尾。
-    if !regrouped {
-        let mut g = shared.lock().unwrap();
-        let mut leftover: Vec<usize> = Vec::new();
-        for me in 0..n {
-            leftover.extend(g.queues[me].drain(..));
-        }
-        for r in leftover {
-            g.pool.push_back(r);
-        }
-    }
-
-    file.flush().map_err(|e| format!("刷盘失败: {e}"))?;
-    let final_size = file
-        .metadata()
-        .map_err(|e| format!("读文件元数据失败: {e}"))?
-        .len();
-    if final_size != total {
-        return Err(format!("文件大小不符: {final_size} ≠ {total}"));
+    let written = cache::merge(&full_path)?;
+    if written != total {
+        return Err(format!("合并大小 {written} != 总大小 {total}"));
     }
     (log)(&format!(
-        "[下载器] 完成: {} ({total}B)",
+        "[下载器] 完成: {} ({written}B)",
         full_path.display()
     ));
     set_status(|s| {
@@ -454,115 +292,110 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         s.stage = "完成".to_string();
         s.done = total;
         s.percent = 100.0;
-        for c in &mut s.channels {
+        for c in s.channels.iter_mut() {
             c.alive = false;
         }
     });
     Ok(())
 }
 
-/// 处理一条通道消息：数据按片偏移写文件，进度回状态。
-fn handle_msg(
-    msg: Msg,
-    file: &mut std::fs::File,
-    wrote: &mut u64,
-    total: u64,
-    finished: &mut usize,
-    log: &LogFn,
-) -> Result<(), String> {
-    match msg {
-        Msg::Data(start, data, me) => {
-            file.seek(SeekFrom::Start(start))
-                .map_err(|e| format!("文件定位失败: {e}"))?;
-            file.write_all(&data)
-                .map_err(|e| format!("写片失败: {e}"))?;
-            *wrote = (*wrote).saturating_add(data.len() as u64);
-            set_status(|s| {
-                s.done = *wrote;
-                s.percent = if total == 0 {
-                    0.0
-                } else {
-                    (*wrote as f64 / total as f64 * 100.0).min(100.0)
-                };
-                if let Some(c) = s.channels.get_mut(me) {
-                    c.done = c.done.saturating_add(data.len() as u64);
-                }
-            });
+/// 一条通道跑一片：建通道 → 断点续传 → 流式读体写 .part。
+async fn channel_task(
+    host: String,
+    url: String,
+    ip: String,
+    start: u64,
+    end: u64, // 不含
+    log: LogFn,
+    tx: mpsc::Sender<Msg>,
+) {
+    // 建通道：表内指定 ip，表外系统 DNS。
+    let opened = if h1_channel::candidate_ips(&host).is_some() {
+        h1_channel::open_at(&ip, &log).await
+    } else {
+        h1_channel::open_by_name(&host, &log).await
+    };
+    let mut ch = match opened {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(Msg::Failed(format!("{host}: {e}"))).await;
+            return;
         }
-        Msg::Done(me) => {
-            *finished += 1;
-            set_status(|s| {
-                if let Some(c) = s.channels.get_mut(me) {
-                    c.alive = false;
-                }
-            });
+    };
+    // 断点：已有长度即续传起点。
+    let (mut file, have) = match cache::open_part_append(start) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tx.send(Msg::Failed(format!("{host}: {e}"))).await;
+            return;
         }
-        Msg::Failed(me, e) => {
-            *finished += 1;
-            (log)(&format!("[下载器] 通道 {me} 退出: {e}"));
-            set_status(|s| {
-                if let Some(c) = s.channels.get_mut(me) {
-                    c.alive = false;
-                }
-            });
+    };
+    let from = start + have;
+    if from >= end {
+        let _ = tx.send(Msg::Done).await;
+        return;
+    }
+    // 请求：origin-form + Host 头。
+    let uri: http::Uri = match url.parse() {
+        Ok(u) => u,
+        Err(e) => {
+            let _ = tx.send(Msg::Failed(format!("{host}: URL 解析失败 {e}"))).await;
+            return;
+        }
+    };
+    let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let req = match hyper::Request::builder()
+        .method(http::Method::GET)
+        .uri(pq)
+        .header(http::header::HOST, &host)
+        .header(http::header::USER_AGENT, BROWSER_UA)
+        .header(
+            http::header::RANGE,
+            format!("bytes={from}-{}", end - 1),
+        )
+        .body(crate::server::protocol::empty_body())
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tx.send(Msg::Failed(format!("{host}: 请求构造失败 {e}"))).await;
+            return;
+        }
+    };
+    let resp = match ch.send(req, HEAD_BUDGET).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tx.send(Msg::Failed(format!("{host}: {e}"))).await;
+            return;
+        }
+    };
+    if resp.status() != http::StatusCode::PARTIAL_CONTENT {
+        let _ = tx
+            .send(Msg::Failed(format!("{host}: 期望 206, 实得 {}", resp.status())))
+            .await;
+        return;
+    }
+    // 流式写盘。
+    let mut body = resp.into_body();
+    let mut written = 0u64;
+    while let Some(frame) = body.frame().await {
+        let Ok(f) = frame else { break };
+        if let Some(d) = f.data_ref() {
+            if d.is_empty() {
+                continue;
+            }
+            if let Err(e) = file.write_all(d) {
+                let _ = tx.send(Msg::Failed(format!("{host}: 写盘失败 {e}"))).await;
+                return;
+            }
+            written += d.len() as u64;
+            if tx.send(Msg::Data(d.len() as u64)).await.is_err() {
+                return;
+            }
         }
     }
-    Ok(())
-}
-
-/// 3 秒重分：按各通道已完成字节（实测速度）排优先级，把还没下完的片
-/// 全收进公共池；零完成的通道直接掐断。快通道醒来时从池里多抢，慢的少抢。
-fn regroup(shared: &Arc<Mutex<Shared>>, n: usize, log: &LogFn) {
-    let mut g = shared.lock().unwrap();
-    let mut pool = VecDeque::new();
-    let mut ranks: Vec<(usize, u64)> = (0..n).map(|i| (i, g.done[i])).collect();
-    ranks.sort_by(|a, b| b.1.cmp(&a.1));
-    for i in 0..n {
-        for rest in g.queues[i].drain(..) {
-            pool.push_back(rest);
-        }
-        if g.done[i] == 0 {
-            g.alive[i] = false; // 零速掐断
-        }
-    }
+    let _ = file.flush();
     (log)(&format!(
-        "[下载器] 3 秒重分: 剩余 {} 片进公共池, 零速通道掐断, 前排字节 {:?}",
-        pool.len(),
-        ranks.iter().take(3).map(|(_, d)| *d).collect::<Vec<_>>()
+        "[下载器] {host} 片 [{start},{end}) 完成 {written}B"
     ));
-    g.pool = pool;
-    g.phase = 2;
+    let _ = tx.send(Msg::Done).await;
 }
-
-fn host_of(url: &str) -> String {
-    url.split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or(url)
-        .to_string()
-}
-
-/// 从原始 URL 末尾取文件名：剥掉 ? 后面（签名/参数），空名兜底 download.bin。
-fn file_name_of(url: &str) -> String {
-    let without_query = url.split('?').next().unwrap_or(url);
-    without_query
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("download.bin")
-        .to_string()
-}
-
-/// 保存路径按文件夹处理：建好文件夹，拼上 URL 里自带的文件名，返回完整路径。
-fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
-    let folder = std::path::Path::new(dir);
-    std::fs::create_dir_all(folder)
-        .map_err(|e| format!("创建保存文件夹失败: {e}"))?;
-    Ok(folder.join(file_name_of(url)))
-}
-
-#[cfg(test)]
-#[path = "../../../tests/server/mitm/download_new.rs"]
-mod tests;

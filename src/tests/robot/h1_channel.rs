@@ -14,7 +14,7 @@ fn alpn_advertises_only_http1() {
 }
 
 #[test]
-fn ordered_ips_sorts_by_latency_and_skips_ech() {
+fn candidate_ips_sorts_by_latency_and_skips_ech() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -36,7 +36,7 @@ fn ordered_ips_sorts_by_latency_and_skips_ech() {
         ],
         vec![],
     );
-    let ips = ordered_ips("github.com").expect("host 在表内");
+    let ips = candidate_ips("github.com").expect("host 在表内");
     assert_eq!(
         ips,
         vec!["203.0.113.2", "203.0.113.1", "203.0.113.4"],
@@ -46,16 +46,13 @@ fn ordered_ips_sorts_by_latency_and_skips_ech() {
 }
 
 #[test]
-fn ordered_ips_none_when_host_outside_table() {
+fn candidate_ips_none_when_host_outside_table() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     route::install(vec![], vec![]);
-    assert!(ordered_ips("gh-proxy.com").is_none(), "表外域名返回 None 走系统 DNS");
-}
-
-#[test]
-fn io_err_carries_message() {
-    let e = io_err("测试错误".to_string());
-    assert!(e.to_string().contains("测试错误"));
+    assert!(
+        candidate_ips("gh-proxy.com").is_none(),
+        "表外域名返回 None 走系统 DNS"
+    );
 }
