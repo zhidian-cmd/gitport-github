@@ -385,6 +385,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_tick = Instant::now();
     let mut revive_attempts = 0u32;
+    // 连续"全场零速"的轮数：数据还没到就跳过决策，连续 3 轮才强制切。
+    let mut no_speed_rounds = 0u32;
     loop {
         tokio::select! {
             msg = rx.recv() => {
@@ -435,10 +437,24 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                         snaps.len()
                     ));
                 }
-                // ① ect 体检：切掉慢于最小 ect + 1s 的在跑通道。
-                cut_slow(&mut chans, &mut pending, log);
-                // ② 试建最能拉低全局 ect 的新通道（划算才建）。
-                try_build_best(&mut chans, &mut pending, &tx, log);
+                // 数据驱动：有速度样本才判；全场零速（数据没到）先跳过，连续 3 轮才强制切。
+                let any_speed = chans
+                    .iter()
+                    .any(|c| !c.dead && c.busy && c.speed > 0.0);
+                if any_speed {
+                    no_speed_rounds = 0;
+                    // ① ect 体检：切掉慢于最小 ect + 1s 的在跑通道。
+                    cut_slow(&mut chans, &mut pending, log);
+                    // ② 试建最能拉低全局 ect 的新通道（划算才建）。
+                    try_build_best(&mut chans, &mut pending, &tx, log);
+                } else {
+                    no_speed_rounds += 1;
+                    if no_speed_rounds >= 3 {
+                        // 连续 3 轮一个字节都没采到：真全卡了，强制切掉除进度最多之外的重来。
+                        force_cut(&mut chans, &mut pending, log);
+                        no_speed_rounds = 0;
+                    }
+                }
                 // ③ 派片。
                 dispatch(&mut chans, &mut pending, &tx, log);
                 // 全灭检测：还有片没派完但一条活通道都没有 → 计次，超限失败（防死循环）。
@@ -640,6 +656,38 @@ fn cut_slow(chans: &mut [Chan], pending: &mut VecDeque<Chunk>, log: &LogFn) {
             pending.len()
         ));
     }
+}
+
+/// 兜底强切：连续多轮全场零速（真全卡了），留进度最多的一条，其余切掉重来。
+fn force_cut(chans: &mut [Chan], pending: &mut VecDeque<Chunk>, log: &LogFn) {
+    let busy: Vec<usize> = (0..chans.len())
+        .filter(|&i| chans[i].busy && !chans[i].dead)
+        .collect();
+    if busy.len() <= 1 {
+        return;
+    }
+    let keep = *busy
+        .iter()
+        .max_by_key(|&&i| chans[i].sent.load(Ordering::Relaxed))
+        .unwrap();
+    let mut cut = 0usize;
+    for &i in &busy {
+        if i == keep {
+            continue;
+        }
+        let c = &mut chans[i];
+        if let Some(ch) = c.running.take() {
+            pending.push_back(ch);
+        }
+        if let Some(h) = c.handle.take() {
+            h.abort();
+        }
+        c.tx = None;
+        c.dead = true;
+        c.busy = false;
+        cut += 1;
+    }
+    (log)(&format!("[下载器] 连续多轮零速, 强制切 {cut} 条, 待派 {} 片", pending.len()));
 }
 
 /// 派片：待派片逐片给"加上后 ect 最小"的空闲活通道；全没空闲就补拨一条死通道。

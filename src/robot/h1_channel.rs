@@ -158,6 +158,11 @@ pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H1Channel, String> 
     .map_err(|_| format!("{host} 系统 DNS 拨号超时"))?
     .map_err(|e| format!("{host} 系统 DNS 连接失败: {e}"))?;
     let _ = tcp.set_nodelay(true);
+    // 记真实连上的 IP（不是域名），补拨/日志都用它。
+    let peer_ip = tcp
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| host.to_string());
     let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
         .await
         .map_err(|e| format!("{host} 系统 DNS 拨号: {e}"))?;
@@ -178,9 +183,9 @@ pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H1Channel, String> 
         }
         drop(driver);
     });
-    (log)(&format!("[h1通道] {host} 走系统 DNS 建连 {dial_ms}ms"));
+    (log)(&format!("[h1通道] {host} 走系统 DNS 建连 {dial_ms}ms ({peer_ip})"));
     Ok(H1Channel {
-        ip: host.to_string(),
+        ip: peer_ip,
         dial_ms,
         inner,
         close,
