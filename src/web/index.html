@@ -59,6 +59,7 @@
       <a href="#overview" class="item" data-view="overview"><span>概</span><span>览</span></a>
       <a href="#logs"     class="item" data-view="logs"><span>日</span><span>志</span></a>
       <div class="nav-group">控制</div>
+      <a href="#download" class="item" data-view="download"><span>下</span><span>载</span></a>
       <a href="#mirrors"  class="item" data-view="mirrors"><span>镜</span><span>像</span></a>
       <a href="#settings" class="item" data-view="settings"><span>设</span><span>置</span></a>
     </nav>
@@ -102,6 +103,31 @@
           </div>
         </div>
 
+      </section>
+
+      <!-- 下载 -->
+      <section id="view-download" class="view">
+        <div class="panel">
+          <h2>下载文件</h2>
+          <p class="hint">填写原始地址与本地保存路径，程序按镜像和直连切分并行下载，3 秒后按实测速度重新分配。</p>
+          <div class="field">
+            <label for="dlUrl">下载 URL</label>
+            <input id="dlUrl" class="text-input" type="text" placeholder="https://github.com/owner/repo/releases/download/.../file.exe" />
+          </div>
+          <div class="field">
+            <label for="dlPath">保存路径</label>
+            <input id="dlPath" class="text-input" type="text" placeholder="D:\Downloads\file.exe" />
+          </div>
+          <button class="btn primary" id="dlStart" style="margin-top:12px">开始下载</button>
+          <span id="dlMsg" class="hint" style="margin-left:12px"></span>
+
+          <div id="dlProgress" style="margin-top:20px; display:none">
+            <div class="addr-row"><div class="bar"><div class="bar-fill" id="dlBar"></div></div><span id="dlPercent" class="meta">0%</span></div>
+            <div class="meta" id="dlStage" style="margin-top:8px"></div>
+            <div class="meta" id="dlSize" style="margin-top:4px"></div>
+            <div id="dlChannels" style="margin-top:12px"></div>
+          </div>
+        </div>
       </section>
 
       <!-- 自定义镜像 -->

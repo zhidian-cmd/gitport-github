@@ -1,4 +1,4 @@
-﻿//! 上游工具房：h2/h1.1 开流原语 + 镜像连接器 + 头规则。
+﻿//! 上游工具房：h2 开流原语 + 镜像连接器 + 头规则。
 //! 通道账本在 pool/ledger.rs，搭建在 robot/，统一取用走 pool::get_or_build。
 use super::protocol::{empty_body, BoxBody};
 use crate::pool::ledger::{conn_pool, now_secs, H2Upstream};
@@ -273,77 +273,6 @@ pub fn mirror_client(log: &LogFn) -> &'static LegacyClient<MirrorConnector, BoxB
 }
 pub const MAX_REPLAY_BODY: usize = 1024 * 1024;
 
-// ---- h1.1 通道：一条 TCP 连接 = 一个 http/1.1 驱动 = 一次一个请求 ----
-// 建连与消费都归 download 门（h1.1 优选机器人），本文件只出句柄与开流原语。
-
-/// h1.1 通道句柄：一次只跑一个请求，多条通道各跑各的——独立 TCP 拥塞窗口
-/// 互不连累。Drop 即通知驱动断 IO。
-pub struct H1Upstream {
-    /// 主动关闭信号：不要了 notify 一下，驱动退出即断 IO。
-    pub close: Arc<tokio::sync::Notify>,
-    pub(crate) send: hyper::client::conn::http1::SendRequest<BoxBody>,
-}
-
-impl Drop for H1Upstream {
-    fn drop(&mut self) {
-        self.close.notify_one();
-    }
-}
-
-/// h1.1 开流：ready 后发请求（一次一个，正好"通道"语义），预算罩响应头。
-pub(crate) async fn stream_on_h1(
-    up: &mut H1Upstream,
-    req: Request<BoxBody>,
-    budget: Duration,
-) -> Result<Response<BoxBody>, String> {
-    let fut = async {
-        up.send
-            .ready()
-            .await
-            .map_err(|e| format!("h1.1 连接不可用: {e}"))?;
-        up.send
-            .send_request(req)
-            .await
-            .map_err(|e| format!("h1.1 请求失败: {e}"))
-    };
-    match tokio::time::timeout(budget, fut).await {
-        Ok(r) => r.map(|resp| {
-            // http1 体是 Incoming：包成统一 BoxBody（io::Error 口径）。
-            resp.map(|b| BoxBody::new(BodyExt::map_err(b, std::io::Error::other)))
-        }),
-        Err(_) => Err(ERR_BUDGET_TIMEOUT.to_string()),
-    }
-}
-
-/// http/1.1 握手：连接交给驱动任务——关闭信号或服务端断开即退出断 IO
-/// （客户端 http1 无优雅收尾，Drop 即关连接）。
-pub async fn h1_from_dialed(
-    host: &str,
-    conn_io: Dialed,
-) -> Result<H1Upstream, String> {
-    let (send, mut conn) = tokio::time::timeout(
-        Duration::from_secs(crate::config::H1_HANDSHAKE_TIMEOUT_SECS),
-        hyper::client::conn::http1::handshake(TokioIo::new(conn_io)),
-    )
-    .await
-    .map_err(|_| {
-        format!(
-            "h1.1 握手超时({}s): {host}",
-            crate::config::H1_HANDSHAKE_TIMEOUT_SECS
-        )
-    })?
-    .map_err(|e| format!("h1.1 握手失败: {e}"))?;
-    let close = Arc::new(tokio::sync::Notify::new());
-    let close2 = close.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = close2.notified() => {}
-            _ = &mut conn => {}
-        }
-        drop(conn); // 通知关闭或服务端断开：Drop 即断 IO
-    });
-    Ok(H1Upstream { close, send })
-}
 /// 客户端是否接受指定压缩编码：裸 token = 默认接受；q=0/0.0/0.000 = 明确拒绝。
 fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
     let Some(v) = req

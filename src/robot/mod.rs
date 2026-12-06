@@ -82,7 +82,22 @@ const _: () = assert!(
 );
 
 /// host 三类：内容域/下载域竞速取最速；其余单通道串发。
-/// 下载域在总机只是回退路径（正常流量被下载门截走），行为对齐内容域。
+/// 下载域清单（硬编码，与资产域/缓存判定同风格）。
+const DOWNLOAD_HOSTS: [&str; 6] = [
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "user-images.githubusercontent.com",
+    "private-user-images.githubusercontent.com",
+    "media.githubusercontent.com",
+];
+
+fn is_download_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    DOWNLOAD_HOSTS.contains(&h.as_str())
+}
+
+/// 下载域拨号行为对齐内容域。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HostClass {
     Content,
@@ -95,7 +110,7 @@ pub(crate) enum HostClass {
 pub(crate) fn host_class(host: &str) -> HostClass {
     if route::is_content(host) {
         HostClass::Content
-    } else if crate::server::mitm::download::is_download_host(host) {
+    } else if is_download_host(host) {
         HostClass::Download
     } else {
         HostClass::Session

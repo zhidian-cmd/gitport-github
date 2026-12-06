@@ -147,6 +147,12 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
             border-radius:8px;padding:8px 11px;font:12.5px var(--mono);color:var(--txt);outline:none;
             transition:border-color .15s}
 .text-input:focus{border-color:var(--green-line)}
+/* 孤岛下载器：字段 + 进度条 */
+.field{margin-top:14px}
+.field label{display:block;font-size:12.5px;color:var(--faint);margin-bottom:2px}
+.field .text-input{margin-top:4px;max-width:680px}
+.bar{height:8px;background:var(--panel-3);border-radius:999px;overflow:hidden;flex:1;min-width:120px}
+.bar-fill{height:100%;background:#238636;border-radius:999px;transition:width .25s}
 /* 用法试探没过：标红不进链，留着让用户改或删 */
 .text-input.invalid{border-color:var(--red-line);color:var(--red)}
 .text-input::placeholder{color:var(--faint)}

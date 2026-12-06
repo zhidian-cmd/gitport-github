@@ -16,13 +16,14 @@ use std::time::{Duration, Instant};
 mod shard_fetch;
 pub(crate) mod download;
 mod entry;
+mod mirror_discover;
  mod page_cache;
  mod switchboard;
 pub(crate) mod quiet;
 mod redirect_memo;
 
-// 平铺导出：镜像注册的用法试探入口（download 门本体在 switchboard 分诊）。
-pub(crate) use download::discover_template;
+// 平铺导出：镜像注册的用法试探入口。
+pub(crate) use mirror_discover::discover_template;
 use defuse::gh_defuse;
 
 pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> bool {

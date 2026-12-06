@@ -111,6 +111,7 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             axum::routing::post(api_github_pac),
         )
         .route("/api/show", axum::routing::post(api_show))
+        .route("/api/download", axum::routing::post(api_download).get(api_download_status))
         .route(
             "/api/probe",
             axum::routing::get(api_probe_status).post(api_probe),
@@ -343,6 +344,36 @@ async fn api_logs_clear(State(st): State<Arc<App>>) -> Response {
 #[derive(Deserialize)]
 struct OnBody {
     on: bool,
+}
+
+#[derive(Deserialize)]
+struct DownloadBody {
+    url: String,
+    path: String,
+}
+
+/// 启动下载：URL + 本地保存路径交给孤岛下载器。
+async fn api_download(
+    State(st): State<Arc<App>>,
+    axum::Json(body): axum::Json<DownloadBody>,
+) -> Response {
+    let url = body.url.trim().to_string();
+    let path = body.path.trim().to_string();
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return write_json(&serde_json::json!({"ok": false, "error": "URL 须以 http(s):// 开头"}));
+    }
+    if path.is_empty() {
+        return write_json(&serde_json::json!({"ok": false, "error": "请填写保存路径"}));
+    }
+    match crate::server::mitm::download::start(url, path, st.log_fn()) {
+        Ok(()) => write_json(&serde_json::json!({"ok": true})),
+        Err(e) => write_json(&serde_json::json!({"ok": false, "error": e})),
+    }
+}
+
+/// 查下载进度。
+async fn api_download_status(State(_st): State<Arc<App>>) -> Response {
+    write_json(&crate::server::mitm::download::status())
 }
 
 #[derive(Deserialize)]

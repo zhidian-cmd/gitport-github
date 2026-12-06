@@ -310,32 +310,6 @@ pub async fn dial_one(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> 
     dial_one_inner(ip, tls_handshake).await
 }
 
-/// 拨一条 h1.1（通道架用）：闸门内 TCP + TLS，ALPN 只报 http/1.1，无 SNI 不验证书。
-pub async fn dial_one_h1(ip: &str) -> std::io::Result<Dialed> {
-    let _permit = gate_acquire().await;
-    let addr = format!("{ip}:{}", dial_port());
-    let tcp = tokio::time::timeout(
-        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
-        TcpStream::connect(&addr),
-    )
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP 拨号超时"))??;
-    let _ = tcp.set_nodelay(true);
-    let mut ssl = client_ssl()?;
-    ssl.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
-    let tls = tls_handshake(ssl, tcp, "h1.1 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
-    // 快速失败：报价 h1.1 只可能回它或空，回别的即服务器不守约。
-    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-    if !proto.is_empty() && proto != b"http/1.1" {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!("上游未协商出 http/1.1(得到 {:?})", String::from_utf8_lossy(proto)),
-        ));
-    }
-    Ok(Dialed::Tls(tls))
-}
-
 /// ECH 拨号原语：TCP → 双信封 TLS，真名锁进加密内层，外层 SNI = 公钥公共名（GFW 只见外层）；
 /// 服务器拒收内层即作废钥匙重拉；不参与会话缓存。
 pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Result<Dialed> {

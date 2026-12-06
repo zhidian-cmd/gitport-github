@@ -31,8 +31,6 @@ pub const TCP_CONNECT_TIMEOUT_MS: u64 = 1150;
 pub const TLS_HANDSHAKE_TIMEOUT_MS: u64 = 1350;
 /// h2 SETTINGS 握手限时：防对端装死永久持有 per-host 拨号锁。
 pub const H2_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
-/// h1.1 握手限时：同 h2 语义，防对端装死。
-pub const H1_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 
 /// 闲置（无在途流）超 20s 即焚通道；无探活机制。
 pub const CONN_IDLE_RETIRE_SECS: u64 = 20;

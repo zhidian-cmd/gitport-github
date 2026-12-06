@@ -1,9 +1,8 @@
-//! 总机：URL 级分诊单点，进门判一次即分流——缓存近路/302 近路/分片/下载门/直连。
+//! 总机：URL 级分诊单点，进门判一次即分流——缓存近路/302 近路/分片/直连。
 use super::super::protocol::{empty_body, full_body, BoxBody, REQUEST_BUDGET};
 use super::super::upstream::{stream_on, ERR_BUDGET_TIMEOUT};
 use super::{
-    download, gh_defuse, mitm_unavailable, page_cache, path_of, quiet, redirect_memo, shard_fetch,
-    UpstreamInfo,
+    gh_defuse, mitm_unavailable, page_cache, path_of, quiet, redirect_memo, shard_fetch, UpstreamInfo,
 };
 use crate::pool;
 use crate::util::LogFn;
@@ -12,7 +11,7 @@ use http::{Method, StatusCode};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// 简单请求判定：GET/HEAD 才有下载门/缓存语义。
+/// 简单请求判定：GET/HEAD 才有缓存语义。
 fn is_simple(method: &Method) -> bool {
     matches!(method, &Method::GET | &Method::HEAD)
 }
@@ -46,16 +45,6 @@ pub(in crate::server::mitm) fn takes(host: &str, path_with_query: &str) -> bool 
     let path = path_with_query.split('?').next().unwrap_or("");
     let lower = path.to_ascii_lowercase();
     MEDIA_EXTS.iter().any(|e| lower.ends_with(e))
-}
-
-/// 下载门资格：GET + 认得的 Range（bytes=A-B / A-）才归门；畸形/多段/后缀不算。
-pub(in crate::server::mitm) fn wants(method: &Method, headers: &http::HeaderMap) -> bool {
-    method == Method::GET
-        && headers
-            .get("range")
-            .and_then(|v| v.to_str().ok())
-            .and_then(download::parse_range)
-            .is_some()
 }
 
 /// 全路由分诊：Ok = (响应, 真路由名)，包装交调用方；Err = 最终应答。
@@ -104,13 +93,6 @@ pub(super) async fn dispatch(
     {
         let resp = shard_fetch::serve(log, req, host).await;
         return Ok((resp, "shard"));
-    }
-    // 下载门：GET + 认得的 Range 全归门（资格前置，与分片同构）。
-    // 门内自理镜像+直连，全灭 502。
-    if is_simple(out_body.method()) && wants(out_body.method(), out_body.headers()) {
-        if let Some(resp) = download::enter(log, out_body, host, info).await {
-            return Ok((resp, "download"));
-        }
     }
     let mut resp = match get_direct(log, out_body, host, info, replay).await {
         Ok(r) => r,
