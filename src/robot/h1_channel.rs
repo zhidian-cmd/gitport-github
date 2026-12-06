@@ -1,13 +1,17 @@
-//! h1.1 通道一条龙：host → 候选 IP（先查路由表、表外才系统 DNS）→ 按延迟升序逐个试
-//! → 拨号（ALPN 只报 http/1.1）→ 计时 → hyper http1 握手 → 直接发真实请求当验活。
+//! h1.1 通道一条龙：host → 候选 IP（先查路由表、表外才系统 DNS）→ 拨号（ALPN 只报
+//! http/1.1）→ 计时 → hyper http1 握手 → 发真实请求当验活。
 //!
-//! 握手成功不等于能用：表内有些 IP 握手能过、请求却卡死，所以每个 IP 都拿真实请求
-//! 去试，拿到响应头才算通，卡住超时就换下一个 IP（并记死亡退避）。
-//! h1.1 一条连接一次一个请求：每个 IP 一次 open + 一次请求，跑完即弃。
+//! 按 host 分类（与 h2 共用 host_class）：
+//! - 会话域（github.com 等）：按延迟升序串行逐个试；握手成功不等于能用，拿真实请求
+//!   验活，卡住超时换下一个（并记死亡退避）。
+//! - 内容域（release-assets 等要抢速度的资产域）：并发拨多个 IP，谁先拿到可用响应头
+//!   谁赢、其余当场掐断；赢家继续读体，输家只亏了建连不吃带宽。
+//! h1.1 一条连接一次一个请求：每片一次 open + 一次请求，跑完即弃。
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use crate::pool::route;
 use crate::robot::hands::{self as hands};
+use crate::robot::{host_class, HostClass};
 use crate::server::protocol::BoxBody;
 use crate::util::LogFn;
 use bytes::Bytes;
@@ -122,14 +126,23 @@ async fn open_on_ip(ip: &str, host: &str) -> io::Result<H1Channel> {
     })
 }
 
-/// 在一个 IP 上发一次请求并读完整体；任何环节失败都返回 Err（调用方换下一个 IP）。
-async fn fetch_on_ip(
+/// 竞速赢家：响应头 + 还活着的通道（赢家在这条通道上继续读体）。
+struct HeadWin {
+    resp: hyper::Response<hyper::body::Incoming>,
+    dial_ms: u64,
+    ip: String,
+    /// 通道整体持有到读体结束（其 Drop 才断连接）。
+    _ch: H1Channel,
+}
+
+/// 在单个 IP 上拨号 + 发请求，只拿到响应头就返回（不读体）。
+/// 竞速拿到响应头才需要读体；串行也用它，随后统一读体。
+async fn open_and_send(
     ip: &str,
     host: &str,
     req: hyper::Request<BoxBody>,
     head_budget: Duration,
-    body_budget: Duration,
-) -> Result<Fetched, String> {
+) -> Result<HeadWin, String> {
     let mut ch = open_on_ip(ip, host)
         .await
         .map_err(|e| format!("{ip} 拨号: {e}"))?;
@@ -141,6 +154,25 @@ async fn fetch_on_ip(
         .await
         .map_err(|_| format!("{ip} 响应头预算超时"))?
         .map_err(|e| format!("{ip} 请求失败: {e}"))?;
+    Ok(HeadWin {
+        resp,
+        dial_ms: ch.dial_ms,
+        ip: ip.to_string(),
+        _ch: ch,
+    })
+}
+
+/// 读完响应体，组 Fetched。
+async fn read_body(
+    win: HeadWin,
+    body_budget: Duration,
+) -> Result<Fetched, String> {
+    let HeadWin {
+        resp,
+        dial_ms,
+        ip,
+        _ch,
+    } = win;
     let (parts, body) = resp.into_parts();
     let body = tokio::time::timeout(body_budget, body.collect())
         .await
@@ -151,9 +183,21 @@ async fn fetch_on_ip(
         status: parts.status,
         headers: parts.headers,
         body,
-        dial_ms: ch.dial_ms,
-        ip: ip.to_string(),
+        dial_ms,
+        ip,
     })
+}
+
+/// 一个 IP：拨号 → 请求 → 读完体（串行用）。
+async fn fetch_on_ip(
+    ip: &str,
+    host: &str,
+    req: hyper::Request<BoxBody>,
+    head_budget: Duration,
+    body_budget: Duration,
+) -> Result<Fetched, String> {
+    let win = open_and_send(ip, host, req, head_budget).await?;
+    read_body(win, body_budget).await
 }
 
 /// 表外域名：系统 DNS 真名拨一次，发请求读完整体。
@@ -245,23 +289,34 @@ pub async fn fetch<F>(
 where
     F: Fn() -> Result<hyper::Request<BoxBody>, String>,
 {
-    // 来源一：路由表候选 IP，按延迟升序 + 游标置顶逐个试真实请求。
+    // 来源一：路由表候选 IP。
     if let Some(ips) = ordered_ips(host) {
         if ips.is_empty() {
             // 表内有行但候选全在冷却：不问系统 DNS，直接失败。
             return Err(format!("{host} 候选 IP 全部冷却中"));
         }
+        // 内容域（资产域）要抢速度：多 IP 并发拨，首胜即收。
+        if matches!(host_class(host), HostClass::Content | HostClass::Download) {
+            return race(ips, host, &build_req, log, head_budget, body_budget).await;
+        }
+        // 会话域：按延迟升序串行逐个试。
         let mut last: Option<String> = None;
         for ip in ips {
             let req = build_req()?;
             match fetch_on_ip(&ip, host, req, head_budget, body_budget).await {
-                Ok(f) => {
+                // 2xx/3xx 才算这个 IP 可用；4xx/5xx（风控/限流/坏网关）当失败换下一个。
+                Ok(f) if f.status.is_success() || f.status.is_redirection() => {
                     hands::cursor_note(host, &ip, true);
                     (log)(&format!(
                         "[h1通道] {host} 走表内 {} (建连 {}ms)",
                         f.ip, f.dial_ms
                     ));
                     return Ok(f);
+                }
+                Ok(f) => {
+                    let e = format!("{ip} 状态 {}", f.status);
+                    (log)(&format!("[h1通道] {host} {e}, 换下一个 IP"));
+                    last = Some(e);
                 }
                 Err(e) => {
                     hands::note_dead(&ip);
@@ -275,6 +330,68 @@ where
     }
     // 来源二：表外域名 → 系统 DNS 真名拨。
     fetch_by_name(host, build_req()?, log, head_budget, body_budget).await
+}
+
+/// 内容域竞速：每个 IP 各开一条 h1.1 通道并发发请求，谁先拿到可用响应头谁赢，
+/// 其余当场掐断（只亏建连不吃带宽），赢家在自己通道上读完体。
+async fn race<F>(
+    ips: Vec<String>,
+    host: &str,
+    build_req: &F,
+    log: &LogFn,
+    head_budget: Duration,
+    body_budget: Duration,
+) -> Result<Fetched, String>
+where
+    F: Fn() -> Result<hyper::Request<BoxBody>, String>,
+{
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<HeadWin, (String, String)>>(ips.len());
+    let mut handles = Vec::new();
+    for ip in ips.iter() {
+        let req = build_req()?;
+        let tx = tx.clone();
+        let host = host.to_string();
+        let ip = ip.clone();
+        handles.push(tokio::spawn(async move {
+            let r = open_and_send(&ip, &host, req, head_budget)
+                .await
+                .map_err(|e| (ip, e));
+            let _ = tx.send(r).await;
+        }));
+    }
+    drop(tx);
+    (log)(&format!("[h1通道] {host} {} 路并发竞速", ips.len()));
+    let mut last: Option<String> = None;
+    let mut winner: Option<HeadWin> = None;
+    while let Some(r) = rx.recv().await {
+        match r {
+            // 2xx/3xx 才算可用；4xx/5xx 当失败继续等别的 IP。
+            Ok(win) if win.resp.status().is_success() || win.resp.status().is_redirection() => {
+                winner = Some(win);
+                break;
+            }
+            Ok(win) => {
+                let e = format!("{} 状态 {}", win.ip, win.resp.status());
+                last = Some(e);
+            }
+            Err((ip, e)) => {
+                hands::note_dead(&ip);
+                (log)(&format!("[h1通道] {host} {ip} {e}"));
+                last = Some(format!("{ip} {e}"));
+            }
+        }
+    }
+    for h in &handles {
+        h.abort(); // 赢家已定，其余当场掐断
+    }
+    let win = winner.ok_or_else(|| last.unwrap_or_else(|| format!("{host} 并发全灭")))?;
+    let f = read_body(win, body_budget).await?;
+    hands::cursor_note(host, &f.ip, true);
+    (log)(&format!(
+        "[h1通道] {host} 竞速胜出 {} (建连 {}ms)",
+        f.ip, f.dial_ms
+    ));
+    Ok(f)
 }
 
 fn io_err(msg: String) -> io::Error {

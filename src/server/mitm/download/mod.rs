@@ -145,12 +145,19 @@ async fn fetch_range(
     for _ in 0..MAX_REDIRECTS {
         let host = host_of(&cur);
         let target = cur.clone();
+        let host_hdr = host.clone();
         let f = crate::robot::h1_channel::fetch(
             &host,
             || {
+                // 裸 h1 通道要 origin-form：路径+查询走请求行，Host 单独给头。
+                let uri: http::Uri = target
+                    .parse()
+                    .map_err(|e| format!("URL 解析失败: {e}"))?;
+                let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
                 hyper::Request::builder()
                     .method(http::Method::GET)
-                    .uri(&target)
+                    .uri(pq)
+                    .header(http::header::HOST, &host_hdr)
                     .header(http::header::USER_AGENT, BROWSER_UA)
                     .header(http::header::RANGE, format!("bytes={start}-{end}"))
                     .body(empty_body())
