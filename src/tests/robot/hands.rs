@@ -12,7 +12,7 @@ fn tmp_seq() -> usize {
 
 const OFFICIAL_HOST: &str = "foobar.com";
 
-fn boring_test_dir() -> Option<std::path::PathBuf> {
+pub(crate) fn boring_test_dir() -> Option<std::path::PathBuf> {
     if let Ok(d) = std::env::var("BORING_TEST_DIR") {
         let p = std::path::PathBuf::from(d);
         return (p.join("cert.pem").exists()).then_some(p);
@@ -35,7 +35,8 @@ fn boring_test_dir() -> Option<std::path::PathBuf> {
     None
 }
 
-fn official_material() -> Option<(String, String)> {
+/// boring 自带测试证书（证书链 PEM, 私钥 PEM）；MITM 下载门的本机假上游也在用。
+pub(crate) fn official_material() -> Option<(String, String)> {
     let dir = boring_test_dir()?;
     let cert = std::fs::read_to_string(dir.join("cert.pem")).ok()?;
     let root = std::fs::read_to_string(dir.join("root-ca.pem")).ok()?;

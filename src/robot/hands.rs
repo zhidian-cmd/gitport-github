@@ -633,4 +633,4 @@ pub(crate) fn dial_candidates(host: &str) -> Vec<route::NodeIp> {
 
 #[cfg(test)]
 #[path = "../tests/robot/hands.rs"]
-mod tests;
+pub(crate) mod tests; // 测试证书材料定位给 MITM 下载门的本机假上游复用

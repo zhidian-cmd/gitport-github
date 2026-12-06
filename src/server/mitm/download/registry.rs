@@ -13,7 +13,7 @@ const CAP: usize = 256;
 struct Entry {
     /// 对象总长（第一片响应 Content-Range 抄来；未知 None，后续片可补）。
     total: Option<u64>,
-    /// 首片竞速是否已发起（true = 后续片直接进调度，不再建队）。
+    /// 竞速是否赛完（true = 后续片直接进调度，不再建队；被客户端掐断不算赛完）。
     raced: bool,
     /// 已交付区间（升序合并态）：精准收尸判据——盖满 [0,总长) 即下载完成。
     covered: Vec<(u64, u64)>,
@@ -27,7 +27,7 @@ fn table() -> &'static Mutex<HashMap<String, Entry>> {
 }
 
 /// 登记一笔：URL 首次带 Range 到达时调用。
-/// 返回 true = 这是首片（调用方要建队竞速）；false = 已登记过的后续片。
+/// 返回 true = 首次登记；false = 已登记过。是不是首片由门另看 raced（竞速赛完了没有）。
 /// 首片顺手把响应抄来的总长记上；总长未知记 None。
 pub(crate) fn register(url: &str, total: Option<u64>) -> bool {
     let mut g = table().lock().unwrap();
@@ -62,14 +62,15 @@ pub(crate) fn register(url: &str, total: Option<u64>) -> bool {
     }
 }
 
-/// 首片竞速已发起（门在竞速组织完/放弃后置位；此后同 URL 不再建队）。
+/// 竞速赛完（门在竞速收场后置位，成功失败都算；被客户端掐断不置位）。
+/// 此后同 URL 不再建队。
 pub(crate) fn mark_raced(url: &str) {
     if let Some(e) = table().lock().unwrap().get_mut(url) {
         e.raced = true;
     }
 }
 
-/// 该 URL 的首片竞速是否已发起过。
+/// 该 URL 的竞速是否赛完过（门按它判首片：没赛完的请求照样重赛）。
 pub(crate) fn raced(url: &str) -> bool {
     table().lock().unwrap().get(url).is_some_and(|e| e.raced)
 }

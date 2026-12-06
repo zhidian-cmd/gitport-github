@@ -5,6 +5,7 @@
 //! 每条腿头一到就拉体，数据先攒着、字节进交付计数（助手测速）；
 //! 主流程不计时，活着的腿都拿到助手结算的实测速度后最快的当赢家，
 //! 赢家攒下的字节先交客户端再接着流，其余腿掐掉。
+//! 竞速被客户端掐断不算赛完：同一文件的下一个请求照样重赛（按"赛完了没有"判首片）。
 //! 后续片：调度台 ECT 裁决——空闲按号领用 / 忙碌排队等回执 / 新建赢才建；
 //! 失败换腿重派，供数方流完自动服务排队片。资格判定在总机
 //! （wants：GET + 认得的 Range）；无 Range 整拉走总机普通通道。
@@ -44,6 +45,17 @@ use wire::LegFail;
 
 /// 总长未知时 open-ended 片的估计字节（ECT 排程用，只影响派发不影响正确性）。
 const SLICE_DEFAULT: u64 = 4 * 1024 * 1024;
+
+/// 片字节：Range 区间长（open-ended 用总长截尾，总长未知按估计值）。
+fn slice_len(range_start: u64, range_end: Option<u64>, total: Option<u64>) -> u64 {
+    match range_end {
+        Some(end) => end.saturating_sub(range_start).saturating_add(1),
+        None => total
+            .map(|t| t.saturating_sub(range_start))
+            .filter(|n| *n > 0)
+            .unwrap_or(SLICE_DEFAULT),
+    }
+}
 /// 后续片派发失败换腿重试上限（初次 + 2 次重试）。
 const DISPATCH_RETRIES: u32 = 2;
 /// 会话兜底收尸的闲置线：无完成信号的残局（取消/拖动）超过这么久无活动就清。
@@ -114,7 +126,7 @@ pub(crate) fn is_download_host(host: &str) -> bool {
     DOWNLOAD_HOSTS.contains(&h.as_str())
 }
 
-/// 门入口：注册表首次登记 = 首片（建队竞速开场）；后续片走 ECT 调度派发。
+/// 门入口：竞速还没赛完的地址 = 首片（建队竞速开场）；赛完后的片走 ECT 调度派发。
 pub(in crate::server::mitm) async fn enter(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,
@@ -129,15 +141,18 @@ pub(in crate::server::mitm) async fn enter(
     // 通道名：剥 Range 的初始 URL。
     let key = format!("https://{host}{path}");
 
-    if registry::register(&key, None) {
+    // 首片看"竞速赛完了没有"，不看"是不是第一次到达"：竞速被客户端掐断
+    // 不算赛完，同一文件的下一个请求照样重赛（按实测选来源），而不是带着
+    // 零测速数据进后续片调度、只能按列表顺序选来源。
+    registry::register(&key, None);
+    if !registry::raced(&key) {
         return Some(first_slice_race(log, out, host, &path, &key, &chain_host).await);
     }
     Some(dispatch_slice(log, out, host, &path, &key, &chain_host).await)
 }
 
-/// 首片：gate 护编排 → 每来源建首条通道（5s 窗到点不等）→ 整批入架全领 →
-/// 竞速：第一片 URL 发每条通道，头一到就拉体攒数据记速；主流程不计时，
-/// 活着的腿都拿到助手结算的实测速度后最快的当赢家，其余腿掐掉。
+/// 首片编排：同资产并发分片只建一次队；赛完（赢家交付或任何失败收场）才记
+/// "赛过"。被客户端掐断（本函数半途被丢）走不到记账那行，下一个请求照旧重赛。
 async fn first_slice_race(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,
@@ -146,20 +161,33 @@ async fn first_slice_race(
     key: &str,
     chain_host: &str,
 ) -> hyper::Response<BoxBody> {
-    // 同资产并发分片只建一次队。
+    // 同资产并发分片只建一次队：后来者等锁，醒来时前一位已赛完就转后续片调度。
     let gate = {
         let mut g = gates().lock().unwrap();
         g.entry(key.to_string()).or_default().clone()
     };
     let _g = gate.lock().await;
-    // 等锁期间别的请求已组织过竞速：转后续片调度。
     if registry::raced(key) {
         return dispatch_slice(log, out, host, path, key, chain_host).await;
     }
+    let resp = race_first_slice(log, out, host, path, key, chain_host).await;
+    registry::mark_raced(key);
+    resp
+}
 
+/// 首片竞速本体：每来源建首条通道（5s 窗到点不等）→ 整批入架全领 →
+/// 第一片 URL 发每条通道，头一到就拉体攒数据记速；主流程不计时，
+/// 活着的腿都拿到助手结算的实测速度后最快的当赢家，其余腿掐掉。
+async fn race_first_slice(
+    log: &LogFn,
+    out: &hyper::Request<BoxBody>,
+    host: &str,
+    path: &str,
+    key: &str,
+    chain_host: &str,
+) -> hyper::Response<BoxBody> {
     // 建队：每来源一条，5s 窗到点不等。
     let built = legs::first_legs(key, host, chain_host, log).await;
-    registry::mark_raced(key);
     if built.is_empty() {
         (log)(&format!("[下载门] {host}{path} 首队建腿全灭(5s 窗), 直接失败"));
         return super::plain_502();
@@ -413,13 +441,7 @@ async fn dispatch_slice(
     // 片字节：Range 区间长（open-ended 用总长截尾，总长未知按估计值）。
     let req_range = out.headers().get("range").and_then(|v| v.to_str().ok());
     let (range_start, range_end) = req_range.and_then(parse_range).unwrap_or((0, None));
-    let slice_bytes = match range_end {
-        Some(end) => end.saturating_sub(range_start).saturating_add(1),
-        None => registry::total_of(key)
-            .map(|t| t.saturating_sub(range_start))
-            .filter(|n| *n > 0)
-            .unwrap_or(SLICE_DEFAULT),
-    };
+    let slice_bytes = slice_len(range_start, range_end, registry::total_of(key));
     // 候选来源全集：镜像链 + 直连。
     let mut sources: Vec<String> = mirror::mirror_chain(chain_host);
     sources.push("直连".to_string());
@@ -432,6 +454,7 @@ async fn dispatch_slice(
             Some(id) if !win.busy => {
                 // 空闲：按号领用（被并发领走 = None，重挑）。
                 let Some(mut ch) = rack::take_id(key, id) else { continue };
+                rack::note_task(key, ch.id, slice_bytes); // 开工即记在途：等响应头那几秒也算它压着这片
                 match wire::fetch_on_chan(&mut ch, out, key, log).await {
                     Ok((resp, resolved)) => {
                         if let Some(url) = resolved {
@@ -446,6 +469,7 @@ async fn dispatch_slice(
                         drop(ch);
                         if let Some(mut new_ch) = note_kick_build(key, &label, &url, log).await {
                             rack::register_busy(key, &new_ch);
+                            rack::note_task(key, new_ch.id, slice_bytes); // 开工即记在途
                             match wire::fetch_on_chan(&mut new_ch, out, key, log).await {
                                 Ok((resp, resolved)) => {
                                     if let Some(url) = resolved {
@@ -501,6 +525,7 @@ async fn dispatch_slice(
                     continue;
                 };
                 rack::register_busy(key, &ch);
+                rack::note_task(key, ch.id, slice_bytes); // 开工即记在途
                 (log)(&format!(
                     "[下载门] {host}{path} 新建 {} 通道 #{} 上场",
                     ch.label(),
@@ -520,6 +545,7 @@ async fn dispatch_slice(
                         drop(ch);
                         if let Some(mut new_ch) = note_kick_build(key, &label, &url, log).await {
                             rack::register_busy(key, &new_ch);
+                            rack::note_task(key, new_ch.id, slice_bytes); // 开工即记在途
                             match wire::fetch_on_chan(&mut new_ch, out, key, log).await {
                                 Ok((resp, resolved)) => {
                                     if let Some(url) = resolved {
@@ -560,6 +586,7 @@ async fn dispatch_slice(
     let built = legs::first_legs(key, host, chain_host, log).await;
     picker::stock_put(key, built);
     if let Some(mut ch) = picker::take(key, 1).into_iter().next() {
+        rack::note_task(key, ch.id, slice_bytes); // 开工即记在途
         match wire::fetch_on_chan(&mut ch, out, key, log).await {
             Ok((resp, resolved)) => {
                 if let Some(url) = resolved {
@@ -654,6 +681,13 @@ fn wrap_counted_pre(
     let expect = parts.headers.get(http::header::CONTENT_LENGTH).and_then(|v| {
         v.to_str().ok().and_then(|v| v.parse::<u64>().ok())
     });
+    // 在途记账：头到了按实际体长入账（竞速赢家没经过调度声明，在此记；调度派出的
+    // 片开工时已按区间长记过，这里用实际体长校准）。
+    rack::note_task(
+        key,
+        src.id,
+        expect.unwrap_or_else(|| slice_len(range_start, range_end, total)),
+    );
     let counted = CountingBody {
         pre: pre.into_iter().collect(),
         inner: body,
@@ -792,6 +826,9 @@ impl http_body::Body for CountingBody {
         // 竞速开场攒下的字节先交（交付记账；速度计数任务拉体时已记过，不重记）。
         if let Some(b) = this.pre.pop_front() {
             this.delivered += b.len() as u64;
+            if let Some(ch) = &this.ch {
+                rack::note_delivered(&this.key, ch.id, b.len() as u64); // 在途：交多少减多少
+            }
             return Poll::Ready(Some(Ok(hyper::body::Frame::data(b))));
         }
         match Pin::new(&mut this.inner).poll_frame(cx) {
@@ -799,6 +836,9 @@ impl http_body::Body for CountingBody {
                 let len = f.data_ref().map(|d| d.len() as u64).unwrap_or(0);
                 this.counter.fetch_add(len, Ordering::Relaxed);
                 this.delivered += len;
+                if let Some(ch) = &this.ch {
+                    rack::note_delivered(&this.key, ch.id, len); // 在途：交多少减多少
+                }
                 Poll::Ready(Some(Ok(f)))
             }
             Poll::Ready(None) => {

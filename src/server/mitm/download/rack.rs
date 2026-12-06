@@ -549,7 +549,8 @@ pub(crate) fn snapshot(key: &str) -> Vec<SourceView> {
     out
 }
 
-/// 拨号原语：直连 h1.1，按 IP 轮转、单 IP 单腿互斥、TCP 死亡退避，窗到点收多少算多少。
+/// 拨号原语：直连 h1.1，全部候选并发拨、先连上的胜出（其余随收包端关闭自弃），
+/// 单 IP 单腿互斥、TCP 死亡退避，窗到点收多少算多少。
 /// 只拨号不入架（入架由 register_channel/register_busy 决定），建连成绩回写列头。
 pub(crate) async fn borrow(
     key: &str,
@@ -559,7 +560,8 @@ pub(crate) async fn borrow(
     log: &LogFn,
 ) -> Vec<Channel> {
     let mut out: Vec<Channel> = Vec::new();
-    // ① 名额规划：滤掉死亡冷却与带 ECH 的候选，按 IP 轮转占名额防超订。
+    // ① 名额规划：滤掉死亡冷却与带 ECH 的候选，全部候选一起拨（同 IP 单腿互斥）——
+    // 表里排前面的死 IP 不再拖住整条腿：先连上的胜出，其余掐掉。
     let plan: Vec<String> = {
         let mut g = rlock();
         let total_alive = alive_count(&g);
@@ -568,24 +570,16 @@ pub(crate) async fn borrow(
             .iter()
             .filter(|c| c.ech.is_none() && stock_ip_count(&g, &c.ip) < PER_IP_CAP)
             .collect();
-        let mut plan = Vec::with_capacity(want);
-        let mut i = 0usize;
-        let spins_max = eligible.len() * (PER_IP_CAP + 1) + want;
-        while plan.len() < want
-            && !eligible.is_empty()
-            && total_alive + plan.len() < TOTAL_CAP
-            && i < spins_max
-        {
-            let ip = eligible[i % eligible.len()].ip.clone();
-            i += 1;
-            if stock_ip_count(&g, &ip) >= PER_IP_CAP {
-                continue;
+        let mut plan: Vec<String> = Vec::with_capacity(eligible.len());
+        for c in &eligible {
+            if total_alive + plan.len() >= TOTAL_CAP {
+                break;
             }
-            if !dial::claim_dial(&ip) {
-                continue;
+            if !dial::claim_dial(&c.ip) {
+                continue; // 同 IP 已有腿在拨，本腿不出场
             }
-            *g.dialing.entry(ip.clone()).or_default() += 1;
-            plan.push(ip);
+            *g.dialing.entry(c.ip.clone()).or_default() += 1;
+            plan.push(c.ip.clone());
         }
         plan
     };
@@ -609,7 +603,8 @@ pub(crate) async fn borrow(
                 let dt = t0.elapsed();
                 match r {
                     Ok(conn @ Dialed::Tls(_)) => {
-                        dial::cursor_note(&host, &ip, true);
+                        // 游标/退避只在胜者身上记（见收包处）：并发拨里每个拨通的
+                        // 都来记一笔的话，会话域的驻留点会被最慢收尾的那条抢走。
                         match upstream::h1_from_dialed(&host, conn).await {
                             Ok(up) => {
                                 let _ = tx.send((slot, Ok((ip, up, dt)))).await;
@@ -640,7 +635,8 @@ pub(crate) async fn borrow(
         drop(tx);
         let deadline = Instant::now() + window;
         let mut reported = vec![false; plan.len()];
-        while reported.iter().any(|&r| !r) {
+        // 收够 want 条就收工：迟到的腿（含还在拨的）随收包端关闭自弃，不再陪等。
+        while reported.iter().any(|&r| !r) && out.len() < want {
             let remain = deadline.saturating_duration_since(Instant::now());
             let msg = if remain.is_zero() {
                 None
@@ -654,6 +650,8 @@ pub(crate) async fn borrow(
             reported[slot] = true;
             match res {
                 Ok((ip, up, dt)) => {
+                    // 只有胜者记：建连成功清死亡退避，会话域顺带驻留游标。
+                    dial::cursor_note(&host, &ip, true);
                     note_dial(key, "直连", &ip, dt);
                     let mut g = rlock();
                     if let Some(n) = g.dialing.get_mut(&ip) {
