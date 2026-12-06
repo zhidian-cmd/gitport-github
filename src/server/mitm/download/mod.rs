@@ -150,31 +150,54 @@ fn chunk_end(i: usize, chunk: u64, total: u64) -> u64 {
 }
 
 /// 发一个带 Range 的 GET，跟跳（最多 6 跳），返回 (数据, 总大小)。
+/// via_pool=true 走路由表 h2 通道（github.com/release-assets 等受管域，系统 DNS 直连不通）；
+/// via_pool=false 走镜像客户端（镜像域名不在路由表）。
 async fn fetch_range(
-    mut url: String,
+    url: String,
     start: u64,
     end: u64,
+    via_pool: bool,
     log: &LogFn,
 ) -> Result<(Bytes, u64), String> {
-    let client = upstream::mirror_client(log);
+    let client = if via_pool {
+        None
+    } else {
+        Some(upstream::mirror_client(log))
+    };
+    let mut cur = url;
     for _ in 0..MAX_REDIRECTS {
         let req = hyper::Request::builder()
             .method(http::Method::GET)
-            .uri(&url)
-            .header(http::header::RANGE, format!("bytes={start}-{end}"))
+            .uri(&cur)
             .header(http::header::USER_AGENT, BROWSER_UA)
+            .header(http::header::RANGE, format!("bytes={start}-{end}"))
             .body(empty_body())
             .map_err(|e| format!("请求构造失败: {e}"))?;
-        let resp = match tokio::time::timeout(HEAD_BUDGET, client.request(req)).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => return Err(format!("请求失败: {e}")),
-            Err(_) => return Err("响应头预算超时".to_string()),
+        let resp = if let Some(c) = client {
+            // 镜像域名：mirror_client 直连，体统一包成 BoxBody。
+            let r = match tokio::time::timeout(HEAD_BUDGET, c.request(req)).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => return Err(format!("镜像请求失败: {e}")),
+                Err(_) => return Err("镜像响应头预算超时".to_string()),
+            };
+            r.map(|b| crate::server::protocol::BoxBody::new(b.map_err(std::io::Error::other)))
+        } else {
+            // 受管域：路由表 h2 通道。
+            let host = url_host(&cur);
+            let (up, _) = crate::pool::get_or_build(&host, log)
+                .await
+                .map_err(|e| format!("要通道失败: {e}"))?;
+            match tokio::time::timeout(HEAD_BUDGET, upstream::h2_send(&up, &req, &None::<Bytes>)).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => return Err(format!("直连请求失败: {e}")),
+                Err(_) => return Err("直连响应头预算超时".to_string()),
+            }
         };
         let status = resp.status();
         if status.is_redirection() {
             if let Some(loc) = resp.headers().get(http::header::LOCATION) {
                 let loc = loc.to_str().map_err(|e| format!("跳转地址非法: {e}"))?;
-                url = resolve_location(&url, loc);
+                cur = resolve_location(&cur, loc);
                 continue;
             }
         }
@@ -196,6 +219,16 @@ async fn fetch_range(
         return Ok((body, total));
     }
     Err("跟跳超过上限".to_string())
+}
+
+fn url_host(url: &str) -> String {
+    url.split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url)
+        .to_string()
 }
 
 /// 通道任务与主控之间的消息。
@@ -252,7 +285,7 @@ pub fn start(url: String, path: String, log: LogFn) -> Result<(), String> {
 
 async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     // ① 探测：16KB 小片走直连（原 URL），拿总大小；这片留作文件开头。
-    let (head, total) = fetch_range(url.to_string(), 0, PROBE_LEN - 1, log).await?;
+    let (head, total) = fetch_range(url.to_string(), 0, PROBE_LEN - 1, true, log).await?;
     if head.len() as u64 != PROBE_LEN {
         return Err(format!("探测片只收到 {}B, 期望 {PROBE_LEN}B", head.len()));
     }
@@ -360,7 +393,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                 };
                 let s = chunk_start(i, chunk);
                 let e = chunk_end(i, chunk, total);
-                match fetch_range(base.clone(), s, e - 1, &log).await {
+                let via_pool = me + 1 == n; // 最后一条是直连（受管域走路由表通道）
+                match fetch_range(base.clone(), s, e - 1, via_pool, &log).await {
                     Ok((data, _)) => {
                         let len = data.len() as u64;
                         {
