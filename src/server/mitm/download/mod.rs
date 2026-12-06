@@ -13,7 +13,6 @@ use crate::server::protocol::empty_body;
 use crate::server::upstream::BROWSER_UA;
 use crate::util::LogFn;
 use bytes::Bytes;
-use http_body_util::BodyExt;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{Seek, SeekFrom, Write};
@@ -135,7 +134,7 @@ fn chunk_end(i: usize, chunk: u64, total: u64) -> u64 {
 }
 
 /// 发一个带 Range 的 GET，跟跳（最多 6 跳），返回 (数据, 总大小)。
-/// 每次请求开一条独占 h1.1 通道（ALPN 只报 http/1.1），跑完即弃。
+/// 每次请求走 h1.1 通道：按延迟升序逐个 IP 试真实请求，拿到响应头即交付。
 async fn fetch_range(
     url: String,
     start: u64,
@@ -145,51 +144,41 @@ async fn fetch_range(
     let mut cur = url;
     for _ in 0..MAX_REDIRECTS {
         let host = host_of(&cur);
-        let mut ch = crate::robot::h1_channel::open(&host, log).await?;
-        (log)(&format!(
-            "[h1通道] {host} 片 {start}-{end} 建连 {}ms ({})",
-            ch.dial_ms, ch.ip
-        ));
-        let req = hyper::Request::builder()
-            .method(http::Method::GET)
-            .uri(&cur)
-            .header(http::header::USER_AGENT, BROWSER_UA)
-            .header(http::header::RANGE, format!("bytes={start}-{end}"))
-            .body(empty_body())
-            .map_err(|e| format!("请求构造失败: {e}"))?;
-        ch.send
-            .ready()
-            .await
-            .map_err(|e| format!("h1 通道不可用: {e}"))?;
-        let resp = tokio::time::timeout(HEAD_BUDGET, ch.send.send_request(req))
-            .await
-            .map_err(|_| "h1 响应头预算超时".to_string())?
-            .map_err(|e| format!("h1 请求失败: {e}"))?;
-        let status = resp.status();
-        if status.is_redirection() {
-            if let Some(loc) = resp.headers().get(http::header::LOCATION) {
+        let target = cur.clone();
+        let f = crate::robot::h1_channel::fetch(
+            &host,
+            || {
+                hyper::Request::builder()
+                    .method(http::Method::GET)
+                    .uri(&target)
+                    .header(http::header::USER_AGENT, BROWSER_UA)
+                    .header(http::header::RANGE, format!("bytes={start}-{end}"))
+                    .body(empty_body())
+                    .map_err(|e| format!("请求构造失败: {e}"))
+            },
+            log,
+            HEAD_BUDGET,
+            BODY_BUDGET,
+        )
+        .await?;
+        if f.status.is_redirection() {
+            if let Some(loc) = f.headers.get(http::header::LOCATION) {
                 let loc = loc.to_str().map_err(|e| format!("跳转地址非法: {e}"))?;
                 cur = resolve_location(&cur, loc);
-                drop(ch); // 跳转前的通道用完即弃，下一跳开新通道
                 continue;
             }
         }
-        if status != http::StatusCode::PARTIAL_CONTENT {
-            return Err(format!("期望 206, 实得 {status}"));
+        if f.status != http::StatusCode::PARTIAL_CONTENT {
+            return Err(format!("期望 206, 实得 {}", f.status));
         }
-        let total = resp
-            .headers()
+        let total = f
+            .headers
             .get(http::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.rsplit('/').next())
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or_else(|| "响应缺 Content-Range 总长".to_string())?;
-        let body = tokio::time::timeout(BODY_BUDGET, resp.into_body().collect())
-            .await
-            .map_err(|_| "片体预算超时".to_string())?
-            .map_err(|e| format!("片体流错误: {e}"))?
-            .to_bytes();
-        return Ok((body, total));
+        return Ok((f.body, total));
     }
     Err("跟跳超过上限".to_string())
 }

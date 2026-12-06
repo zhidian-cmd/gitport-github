@@ -1,13 +1,17 @@
-//! h1.1 通道一条龙：host → IP（先查路由表、表外才系统 DNS）→ 拨号 → 计时 →
-//! hyper http1 握手 → 交通道 + 建连毫秒。只服务下载器，不碰 h2 池。
+//! h1.1 通道一条龙：host → 候选 IP（先查路由表、表外才系统 DNS）→ 按延迟升序逐个试
+//! → 拨号（ALPN 只报 http/1.1）→ 计时 → hyper http1 握手 → 直接发真实请求当验活。
 //!
-//! h1.1 一条连接一次一个请求：调用方一片调一次 open()、跑完即弃。
+//! 握手成功不等于能用：表内有些 IP 握手能过、请求却卡死，所以每个 IP 都拿真实请求
+//! 去试，拿到响应头才算通，卡住超时就换下一个 IP（并记死亡退避）。
+//! h1.1 一条连接一次一个请求：每个 IP 一次 open + 一次请求，跑完即弃。
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use crate::pool::route;
 use crate::robot::hands::{self as hands};
 use crate::server::protocol::BoxBody;
 use crate::util::LogFn;
+use bytes::Bytes;
+use http_body_util::BodyExt;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use std::io;
@@ -15,11 +19,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
-/// 一条 h1.1 通道：发送句柄 + 建连毫秒 + 实际用的 IP。
-pub struct H1Channel {
-    pub send: SendRequest<BoxBody>,
+/// 一次成功取片的结果：状态、头、体、建连毫秒、实际 IP。
+pub struct Fetched {
+    pub status: hyper::StatusCode,
+    pub headers: hyper::HeaderMap,
+    pub body: Bytes,
     pub dial_ms: u64,
     pub ip: String,
+}
+
+/// 一条 h1.1 通道：发送句柄 + 建连毫秒 + 实际用的 IP。Drop 即通知驱动断 IO。
+struct H1Channel {
+    send: SendRequest<BoxBody>,
+    dial_ms: u64,
     close: Arc<tokio::sync::Notify>,
 }
 
@@ -29,65 +41,40 @@ impl Drop for H1Channel {
     }
 }
 
-/// h1-only 拨号：ALPN 只报 http/1.1（服务器没法给 h2），SNI=host，证书不校验。
-/// 表内 IP 直连拨；表外才真名解析。返回 (Dialed, 建连毫秒, 实际 IP)。
-async fn dial_h1(host: &str, log: &LogFn) -> io::Result<(hands::Dialed, u64, String)> {
-    let t0 = Instant::now();
-    // 来源一：路由表候选 IP（并发拨，先连上的赢）。
-    if let Some(targets) = route::dial_targets(host) {
-        let usable: Vec<String> = targets
-            .into_iter()
-            .filter(|t| t.ech.is_none()) // h1.1 无 SNI 双信封，跳过 ECH 节点
-            .filter(|t| !hands::dial_cooling(&t.ip))
-            .map(|t| t.ip)
-            .collect();
-        if !usable.is_empty() {
-            let mut last_err: Option<io::Error> = None;
-            for ip in usable {
-                match dial_h1_ip(&ip, host).await {
-                    Ok((conn, ms)) => {
-                        hands::cursor_note(host, &ip, true);
-                        (log)(&format!("[h1通道] {host} 走表内 {ip} ({ms}ms)"));
-                        return Ok((conn, ms, ip));
-                    }
-                    Err(e) => {
-                        if is_tcp_dead(&e) {
-                            hands::note_dead(&ip);
-                        }
-                        hands::cursor_note(host, &ip, false);
-                        last_err = Some(e);
-                    }
+/// 候选 IP 顺序：延迟升序（0 排最后）+ 游标置顶；滤掉 ECH 与冷却中的。
+fn ordered_ips(host: &str) -> Option<Vec<String>> {
+    let row = route::route_for(host)?;
+    let key = row.key.clone();
+    let track = !row.content;
+    let circle: Vec<route::NodeIp> = route::dial_targets(host)?
+        .into_iter()
+        .filter(|t| t.ech.is_none()) // h1.1 无 SNI 双信封，跳过 ECH 节点
+        .filter(|t| !hands::dial_cooling(&t.ip))
+        .collect();
+    if circle.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut order: Vec<usize> = (0..circle.len()).collect();
+    order.sort_by_key(|&i| {
+        let l = circle[i].latency;
+        (if l == 0 { u64::MAX } else { l }, i)
+    });
+    // 游标置顶：上次成功的 IP 先试（内容域不记游标）。
+    if track {
+        if let Some(ip) = hands::cursor_for(&key) {
+            if let Some(pos) = circle.iter().position(|p| p.ip == ip) {
+                if let Some(at) = order.iter().position(|&j| j == pos) {
+                    order.remove(at);
+                    order.insert(0, pos);
                 }
             }
-            // 表内有 IP 但全拨不通：直接失败，不问系统 DNS（解析还是同一批 IP）。
-            return Err(last_err.unwrap_or_else(|| io_err(format!("{host} 表内 IP 全灭"))));
         }
     }
-    // 来源二：表外域名 → 系统 DNS 真名拨。
-    let addrs = hands::resolve(host, 443).await?;
-    if addrs.is_empty() {
-        return Err(io_err(format!("{host} 系统 DNS 解析为空")));
-    }
-    let mut ssl = hands::client_ssl()?;
-    ssl.set_hostname(host)
-        .map_err(|e| io_err(format!("SNI 设置失败: {e}")))?;
-    ssl.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
-    let tcp = tokio::time::timeout(
-        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
-        TcpStream::connect(&addrs[..]),
-    )
-    .await
-    .map_err(|_| io_err(format!("{host} 系统 DNS 拨号超时")))??;
-    let _ = tcp.set_nodelay(true);
-    let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?;
-    let ms = t0.elapsed().as_millis() as u64;
-    (log)(&format!("[h1通道] {host} 走系统 DNS ({ms}ms)"));
-    Ok((hands::Dialed::Tls(tls), ms, host.to_string()))
+    Some(order.into_iter().map(|i| circle[i].ip.clone()).collect())
 }
 
-/// 按表内 IP 拨 h1.1：SNI 仍带原 host（CF 多租户靠它选站点），ALPN 只报 http/1.1。
-async fn dial_h1_ip(ip: &str, host: &str) -> io::Result<(hands::Dialed, u64)> {
+/// 按单个 IP 开 h1.1 通道：ALPN 只报 http/1.1、SNI=host、证书不校验。
+async fn open_on_ip(ip: &str, host: &str) -> io::Result<H1Channel> {
     let t0 = Instant::now();
     let mut ssl = hands::client_ssl()?;
     ssl.set_hostname(host)
@@ -103,28 +90,22 @@ async fn dial_h1_ip(ip: &str, host: &str) -> io::Result<(hands::Dialed, u64)> {
     .map_err(|_| io_err(format!("{ip} TCP 拨号超时")))??;
     let _ = tcp.set_nodelay(true);
     let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?;
-    Ok((hands::Dialed::Tls(tls), t0.elapsed().as_millis() as u64))
-}
-
-/// 开一条 h1.1 通道：拨号 → 计时 → hyper http1 握手 → 交句柄。
-pub async fn open(host: &str, log: &LogFn) -> Result<H1Channel, String> {
-    let (conn, dial_ms, ip) = dial_h1(host, log)
-        .await
-        .map_err(|e| format!("h1 拨号失败: {e}"))?;
+    let dial_ms = t0.elapsed().as_millis() as u64;
     // 验 ALPN：只报了 http/1.1，服务器若回别的即不守约。
-    if let hands::Dialed::Tls(tls) = &conn {
-        let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-        if !proto.is_empty() && proto != b"http/1.1" {
-            return Err(format!("h1.1 通道协商出非 h1 协议: {:?}", String::from_utf8_lossy(proto)));
-        }
+    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
+    if !proto.is_empty() && proto != b"http/1.1" {
+        return Err(io_err(format!(
+            "协商出非 h1 协议: {:?}",
+            String::from_utf8_lossy(proto)
+        )));
     }
     let (send, mut driver) = tokio::time::timeout(
         Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
-        hyper::client::conn::http1::handshake(TokioIo::new(conn)),
+        hyper::client::conn::http1::handshake(TokioIo::new(hands::Dialed::Tls(tls))),
     )
     .await
-    .map_err(|_| "h1.1 握手超时".to_string())?
-    .map_err(|e| format!("h1.1 握手失败: {e}"))?;
+    .map_err(|_| io_err("h1.1 握手超时".to_string()))?
+    .map_err(|e| io_err(format!("h1.1 握手失败: {e}")))?;
     let close = Arc::new(tokio::sync::Notify::new());
     let close2 = close.clone();
     tokio::spawn(async move {
@@ -137,17 +118,167 @@ pub async fn open(host: &str, log: &LogFn) -> Result<H1Channel, String> {
     Ok(H1Channel {
         send,
         dial_ms,
-        ip,
         close,
     })
 }
 
-fn io_err(msg: String) -> io::Error {
-    io::Error::other(msg)
+/// 在一个 IP 上发一次请求并读完整体；任何环节失败都返回 Err（调用方换下一个 IP）。
+async fn fetch_on_ip(
+    ip: &str,
+    host: &str,
+    req: hyper::Request<BoxBody>,
+    head_budget: Duration,
+    body_budget: Duration,
+) -> Result<Fetched, String> {
+    let mut ch = open_on_ip(ip, host)
+        .await
+        .map_err(|e| format!("{ip} 拨号: {e}"))?;
+    ch.send
+        .ready()
+        .await
+        .map_err(|e| format!("{ip} 通道不可用: {e}"))?;
+    let resp = tokio::time::timeout(head_budget, ch.send.send_request(req))
+        .await
+        .map_err(|_| format!("{ip} 响应头预算超时"))?
+        .map_err(|e| format!("{ip} 请求失败: {e}"))?;
+    let (parts, body) = resp.into_parts();
+    let body = tokio::time::timeout(body_budget, body.collect())
+        .await
+        .map_err(|_| format!("{ip} 体预算超时"))?
+        .map_err(|e| format!("{ip} 体流错误: {e}"))?
+        .to_bytes();
+    Ok(Fetched {
+        status: parts.status,
+        headers: parts.headers,
+        body,
+        dial_ms: ch.dial_ms,
+        ip: ip.to_string(),
+    })
 }
 
-fn is_tcp_dead(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)
+/// 表外域名：系统 DNS 真名拨一次，发请求读完整体。
+async fn fetch_by_name(
+    host: &str,
+    req: hyper::Request<BoxBody>,
+    log: &LogFn,
+    head_budget: Duration,
+    body_budget: Duration,
+) -> Result<Fetched, String> {
+    let addrs = hands::resolve(host, 443)
+        .await
+        .map_err(|e| format!("{host} 系统 DNS 解析失败: {e}"))?;
+    if addrs.is_empty() {
+        return Err(format!("{host} 系统 DNS 解析为空"));
+    }
+    let t0 = Instant::now();
+    let mut ssl = hands::client_ssl().map_err(|e| format!("{host} TLS 上下文失败: {e}"))?;
+    ssl.set_hostname(host)
+        .map_err(|e| format!("SNI 设置失败: {e}"))?;
+    ssl.set_alpn_protos(b"\x08http/1.1")
+        .map_err(|e| format!("ALPN 配置失败: {e}"))?;
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
+        TcpStream::connect(&addrs[..]),
+    )
+    .await
+    .map_err(|_| format!("{host} 系统 DNS 拨号超时"))?
+    .map_err(|e| format!("{host} 系统 DNS 连接失败: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
+        .await
+        .map_err(|e| format!("{host} 系统 DNS 拨号: {e}"))?;
+    let dial_ms = t0.elapsed().as_millis() as u64;
+    let (send, mut driver) = tokio::time::timeout(
+        Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
+        hyper::client::conn::http1::handshake(TokioIo::new(hands::Dialed::Tls(tls))),
+    )
+    .await
+    .map_err(|_| "h1.1 握手超时".to_string())?
+    .map_err(|e| format!("h1.1 握手失败: {e}"))?;
+    let close = Arc::new(tokio::sync::Notify::new());
+    let close2 = close.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = close2.notified() => {}
+            _ = &mut driver => {}
+        }
+        drop(driver);
+    });
+    let mut ch = H1Channel {
+        send,
+        dial_ms,
+        close,
+    };
+    ch.send
+        .ready()
+        .await
+        .map_err(|e| format!("{host} 通道不可用: {e}"))?;
+    let resp = tokio::time::timeout(head_budget, ch.send.send_request(req))
+        .await
+        .map_err(|_| format!("{host} 响应头预算超时"))?
+        .map_err(|e| format!("{host} 请求失败: {e}"))?;
+    let (parts, body) = resp.into_parts();
+    let body = tokio::time::timeout(body_budget, body.collect())
+        .await
+        .map_err(|_| format!("{host} 体预算超时"))?
+        .map_err(|e| format!("{host} 体流错误: {e}"))?
+        .to_bytes();
+    (log)(&format!("[h1通道] {host} 走系统 DNS (建连 {dial_ms}ms)"));
+    Ok(Fetched {
+        status: parts.status,
+        headers: parts.headers,
+        body,
+        dial_ms,
+        ip: host.to_string(),
+    })
+}
+
+/// 一条龙取片：按延迟升序逐个 IP 试真实请求，拿到响应头即交付；失败换下一个。
+/// 表内全灭或表外 → 系统 DNS 真名拨一次。build_req 每次试 IP 都重建请求。
+pub async fn fetch<F>(
+    host: &str,
+    build_req: F,
+    log: &LogFn,
+    head_budget: Duration,
+    body_budget: Duration,
+) -> Result<Fetched, String>
+where
+    F: Fn() -> Result<hyper::Request<BoxBody>, String>,
+{
+    // 来源一：路由表候选 IP，按延迟升序 + 游标置顶逐个试真实请求。
+    if let Some(ips) = ordered_ips(host) {
+        if ips.is_empty() {
+            // 表内有行但候选全在冷却：不问系统 DNS，直接失败。
+            return Err(format!("{host} 候选 IP 全部冷却中"));
+        }
+        let mut last: Option<String> = None;
+        for ip in ips {
+            let req = build_req()?;
+            match fetch_on_ip(&ip, host, req, head_budget, body_budget).await {
+                Ok(f) => {
+                    hands::cursor_note(host, &ip, true);
+                    (log)(&format!(
+                        "[h1通道] {host} 走表内 {} (建连 {}ms)",
+                        f.ip, f.dial_ms
+                    ));
+                    return Ok(f);
+                }
+                Err(e) => {
+                    hands::note_dead(&ip);
+                    hands::cursor_note(host, &ip, false);
+                    (log)(&format!("[h1通道] {host} {e}, 换下一个 IP"));
+                    last = Some(e);
+                }
+            }
+        }
+        return Err(last.unwrap_or_else(|| format!("{host} 表内 IP 全灭")));
+    }
+    // 来源二：表外域名 → 系统 DNS 真名拨。
+    fetch_by_name(host, build_req()?, log, head_budget, body_budget).await
+}
+
+fn io_err(msg: String) -> io::Error {
+    io::Error::other(msg)
 }
 
 #[cfg(test)]
