@@ -77,12 +77,11 @@ fn ordered_ips(host: &str) -> Option<Vec<String>> {
     Some(order.into_iter().map(|i| circle[i].ip.clone()).collect())
 }
 
-/// 按单个 IP 开 h1.1 通道：ALPN 只报 http/1.1、SNI=host、证书不校验。
-async fn open_on_ip(ip: &str, host: &str) -> io::Result<H1Channel> {
+/// 按单个 IP 开 h1.1 通道：无 SNI 直连（与 h2 通道一致，带 SNI 直连 GitHub IP 会被干扰）、
+/// ALPN 只报 http/1.1、证书不校验。Host 由 HTTP 头带，不靠 TLS SNI。
+async fn open_on_ip(ip: &str, _host: &str) -> io::Result<H1Channel> {
     let t0 = Instant::now();
     let mut ssl = hands::client_ssl()?;
-    ssl.set_hostname(host)
-        .map_err(|e| io_err(format!("SNI 设置失败: {e}")))?;
     ssl.set_alpn_protos(b"\x08http/1.1")
         .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
     let addr = format!("{ip}:443");
