@@ -19,7 +19,10 @@ const FILL_BUDGET: Duration = Duration::from_secs(30);
 
 /// 一个来源的探测结果。
 pub struct Probed {
+    /// 显示名（镜像域名，或"直连"）。
     pub host: String,
+    /// 实际建连域名（直连时 = URL 里的 github.com；镜像 = 镜像域名）。
+    pub dial_host: String,
     pub url: String,
     pub ip: String,
     pub dial_ms: u64,
@@ -78,6 +81,8 @@ pub async fn probe_all(
     let mut handles: Vec<(String, tokio::task::JoinHandle<()>)> = Vec::new();
     for (host, murl) in mirrors.iter() {
         let host = host.clone();
+        // 建连用 URL 里的真实域名（直连时 host 显示名是"直连"，但域名得是 github.com）。
+        let dial_host = crate::server::mitm::download::host_of(murl);
         let murl = murl.clone();
         let arrive_tx = arrive_tx.clone();
         let head_tx = head_tx.clone();
@@ -85,12 +90,12 @@ pub async fn probe_all(
         let log = log.clone();
         let hh = host.clone();
         let handle = tokio::spawn(async move {
-            let mut ch = match open_source(&host, &log).await {
+            let mut ch = match open_source(&dial_host, &log).await {
                 Ok(c) => c,
                 Err(_) => return,
             };
             let _ = open_tx.send((host.clone(), ch.ip.clone(), ch.dial_ms)).await;
-            let req = match probe_req(&host, &murl) {
+            let req = match probe_req(&dial_host, &murl) {
                 Ok(r) => r,
                 Err(_) => return,
             };
@@ -191,8 +196,10 @@ pub async fn probe_all(
             .find(|(h, _)| h == &host)
             .map(|(_, u)| u.clone())
             .unwrap_or_default();
+        let dial_host = crate::server::mitm::download::host_of(&url);
         out.push(Probed {
             host,
+            dial_host,
             url,
             ip,
             dial_ms,

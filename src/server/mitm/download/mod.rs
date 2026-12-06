@@ -239,12 +239,13 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         let end = (start + chunk).min(total);
         expect += 1;
         let host = p.host.clone();
+        let dial_host = p.dial_host.clone();
         let url = p.url.clone();
         let ip = p.ip.clone();
         let log = log.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
-            channel_task(host, url, ip, start, end, log, tx).await;
+            channel_task(host, dial_host, url, ip, start, end, log, tx).await;
         });
     }
     drop(tx);
@@ -257,7 +258,14 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         match msg {
             Msg::Data(n) => {
                 done_bytes += n;
-                set_status(|s| s.done = done_bytes);
+                set_status(|s| {
+                    s.done = done_bytes;
+                    s.percent = if s.total > 0 {
+                        done_bytes as f64 / s.total as f64 * 100.0
+                    } else {
+                        0.0
+                    };
+                });
             }
             Msg::Done => {
                 finished += 1;
@@ -300,8 +308,10 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
 }
 
 /// 一条通道跑一片：建通道 → 断点续传 → 流式读体写 .part。
+/// host 是显示名（直连/镜像域名），dial_host 是实际建连域名。
 async fn channel_task(
     host: String,
+    dial_host: String,
     url: String,
     ip: String,
     start: u64,
@@ -309,11 +319,11 @@ async fn channel_task(
     log: LogFn,
     tx: mpsc::Sender<Msg>,
 ) {
-    // 建通道：表内指定 ip，表外系统 DNS。
-    let opened = if h1_channel::candidate_ips(&host).is_some() {
+    // 建通道：表内指定 ip，表外系统 DNS（用 dial_host 判断，不是"直连"这个显示名）。
+    let opened = if h1_channel::candidate_ips(&dial_host).is_some() {
         h1_channel::open_at(&ip, &log).await
     } else {
-        h1_channel::open_by_name(&host, &log).await
+        h1_channel::open_by_name(&dial_host, &log).await
     };
     let mut ch = match opened {
         Ok(c) => c,
@@ -394,6 +404,16 @@ async fn channel_task(
         }
     }
     let _ = file.flush();
+    // 校验片是否下满：服务器谎报 206 却给 0 字节时不能静默当完成。
+    let need = end - from;
+    if written < need {
+        let _ = tx
+            .send(Msg::Failed(format!(
+                "{host}: 片 [{start},{end}) 只下 {written}/{need}B"
+            )))
+            .await;
+        return;
+    }
     (log)(&format!(
         "[下载器] {host} 片 [{start},{end}) 完成 {written}B"
     ));
