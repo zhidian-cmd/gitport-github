@@ -598,9 +598,9 @@ fn do_revive(chans: &mut Vec<Chan>, i: usize, tx: &mpsc::Sender<Msg>, log: &LogF
 
 /// ect 体检：在跑的通道按「剩余未下 / 速度」算 ect，切掉大于最小 ect + 1s 的，至少留一条。
 fn cut_slow(chans: &mut [Chan], pending: &mut VecDeque<Chunk>, log: &LogFn) {
-    // 只比较有速度样本的在跑通道：刚起跑 speed=0 的别误切成"慢"。
+    // 在跑的全参与体检：1.5 秒内正常通道早有数据，没数据的（零速）就该切。
     let busy: Vec<usize> = (0..chans.len())
-        .filter(|&i| chans[i].busy && !chans[i].dead && chans[i].speed > 0.0)
+        .filter(|&i| chans[i].busy && !chans[i].dead)
         .collect();
     if busy.len() <= 1 {
         return;
