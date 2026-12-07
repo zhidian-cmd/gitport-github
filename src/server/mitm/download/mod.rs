@@ -3,15 +3,14 @@
 //! ② 段模型调度（schedule::Planner，IDM 式）：开局一整段；空闲通道领活——无主段、
 //!    接管还没收到首字节的邻段、或把最大段对半分；worker 写盘前先认领，
 //!    切点永远落在认领边界上，绝不切进正在写的字节。
-//! ③ 主循环 500ms 一轮：UI 进度 → ect 体检/卡死检测（慢的只切尾巴，不杀通道）
-//!    → 没空闲通道且还有活可分时，按 ect 在来源之间加派新通道。
+//! ③ 主循环 500ms 一轮：UI 进度 → 卡死/僵尸清除/水位再平衡（超理想份额 1.3 倍切尾巴，
+//!    不杀通道）→ 没空闲通道且还有活可分时，按 ect 在来源之间加派新通道。
 //! ④ 全部落盘后按起点合并、校验。
 //! 每段流式落盘 `.cache/tmp/{起点}.part`，断点即段起点 + 盘上长度。
 
 pub(crate) mod cache;
 pub(crate) mod merge;
 pub(crate) mod probe;
-pub(crate) mod registry;
 pub(crate) mod schedule;
 
 use crate::robot::h1_channel::{self, H1Channel};
@@ -36,8 +35,10 @@ const MIN_SPLIT: u64 = 256 * 1024;
 const MAX_CHANS: usize = 16;
 /// 每这么多字节最多摊一条通道（小文件不多开）。
 const INITIAL_PIECE: u64 = 64 * 1024;
-/// 慢通道切尾阈值：ect 大于最小 ect 这么多秒才切（留采样波动余量）。
-const CUT_MARGIN_SECS: f64 = 2.0;
+/// 水位再平衡滞回：剩余量超过理想份额（R·v_i/Σv）这么多倍才切尾巴，防均衡点抖动。
+const REBALANCE_HYSTERESIS: f64 = 1.3;
+/// 僵尸判定：握段这么久从没亮过速（滴字/挂死）就杀通道。
+const ZOMBIE_SECS: u64 = 10;
 /// worker 静默多久就重连（前提是别人还在收数据：链路通，是这条路不通）。
 const STALL_RECONNECT: Duration = Duration::from_secs(2);
 /// 全场都静默时，等这么久也强制重连（线路抖动自愈）。
@@ -358,8 +359,14 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             fail_count: 0,
         })
         .collect();
-    // 通道上限：小文件不多开；开局每个来源一条，但不超过上限。
-    let max_chans = ((total / INITIAL_PIECE).max(1) as usize).min(MAX_CHANS);
+    // 通道上限：settings downloadThreads（0=自动封顶 16），小文件不多开。
+    let by_size = (total / INITIAL_PIECE).max(1) as usize;
+    let k = crate::settings::download_threads() as usize;
+    let max_chans = if k > 0 {
+        by_size.min(k).min(32)
+    } else {
+        by_size.min(MAX_CHANS)
+    };
     let mut chans: Vec<Chan> = Vec::new();
     let initial = sources.len().min(max_chans);
     for i in 0..initial {
@@ -467,8 +474,10 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                         snaps.len()
                     ));
                 }
-                // 体检：卡死的切尾巴；慢于最小 ect + 余量的也切尾巴。没人杀通道。
+                // 体检：卡死的切尾巴；超理想份额 1.3 倍的切尾巴。没人杀通道。
                 shed_slows(&planner, &chans, log);
+                // 僵尸清除：握段超时零速的杀通道。
+                reap_zombies(&planner, &mut chans, &mut sources, log);
                 // 没空闲通道且还有活可分：按 ect 挑来源加派一条。
                 maybe_spawn(&planner, &mut chans, &sources, max_chans, &dead_tx, log);
                 // 全灭兜底：还有活但一条活通道都没有，计次重开，超限失败。
@@ -528,8 +537,8 @@ fn shed_slows(planner: &Mutex<Planner>, chans: &[Chan], log: &LogFn) {
     if stalls > 0 {
         (log)(&format!("[下载器] 卡死体检: {stalls} 条静默超线, 尾巴切回无主"));
     }
-    // ect 体检只比已亮速的（爬坡中的不参战）。
-    let mut cands: Vec<(u32, f64)> = Vec::new();
+    // 水位再平衡只比已亮速的（爬坡中的不参战；滴字僵尸由超时规则清）。
+    let mut cands: Vec<(u32, f64, u64)> = Vec::new();
     for (i, c) in chans.iter().enumerate() {
         if c.dead || !p.holds(i as u32) {
             continue;
@@ -543,21 +552,63 @@ fn shed_slows(planner: &Mutex<Planner>, chans: &[Chan], log: &LogFn) {
         if room < MIN_SPLIT {
             continue;
         }
-        cands.push((i as u32, room as f64 / v));
+        cands.push((i as u32, v, room));
     }
-    if cands.len() >= 2 {
-        let min_ect = cands.iter().map(|(_, e)| *e).fold(f64::MAX, f64::min);
-        let mut cuts = 0usize;
-        for (id, ect) in &cands {
-            if *ect > min_ect + CUT_MARGIN_SECS && p.shed_tail(*id) {
-                cuts += 1;
+    let remaining = p.size().saturating_sub(p.downloaded());
+    let cuts = schedule::plan_rebalance(&cands, remaining, REBALANCE_HYSTERESIS);
+    if !cuts.is_empty() {
+        let mut cut = 0usize;
+        for id in &cuts {
+            if p.shed_tail(*id) {
+                cut += 1;
             }
         }
-        if cuts > 0 {
+        if cut > 0 {
             (log)(&format!(
-                "[下载器] ect 体检: {cuts} 条慢通道切尾巴, 最小 ect {min_ect:.1}s"
+                "[下载器] 水位再平衡: {cut} 条超载切尾巴, 剩余 {remaining}B / {} 条在跑",
+                cands.len()
             ));
         }
+    }
+}
+
+/// 僵尸清除：握段超过 10s 从未亮速（滴字/挂死，静默判据抓不到的）的通道杀掉，
+/// 段退回无主，来源 fail_count+1（超过上限不再给它加通道）。
+fn reap_zombies(
+    planner: &Arc<Mutex<Planner>>,
+    chans: &mut [Chan],
+    sources: &mut [Source],
+    log: &LogFn,
+) {
+    let zombies: Vec<u32> = {
+        let p = planner.lock().unwrap();
+        chans
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| !c.dead && p.holds(*i as u32))
+            .filter(|(i, _)| {
+                p.shown_speed_of(*i as u32).is_none()
+                    && p
+                        .held_since(*i as u32)
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(ZOMBIE_SECS))
+            })
+            .map(|(i, _)| i as u32)
+            .collect()
+    };
+    for id in zombies {
+        let c = &mut chans[id as usize];
+        if let Some(h) = c.handle.take() {
+            h.abort();
+        }
+        c.dead = true;
+        let label = c.label.clone();
+        let src = c.src;
+        sources[src].fail_count += 1;
+        planner.lock().unwrap().release(id);
+        (log)(&format!(
+            "[下载器] {label} 握段 {ZOMBIE_SECS}s 零速, 判僵尸清除 (来源失败 {})",
+            sources[src].fail_count
+        ));
     }
 }
 

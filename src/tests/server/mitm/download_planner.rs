@@ -386,6 +386,50 @@ fn work_for_new_prefers_unassigned_then_the_largest_half() {
     assert_eq!(small.work_for_new(), None);
 }
 
+// ---- 水位填充再平衡 + 僵尸判定辅助 --------------------------------------------------------------
+
+#[test]
+fn rebalance_cuts_only_overloaded_channels() {
+    // 两条通道速度 1:3，总剩余 40MB：理想份额 10:30。
+    // 慢的握 30MB（超 10×1.3）该切；快的握 8MB（少于份额）不动。
+    let cands = vec![(0u32, 1000.0, 30 * MB), (1u32, 3000.0, 8 * MB)];
+    assert_eq!(plan_rebalance(&cands, 40 * MB, 1.3), vec![0]);
+}
+
+#[test]
+fn rebalance_spares_proportional_and_fast_channels() {
+    // 速度相等、份额相等：都不切。
+    let equal = vec![(0u32, 1000.0, 10 * MB), (1u32, 1000.0, 10 * MB)];
+    assert!(plan_rebalance(&equal, 20 * MB, 1.3).is_empty());
+    // 恰好等于 1.3 倍：不切（严格大于才切）。
+    let at_line = vec![(0u32, 1000.0, 13 * MB), (1u32, 1000.0, 7 * MB)];
+    assert!(plan_rebalance(&at_line, 20 * MB, 1.3).is_empty());
+}
+
+#[test]
+fn rebalance_single_channel_and_stranded_work_never_cut() {
+    // 一条通道没得分（没人可让）。
+    let alone = vec![(0u32, 1000.0, 50 * MB)];
+    assert!(plan_rebalance(&alone, 50 * MB, 1.3).is_empty());
+    // 大量无主段把每份理想量摊大：在跑的都不超载，不切（无主段由加派通道领）。
+    let small = vec![(0u32, 1000.0, 5 * MB), (1u32, 1000.0, 5 * MB)];
+    assert!(plan_rebalance(&small, 100 * MB, 1.3).is_empty());
+    // 全零速度：无法判断，不切。
+    let zero = vec![(0u32, 0.0, 10 * MB), (1u32, 0.0, 10 * MB)];
+    assert!(plan_rebalance(&zero, 20 * MB, 1.3).is_empty());
+}
+
+#[test]
+fn held_since_tracks_assignment_start() {
+    let mut p = Planner::new(2 * MB, 1024, 0);
+    assert_eq!(p.held_since(0), None, "没握段");
+    p.assign(0, None).unwrap();
+    let t = p.held_since(0).expect("握段后有起点");
+    assert!(t.elapsed() < Duration::from_secs(1));
+    p.release(0);
+    assert_eq!(p.held_since(0), None, "释放后没了");
+}
+
 // ---- 固定种子随机模拟：每个字节恰好被写一次，且总能下完 ----------------------------------------
 
 struct Lcg(u64);

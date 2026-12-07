@@ -188,6 +188,7 @@ fn save_emits_full_schema_in_canonical_order() {
         mitm: false,
         win_rect: [1, 2, 3, 4],
         github_pac: false,
+        download_threads: 0,
         proxy_backup: String::new(),
         git_proxy_backup: String::new(),
         last_pac: String::new(),

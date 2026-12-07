@@ -72,8 +72,7 @@ pub enum Claim {
 
 #[derive(Clone, Debug)]
 pub struct Planner {
-    /// 总大小（单测验收段覆盖用；生产路径以 is_complete 为准）。
-    #[allow(dead_code)]
+    /// 总大小（水位再平衡算总剩余用）。
     size: u64,
     min_split: u64,
     /// 没收到首字节的段等这么久才允许被接管（约两次首字节时间）。
@@ -134,8 +133,7 @@ impl Planner {
         self.stall_after = d;
     }
 
-    /// 总大小（单测验收用）。
-    #[allow(dead_code)]
+    /// 总大小（水位再平衡算总剩余用）。
     pub fn size(&self) -> u64 {
         self.size
     }
@@ -315,6 +313,14 @@ impl Planner {
         self.segs.iter().any(|s| s.worker == Some(w))
     }
 
+    /// worker `w` 握住当前段多久了（僵尸通道清除用）。没握段为 None。
+    pub fn held_since(&self, w: WorkerId) -> Option<std::time::Instant> {
+        self.segs
+            .iter()
+            .find(|s| s.worker == Some(w))
+            .and_then(|s| s.given_at)
+    }
+
     /// worker `w` 从 `at` 起还能取多少字节（段被切后终点下缩）。
     /// None：它已不握任何段。
     pub fn room(&self, w: WorkerId, at: u64) -> Option<u64> {
@@ -432,6 +438,33 @@ pub fn global_ect(chans: &[Snap], remaining: u64) -> f64 {
     } else {
         remaining as f64 / total
     }
+}
+
+/// 水位填充再平衡：理想的剩余工作量按速度比例分，R_i* = R·v_i/Σv
+/// （快通道多拿、慢通道少拿，全场 ect 同时归一）。超 R_i*×hysteresis 的通道
+/// 该切尾巴让出去。
+///
+/// 输入 `cands`：在跑且已亮速的通道 (下标, 字节/秒, 剩余字节)；`total_remaining`
+/// 是全下载剩余（含无主段——无主段会被空闲/新建通道领走，摊薄每份理想量，
+/// 摊完还不够超载的才真切）。
+pub fn plan_rebalance(
+    cands: &[(u32, f64, u64)],
+    total_remaining: u64,
+    hysteresis: f64,
+) -> Vec<u32> {
+    let sum_v: f64 = cands.iter().map(|(_, v, _)| *v).sum();
+    if cands.is_empty() || sum_v <= 0.0 {
+        return Vec::new();
+    }
+    let r = total_remaining as f64;
+    cands
+        .iter()
+        .filter(|(_, v, room)| {
+            let ideal = r * v / sum_v;
+            (*room as f64) > ideal * hysteresis
+        })
+        .map(|(id, _, _)| *id)
+        .collect()
 }
 
 #[cfg(test)]

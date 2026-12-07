@@ -21,6 +21,8 @@ struct SettingsState {
     close_to_tray: std::sync::atomic::AtomicBool,
     mitm: std::sync::atomic::AtomicBool,
     github_pac: std::sync::atomic::AtomicBool,
+    /// 下载器通道数上限（0=自动按文件大小，封顶 16）；settings.json 手改生效。
+    download_threads: std::sync::atomic::AtomicU32,
     win_rect: Mutex<[i32; 4]>,
     proxy_backup: Mutex<String>,
     // 最后写入的 PAC URL，用于区分自身残留。
@@ -85,6 +87,7 @@ fn state() -> &'static SettingsState {
         close_to_tray: std::sync::atomic::AtomicBool::new(false),
         mitm: std::sync::atomic::AtomicBool::new(false),
         github_pac: std::sync::atomic::AtomicBool::new(false),
+        download_threads: std::sync::atomic::AtomicU32::new(0),
         win_rect: Mutex::new([0; 4]),
         proxy_backup: Mutex::new(String::new()),
         last_pac: Mutex::new(String::new()),
@@ -119,6 +122,13 @@ pub fn github_pac() -> bool {
 
 pub fn set_github_pac(on: bool) -> Result<(), String> {
     set_flag(&state().github_pac, on)
+}
+
+/// 下载器通道数上限（0=自动按文件大小，封顶 16）；settings.json 手改生效。
+pub fn download_threads() -> u32 {
+    state()
+        .download_threads
+        .load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // 只动 WinINET 的 AutoConfigURL；ProxyServer/ProxyEnable 永不触碰。
@@ -603,6 +613,8 @@ struct SettingsFile {
     #[serde(rename = "githubPAC", deserialize_with = "lenient")]
     github_pac: bool,
     #[serde(deserialize_with = "lenient")]
+    download_threads: u32,
+    #[serde(deserialize_with = "lenient")]
     proxy_backup: String,
     /// git 代理原值备份（http\u{1}https 两段），恢复后清空。
     #[serde(deserialize_with = "lenient")]
@@ -712,6 +724,9 @@ fn apply(v: SettingsFile) {
     state()
         .github_pac
         .store(v.github_pac, std::sync::atomic::Ordering::Relaxed);
+    state()
+        .download_threads
+        .store(v.download_threads, std::sync::atomic::Ordering::Relaxed);
     *state().worker_mirrors.lock().unwrap() = v.worker_mirrors;
 }
 
@@ -738,6 +753,7 @@ fn save_locked() -> Result<(), String> {
         mitm: s.mitm.load(std::sync::atomic::Ordering::Relaxed),
         win_rect: *s.win_rect.lock().unwrap(),
         github_pac: s.github_pac.load(std::sync::atomic::Ordering::Relaxed),
+        download_threads: s.download_threads.load(std::sync::atomic::Ordering::Relaxed),
         proxy_backup: s.proxy_backup.lock().unwrap().clone(),
         git_proxy_backup: s.git_proxy_backup.lock().unwrap().clone(),
         last_pac: s.last_pac.lock().unwrap().clone(),
