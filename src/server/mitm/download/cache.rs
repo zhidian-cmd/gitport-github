@@ -43,27 +43,6 @@ pub fn open_part_append(start: u64) -> Result<(File, u64), String> {
     Ok((f, have))
 }
 
-/// 打开某片缓存并对齐到调度器认可的进度 `expect`：
-/// 盘上比进度长（写盘中断的残留尾帧）就截掉；比进度短说明盘出了问题，直接报错
-/// （那些字节必须重下，不能静默拼出坏文件）。
-pub fn open_part_checked(start: u64, expect: u64) -> Result<(File, u64), String> {
-    let (mut f, have) = open_part_append(start)?;
-    if have == expect {
-        return Ok((f, have));
-    }
-    if have > expect {
-        f.set_len(expect)
-            .map_err(|e| format!("截掉缓存残留失败: {e}"))?;
-        f.seek(SeekFrom::Start(expect))
-            .map_err(|e| format!("缓存定位失败: {e}"))?;
-        return Ok((f, expect));
-    }
-    Err(format!(
-        "缓存 {} 实有 {have}B 少于进度 {expect}B, 数据存疑",
-        part_path(start).display()
-    ))
-}
-
 /// 扫缓存目录，返回已存在的片 (起点, 长度)，按起点升序。
 pub fn existing_parts() -> Vec<(u64, u64)> {
     let mut out = Vec::new();

@@ -1,12 +1,10 @@
 //! 孤岛下载器：不挂代理总机、不转发浏览器 Range。
 //! ① 探路：8KB 并发，首字节赢，其余掐断；建连成功的来源（镜像+直连）全部留用。
-//! ② 段模型调度（schedule::Planner，IDM 式）：开局一整段；空闲通道领活——无主段、
-//!    接管还没收到首字节的邻段、或把最大段对半分；worker 写盘前先认领，
-//!    切点永远落在认领边界上，绝不切进正在写的字节。
-//! ③ 主循环 500ms 一轮：UI 进度 → 卡死/僵尸清除/水位再平衡（超理想份额 1.3 倍切尾巴，
-//!    不杀通道）→ 没空闲通道且还有活可分时，按 ect 在来源之间加派新通道。
+//! ② 三步模型：起步按来源数均分大段（测速可靠）→ 修正每 tick 跑（水位填充切尾，
+//!    快源多拿慢源少拿）→ 扩容按 UI 线程数 K 补满（切大段半/领队尾，直到分够）。
+//! ③ 单写者：一段任一时刻只有一个通道在写；切尾 = 下调 end 原子量，通道流到
+//!    新 end 自停，尾巴入队归别人；断点 = part 文件长度，cache/merge 零改动。
 //! ④ 全部落盘后按起点合并、校验。
-//! 每段流式落盘 `.cache/tmp/{起点}.part`，断点即段起点 + 盘上长度。
 
 pub(crate) mod cache;
 pub(crate) mod merge;
@@ -17,10 +15,11 @@ use crate::robot::h1_channel::{self, H1Channel};
 use crate::server::upstream::BROWSER_UA;
 use crate::util::LogFn;
 use http_body_util::BodyExt;
-use schedule::{global_ect, Assignment, Claim, Planner};
+use schedule::{plan_cuts, pick_source, deal_spans, ChanView, SourceView, Span};
 use serde::Serialize;
-use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::io::{Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -29,30 +28,22 @@ use tokio::sync::mpsc;
 const TICK: Duration = Duration::from_millis(500);
 /// 单请求响应头预算。
 const HEAD_BUDGET: Duration = Duration::from_secs(20);
-/// 切分后每半的最小长度。
-const MIN_SPLIT: u64 = 256 * 1024;
-/// 通道总数上限。
-const MAX_CHANS: usize = 16;
-/// 每这么多字节最多摊一条通道（小文件不多开）。
-const INITIAL_PIECE: u64 = 64 * 1024;
-/// 水位再平衡滞回：剩余量超过理想份额（R·v_i/Σv）这么多倍才切尾巴，防均衡点抖动。
-const REBALANCE_HYSTERESIS: f64 = 1.3;
-/// 僵尸判定：握段这么久从没亮过速（滴字/挂死）就杀通道。
-const ZOMBIE_SECS: u64 = 10;
-/// worker 静默多久就重连（前提是别人还在收数据：链路通，是这条路不通）。
+/// worker 静默多久重连（有数据流之后；首字节前用更宽的宽限）。
 const STALL_RECONNECT: Duration = Duration::from_secs(2);
-/// 全场都静默时，等这么久也强制重连（线路抖动自愈）。
-const FORCE_RECONNECT: Duration = Duration::from_secs(6);
-/// 长时间零进展判失败（120 轮 × 0.5s = 60s），防全场卡死时空转。
-const NO_PROGRESS_ROUNDS: u32 = 120;
-/// 空闲通道再找活的间隔。
+/// 领段后无空闲通道可让时，worker 空转再看队列的间隔。
 const IDLE_LOOK: Duration = Duration::from_millis(200);
-/// 一条通道连续失败（建连/断流/卡死重连）这么多次就报死；有进展即清零。
+/// 一条通道连续失败（建连/断流）这么多次就报死；有进展即清零。
 const MAX_FAILURES: u32 = 5;
 /// 失败重试间隔。
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// 僵尸判定：本段 0 字节且已重连 2 次仍无首字节、握段超此时限 → 弃段报死。
+const ZOMBIE_SECS: u64 = 4;
 /// 来源连续失败这么多次就不再给它加新通道。
 const SOURCE_FAIL_CAP: u32 = 3;
+/// K 缺省自动时的硬上限（settings.downloadThreads 可压到 ≤32）。
+const MAX_K: usize = 32;
+/// 自动 K 的最小摊粒：每 64KB 最多一条通道（小文件不多开）。
+const INITIAL_PIECE: u64 = 64 * 1024;
 
 /// 单个通道的对外状态。
 #[derive(Clone, Serialize)]
@@ -72,7 +63,7 @@ pub struct DownloadStatus {
     pub total: u64,
     pub done: u64,
     pub percent: f64,
-    /// 总速度（字节/秒，各在跑通道速度之和）。
+    /// 总速度（字节/秒，各在跑通道 EWMA 之和）。
     pub speed: u64,
     pub channels: Vec<ChannelInfo>,
     pub error: String,
@@ -234,17 +225,17 @@ struct Source {
     fail_count: u32,
 }
 
-/// 一条通道在主循环侧的状态（运行真相在 Planner 与 worker 的原子计数里）。
+/// 一条通道在主循环侧的状态（运行真相在原子量与尾巴队列里）。
 struct Chan {
     src: usize,
     label: String,
     /// 累计已传字节（worker 实时累加，UI 用）。
     sent: Arc<AtomicU64>,
-    /// 当前段写到哪（切尾巴算剩余用）。
+    /// 当前段已下到哪（段内绝对偏移）。
     pos: Arc<AtomicU64>,
-    /// 当前段累计速度（字节/秒；UI + 加派估速）。
-    speed: Arc<AtomicU64>,
-    /// tick 间 pos 增量的 EWMA（主循环侧维护）：对突发限速反应快，供水位填充。
+    /// 当前段终点（主循环切尾时下调，worker 每帧自查）。
+    end: Arc<AtomicU64>,
+    /// tick 间 pos 增量的 EWMA：对突发限速反应快，供修正与 UI。
     ewma: f64,
     /// 上次 tick 的 pos 快照（算增量）。
     last_pos: u64,
@@ -252,19 +243,29 @@ struct Chan {
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
-/// 掐掉所有 worker（下载结束/失败时；worker 平时自己退，这里是兜底）。
-fn abort_all(chans: &mut [Chan]) {
-    for c in chans.iter_mut() {
-        if let Some(h) = c.handle.take() {
-            h.abort();
+impl Chan {
+    fn live_remain(&self) -> u64 {
+        if self.dead {
+            0
+        } else {
+            self.end.load(Ordering::Relaxed).saturating_sub(self.pos.load(Ordering::Relaxed))
         }
     }
 }
 
 /// worker 报死消息。
 enum Msg {
-    /// (通道号, 原因)。
+    /// (通道号, 原因)。段余量由主循环统一入队。
     Dead(u32, String),
+}
+
+/// 主循环与 worker 共享的运行时句柄束。
+struct Rt {
+    queue: Arc<Mutex<VecDeque<Span>>>,
+    all_done: Arc<AtomicBool>,
+    dead: mpsc::Sender<Msg>,
+    /// 首字节宽限：max(2s, 4×赢家首字节时间)。
+    grace: Duration,
 }
 
 /// 启动一次下载（后台任务，不阻塞 webui）。
@@ -332,42 +333,27 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     (log)(&format!("[下载器] 落盘: {}", full_path.display()));
     std::fs::write(cache::part_path(0), &head).map_err(|e| format!("写首片失败: {e}"))?;
 
-    // ③ 段模型：开局一整段（首片已在盘上），爬坡宽限取赢家首字节时间的两倍。
-    let planner = Arc::new(Mutex::new(Planner::new(total, MIN_SPLIT, head.len() as u64)));
-    {
-        let mut p = planner.lock().unwrap();
-        p.set_preempt_after(Duration::from_millis((win.ramp_ms * 2).max(20)));
-        p.set_stall_after(STALL_RECONNECT);
-    }
-    (log)(&format!(
-        "[下载器] 总 {total}B, 首片 {}B, 剩余 {}B 交段模型切分",
-        head.len(),
-        total - head.len() as u64
-    ));
-
-    // 通道上限：settings downloadThreads（0=自动封顶 16），小文件不多开。
+    // ③ K 与起步均分。
     let by_size = (total / INITIAL_PIECE).max(1) as usize;
     let k = crate::settings::download_threads() as usize;
-    let max_chans = if k > 0 {
-        by_size.min(k).min(32)
-    } else {
-        by_size.min(MAX_CHANS)
-    };
-
-    // ③½ 起步均分：剩余预切成约 max_chans 等份，每条通道一出生就领自己那份，
-    // 不再串行等前一条切出来，也不超量请求。
-    {
-        let mut p = planner.lock().unwrap();
-        p.spread(max_chans as u32);
-    }
+    let max_chans = if k > 0 { k.min(MAX_K) } else { by_size.min(MAX_K) };
+    let n0 = probes.len().min(max_chans);
+    let spans = deal_spans(head.len() as u64, total, n0 as u32);
+    let (dead_tx, mut dead_rx) = mpsc::channel::<Msg>(64);
+    // 慢首包宽限：抢占宽限（2×赢家首字节时间）的两倍，下限 2s。
+    let rt = Arc::new(Rt {
+        queue: Arc::new(Mutex::new(spans.iter().copied().collect())),
+        all_done: Arc::new(AtomicBool::new(false)),
+        dead: dead_tx,
+        grace: Duration::from_millis(((win.ramp_ms * 4) as u64).max(2000)),
+    });
     (log)(&format!(
-        "[下载器] 起步均分: 剩余 {}B 预切 {} 份",
-        total - head.len() as u64,
-        max_chans
+        "[下载器] 总 {total}B, 首片 {}B, 起步均分 {} 段 (K={max_chans})",
+        head.len(),
+        spans.len()
     ));
 
-    // ④ 来源池：每个来源先起一条通道；后续按 ect 在来源之间加派。
-    let (dead_tx, mut dead_rx) = mpsc::channel::<Msg>(64);
+    // ④ 每源 1 条通道（K < 源数时取前 K 个源）。
     let mut sources: Vec<Source> = probes
         .iter()
         .map(|p| Source {
@@ -385,9 +371,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         })
         .collect();
     let mut chans: Vec<Chan> = Vec::new();
-    let initial = sources.len().min(max_chans);
-    for i in 0..initial {
-        spawn_chan(&mut chans, &sources, i, &planner, &dead_tx, log);
+    for (i, _) in probes.iter().enumerate().take(n0) {
+        spawn_chan(&mut chans, &sources, i, &rt, log);
     }
     set_status(|s| {
         s.stage = "下载中".to_string();
@@ -413,40 +398,51 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         tokio::select! {
             msg = dead_rx.recv() => {
                 if let Some(Msg::Dead(id, err)) = msg {
-                    let src = chans[id as usize].src;
-                    let label = chans[id as usize].label.clone();
+                    let c = &chans[id as usize];
+                    let (p, e, src, label) = (
+                        c.pos.load(Ordering::Relaxed),
+                        c.end.load(Ordering::Relaxed),
+                        c.src,
+                        c.label.clone(),
+                    );
                     chans[id as usize].dead = true;
                     sources[src].fail_count += 1;
+                    if p < e {
+                        rt.queue.lock().unwrap().push_back(Span { start: p, end: e });
+                    }
                     (log)(&format!("[下载器] {label} 通道退出: {err}"));
-                    planner.lock().unwrap().release(id);
                 }
             }
             _ = ticker.tick() => {
-                // 进度 + UI（真相在 Planner：游标即已写盘）。
-                let (done, complete, per, busy_flags) = {
-                    let p = planner.lock().unwrap();
+                // 采样（队列锁内读，防中途 pop 造成 R 失真）+ UI。
+                let (r, per, busy) = {
+                    let q = rt.queue.lock().unwrap();
+                    let q_bytes: u64 = q.iter().map(|s| s.len()).sum();
+                    let mut inflight = 0u64;
                     let mut per = Vec::with_capacity(chans.len());
-                    let mut busy_flags = Vec::with_capacity(chans.len());
-                    for (i, c) in chans.iter().enumerate() {
+                    let mut busy = Vec::with_capacity(chans.len());
+                    for c in chans.iter() {
+                        let remain = c.live_remain();
+                        inflight += remain;
                         per.push((c.sent.load(Ordering::Relaxed), !c.dead));
-                        busy_flags.push(!c.dead && p.holds(i as u32));
+                        busy.push(!c.dead && remain > 0);
                     }
-                    (p.downloaded(), p.is_complete(), per, busy_flags)
+                    (q_bytes + inflight, per, busy)
                 };
-                // 快反应速度：tick 间 pos 增量的 EWMA——突发限速 1~2 秒就反映到
-                // 水位填充；账面累计速度衰减太慢，只留给僵尸判定与派发估速。
+                // EWMA 快反应速度。
                 let mut total_speed = 0u64;
                 for (i, c) in chans.iter_mut().enumerate() {
-                    let pos_now = c.pos.load(Ordering::Relaxed);
-                    let inst = pos_now.saturating_sub(c.last_pos) as f64 * 2.0; // 500ms→每秒
-                    c.last_pos = pos_now;
-                    if busy_flags[i] {
+                    let p_now = c.pos.load(Ordering::Relaxed);
+                    let inst = p_now.saturating_sub(c.last_pos) as f64 * 2.0;
+                    c.last_pos = p_now;
+                    if busy[i] {
                         c.ewma = c.ewma * 0.7 + inst * 0.3;
                         total_speed += c.ewma as u64;
                     } else {
                         c.ewma = 0.0;
                     }
                 }
+                let done = total.saturating_sub(r);
                 set_status(|s| {
                     s.done = done;
                     s.percent = if s.total > 0 { done as f64 / s.total as f64 * 100.0 } else { 0.0 };
@@ -458,8 +454,9 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                         }
                     }
                 });
-                // 完成：每段游标都到终点即算下完。
-                if complete {
+                // 完成：队列空且全部段流到终点。
+                if r == 0 {
+                    rt.all_done.store(true, Ordering::SeqCst);
                     break;
                 }
                 // 长时间零进展：全卡死就判失败，不无限空转。
@@ -479,44 +476,21 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     }
                 }
                 (log)(&format!(
-                    "[下载器] {done}/{total}B, {total_speed}B/s, 活通道 {}, 段 {} 个",
-                    per.iter().filter(|(_, a)| *a).count(),
-                    planner.lock().unwrap().segments().len()
+                    "[下载器] {done}/{total}B, {total_speed}B/s, 活通道 {}, 剩余 {r}B",
+                    per.iter().filter(|(_, a)| *a).count()
                 ));
-                // 全局 ect：已亮速通道的合计速度下，剩余字节还要几秒。
-                {
-                    let p = planner.lock().unwrap();
-                    let remaining = total - done;
-                    let snaps: Vec<schedule::Snap> = chans
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, c)| !c.dead && p.holds(*i as u32))
-                        .filter_map(|(i, _c)| {
-                            p.shown_speed_of(i as u32)
-                                .map(|v| schedule::Snap { speed: v })
-                        })
-                        .collect();
-                    let gect = global_ect(&snaps, remaining);
-                    (log)(&format!(
-                        "[下载器] 全局 ect {gect:.1}s, 剩余 {remaining}B, 亮速通道 {}",
-                        snaps.len()
-                    ));
-                }
-                // 体检：卡死的切尾巴；超理想份额 1.3 倍的切尾巴。没人杀通道。
-                shed_slows(&planner, &chans, log);
-                // 僵尸清除：握段超时零速的杀通道。
-                reap_zombies(&planner, &mut chans, &mut sources, log);
-                // 没空闲通道且还有活可分：按 ect 挑来源加派一条。
-                maybe_spawn(&planner, &mut chans, &sources, max_chans, &dead_tx, log);
-                // 全灭兜底：还有活但一条活通道都没有，计次重开，超限失败。
-                let any_alive = chans.iter().any(|c| !c.dead);
-                if !any_alive {
+                // 规则① 修正：水位填充切尾（不增减通道）。
+                rebalance(&rt.queue, &chans, r, log);
+                // 规则② 扩容：live < K 且有活可分 → 一次补满。
+                expand(&rt, &mut chans, &mut sources, max_chans, log);
+                // 规则③ 全灭兜底：还有活但一条活通道都没有，计次重开，超限失败。
+                if !chans.iter().any(|c| !c.dead) {
                     revive_attempts += 1;
                     if revive_attempts > 30 {
                         abort_all(&mut chans);
                         return Err("所有通道都建不起来，下载失败".to_string());
                     }
-                    maybe_spawn(&planner, &mut chans, &sources, max_chans, &dead_tx, log);
+                    expand(&rt, &mut chans, &mut sources, max_chans, log);
                 } else {
                     revive_attempts = 0;
                 }
@@ -524,8 +498,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         }
     }
 
-    // ⑥ 收尾：complete 时每段游标都到终点，没有在写的字节，worker 会自行退出，
-    // 这里兜底掐一遍再合并。
+    // ⑥ 收尾：R==0 时没有在写的字节，worker 会自行退出，这里兜底掐一遍再合并。
     abort_all(&mut chans);
     let written = cache::merge(&full_path)?;
     if written != total {
@@ -544,154 +517,138 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     Ok(())
 }
 
-/// 体检：① 静默超线且别人在收的，尾巴切给无主（worker 自己会重连重领）；
-/// ② 已亮速的在跑通道按 ect 排，慢于最小 ect + 余量的切尾巴。切下的尾巴由
-/// 空闲通道领走，或触发加派新通道。绝不整条杀。
-fn shed_slows(planner: &Mutex<Planner>, chans: &[Chan], log: &LogFn) {
-    let mut p = planner.lock().unwrap();
-    let mut stalls = 0usize;
-    for (i, c) in chans.iter().enumerate() {
-        if c.dead {
-            continue;
-        }
-        // 剩得太少就不切（worker 自己 2 秒重连就能续上），免得切出一堆碎段。
-        let worth = p
-            .room(i as u32, c.pos.load(Ordering::Relaxed))
-            .is_some_and(|r| r >= MIN_SPLIT);
-        if worth && p.stalled_tail(i as u32) && p.shed_tail(i as u32) {
-            stalls += 1;
-        }
-    }
-    if stalls > 0 {
-        (log)(&format!("[下载器] 卡死体检: {stalls} 条静默超线, 尾巴切回无主"));
-    }
-    // 水位再平衡吃 EWMA（对突发限速反应快）；ewma=0=还没样本（爬坡中不参战，
-    // 滴字僵尸由超时规则清）。
-    let mut cands: Vec<(u32, f64, u64)> = Vec::new();
-    for (i, c) in chans.iter().enumerate() {
-        if c.dead || !p.holds(i as u32) || c.ewma <= 0.0 {
-            continue;
-        }
-        let Some(room) = p.room(i as u32, c.pos.load(Ordering::Relaxed)) else {
-            continue;
-        };
-        if room < MIN_SPLIT {
-            continue;
-        }
-        cands.push((i as u32, c.ewma, room));
-    }
-    let remaining = p.size().saturating_sub(p.downloaded());
-    let cuts = schedule::plan_rebalance(&cands, remaining, REBALANCE_HYSTERESIS);
-    if !cuts.is_empty() {
-        let mut cut = 0usize;
-        for id in &cuts {
-            if p.shed_tail(*id) {
-                cut += 1;
-            }
-        }
-        if cut > 0 {
-            (log)(&format!(
-                "[下载器] 水位再平衡: {cut} 条超载切尾巴, 剩余 {remaining}B / {} 条在跑",
-                cands.len()
-            ));
-        }
-    }
-}
+/// 长时间零进展判失败（120 轮 × 0.5s = 60s）。
+const NO_PROGRESS_ROUNDS: u32 = 120;
 
-/// 僵尸清除：握段超过 10s 从未亮速（滴字/挂死，静默判据抓不到的）的通道杀掉，
-/// 段退回无主，来源 fail_count+1（超过上限不再给它加通道）。
-fn reap_zombies(
-    planner: &Arc<Mutex<Planner>>,
-    chans: &mut [Chan],
-    sources: &mut [Source],
-    log: &LogFn,
-) {
-    let zombies: Vec<u32> = {
-        let p = planner.lock().unwrap();
-        chans
-            .iter()
-            .enumerate()
-            .filter(|(i, c)| !c.dead && p.holds(*i as u32))
-            .filter(|(i, _)| {
-                p.shown_speed_of(*i as u32).is_none()
-                    && p
-                        .held_since(*i as u32)
-                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(ZOMBIE_SECS))
-            })
-            .map(|(i, _)| i as u32)
-            .collect()
-    };
-    for id in zombies {
-        let c = &mut chans[id as usize];
+/// 掐掉所有 worker（下载结束/失败时；worker 平时自己退，这里是兜底）。
+fn abort_all(chans: &mut [Chan]) {
+    for c in chans.iter_mut() {
         if let Some(h) = c.handle.take() {
             h.abort();
         }
-        c.dead = true;
-        let label = c.label.clone();
-        let src = c.src;
-        sources[src].fail_count += 1;
-        planner.lock().unwrap().release(id);
-        (log)(&format!(
-            "[下载器] {label} 握段 {ZOMBIE_SECS}s 零速, 判僵尸清除 (来源失败 {})",
-            sources[src].fail_count
-        ));
     }
 }
 
-/// 加派：有空闲活通道就不加（worker 自己会领活）；没空闲、还有活可分、名额没满，
-/// 就按「片/来源估速 + 建连爬坡成本」挑最划算的来源开一条。
-fn maybe_spawn(
-    planner: &Arc<Mutex<Planner>>,
-    chans: &mut Vec<Chan>,
-    sources: &[Source],
-    max_chans: usize,
-    dead_tx: &mpsc::Sender<Msg>,
+/// 规则① 修正：水位填充切尾。理想剩余 Rᵢ* = R·vᵢ/Σv，超 Rᵢ*×1.3 的通道把
+/// end 下调到 pos+Rᵢ*，尾巴入队（空闲通道领，或触发扩容）。不增减通道。
+fn rebalance(
+    queue: &Arc<Mutex<VecDeque<Span>>>,
+    chans: &[Chan],
+    total_remaining: u64,
     log: &LogFn,
 ) {
-    let live = chans.iter().filter(|c| !c.dead).count();
-    if live >= max_chans {
+    let cands: Vec<ChanView> = chans
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.dead && c.ewma > 0.0)
+        .map(|(i, c)| ChanView {
+            id: i as u32,
+            ewma: c.ewma,
+            pos: c.pos.load(Ordering::Relaxed),
+            end: c.end.load(Ordering::Relaxed),
+        })
+        .collect();
+    let cuts = plan_cuts(&cands, total_remaining);
+    if cuts.is_empty() {
         return;
     }
-    let p = planner.lock().unwrap();
-    // 有空闲活通道：活归它领，不加人。
-    for (i, c) in chans.iter().enumerate() {
-        if !c.dead && !p.holds(i as u32) {
-            return;
+    let mut q = queue.lock().unwrap();
+    let mut n = 0usize;
+    for (id, cut) in cuts {
+        let c = &chans[id as usize];
+        let old = c.end.load(Ordering::Relaxed);
+        if cut < old {
+            c.end.store(cut, Ordering::Relaxed);
+            q.push_back(Span { start: cut, end: old });
+            n += 1;
         }
     }
-    let Some(piece) = p.work_for_new() else {
-        return;
-    };
-    let pace = p.pace();
-    drop(p);
-    let mut best: Option<(usize, f64)> = None;
-    for (si, s) in sources.iter().enumerate() {
-        if s.fail_count >= SOURCE_FAIL_CAP {
-            continue;
-        }
-        let v = source_speed(chans, si)
-            .or(pace)
-            .unwrap_or(1.0);
-        let ect = piece as f64 / v.max(1.0) + (s.dial_ms + s.ramp_ms) as f64 / 1000.0;
-        if best.map(|(_, b)| ect < b).unwrap_or(true) {
-            best = Some((si, ect));
-        }
+    if n > 0 {
+        (log)(&format!("[下载器] 水位再平衡: {n} 条超载切尾, 剩余 {total_remaining}B"));
     }
-    let Some((si, _)) = best else {
-        return;
-    };
-    spawn_chan(chans, sources, si, planner, dead_tx, log);
 }
 
-/// 某来源现有活通道的均速（没报过速的通道不计）；没有则 None（调用方回退全场 pace）。
-fn source_speed(chans: &[Chan], src: usize) -> Option<f64> {
-    let v: Vec<f64> = chans
-        .iter()
-        .filter(|c| c.src == src && !c.dead)
-        .map(|c| c.speed.load(Ordering::Relaxed) as f64)
-        .filter(|s| *s > 0.0)
-        .collect();
-    (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+/// 规则② 扩容：live < K 且有活可分（队列非空，或最大段可切半）→ 一次补满。
+/// spawn 选源按「块长/估速 + 建连爬坡」最省的来。
+/// （chans 传 Vec 是因为 spawn_chan 要往里推；本函数自身只读。）
+#[allow(clippy::ptr_arg)]
+fn expand(
+    rt: &Rt,
+    chans: &mut Vec<Chan>,
+    sources: &mut [Source],
+    k: usize,
+    log: &LogFn,
+) {
+    // 全局估速：活通道 ewma 均速（无样本则 0，选源回退 1.0）。
+    let global = {
+        let n = chans.iter().filter(|c| !c.dead && c.ewma > 0.0).count();
+        if n > 0 {
+            chans.iter().filter(|c| !c.dead).map(|c| c.ewma).sum::<f64>() / n as f64
+        } else {
+            0.0
+        }
+    };
+    let mut spawns = 0usize;
+    loop {
+        let live = chans.iter().filter(|c| !c.dead).count();
+        if live >= k || spawns >= k {
+            return;
+        }
+        // 有活可分？
+        let piece = {
+            let mut q = rt.queue.lock().unwrap();
+            match q.front() {
+                Some(s) => Some(s.len()),
+                None => {
+                    // 队列空：切最大段一半喂新通道。
+                    let best = chans
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| !c.dead)
+                        .map(|(i, c)| (i, c.live_remain()))
+                        .filter(|(_, remain)| *remain >= schedule::MIN_SPAN * 2)
+                        .max_by_key(|(_, remain)| *remain);
+                    let Some((i, remain)) = best else { return; };
+                    let c = &chans[i];
+                    let pos = c.pos.load(Ordering::Relaxed);
+                    let mid = pos + remain / 2;
+                    let old = c.end.load(Ordering::Relaxed);
+                    if mid <= pos || mid >= old {
+                        return;
+                    }
+                    c.end.store(mid, Ordering::Relaxed);
+                    q.push_back(Span { start: mid, end: old });
+                    Some(old - mid)
+                }
+            }
+        };
+        let Some(piece) = piece else { return; };
+        let views: Vec<SourceView> = sources
+            .iter()
+            .enumerate()
+            .map(|(si, s)| {
+                let same: Vec<f64> = chans
+                    .iter()
+                    .filter(|c| c.src == si && !c.dead && c.ewma > 0.0)
+                    .map(|c| c.ewma)
+                    .collect();
+                let speed = if same.is_empty() {
+                    if global > 0.0 { global } else { 1.0 }
+                } else {
+                    same.iter().sum::<f64>() / same.len() as f64
+                };
+                SourceView {
+                    speed,
+                    dial_ms: s.dial_ms,
+                    ramp_ms: s.ramp_ms,
+                    usable: s.fail_count < SOURCE_FAIL_CAP,
+                }
+            })
+            .collect();
+        let Some(si) = pick_source(&views, piece) else { return; };
+        spawn_chan(chans, sources, si, rt, log);
+        spawns += 1;
+    }
 }
 
 /// 新建一条通道：挂在指定来源下，用该来源的记忆 IP。
@@ -699,21 +656,21 @@ fn spawn_chan(
     chans: &mut Vec<Chan>,
     sources: &[Source],
     src: usize,
-    planner: &Arc<Mutex<Planner>>,
-    dead_tx: &mpsc::Sender<Msg>,
+    rt: &Rt,
     log: &LogFn,
 ) -> u32 {
     let s = &sources[src];
     let id = chans.len() as u32;
     let sent = Arc::new(AtomicU64::new(0));
     let pos = Arc::new(AtomicU64::new(0));
-    let speed = Arc::new(AtomicU64::new(0));
-    let io = ChanIo {
-        planner: planner.clone(),
-        dead: dead_tx.clone(),
+    let end = Arc::new(AtomicU64::new(0));
+    let io = WorkerIo {
+        queue: rt.queue.clone(),
+        all_done: rt.all_done.clone(),
+        dead: rt.dead.clone(),
         sent: sent.clone(),
         pos: pos.clone(),
-        speed: speed.clone(),
+        end: end.clone(),
         log: log.clone(),
     };
     let handle = tokio::spawn(worker(
@@ -721,6 +678,7 @@ fn spawn_chan(
         s.dial_host.clone(),
         s.url.clone(),
         s.ip.clone(),
+        rt.grace,
         io,
     ));
     chans.push(Chan {
@@ -728,7 +686,7 @@ fn spawn_chan(
         label: s.label.clone(),
         sent,
         pos,
-        speed,
+        end,
         ewma: 0.0,
         last_pos: 0,
         dead: false,
@@ -766,187 +724,199 @@ fn range_req(
         .map_err(|e| format!("请求构造失败: {e}"))
 }
 
-/// worker 依赖的一束共享句柄（调度器、报死通道、计数原子、日志）。
-struct ChanIo {
-    planner: Arc<Mutex<Planner>>,
+/// worker 依赖的一束共享句柄。
+struct WorkerIo {
+    queue: Arc<Mutex<VecDeque<Span>>>,
+    all_done: Arc<AtomicBool>,
     dead: mpsc::Sender<Msg>,
     sent: Arc<AtomicU64>,
     pos: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
+    end: Arc<AtomicU64>,
     log: LogFn,
 }
 
-/// 一条常驻通道：领活 → 下载写盘 → 再领活，直到全下完。
-/// 连接坏了重开（不换任务）；静默超线重连（不换段）；被抢占/被切尾就从新边界接着干。
-async fn worker(id: u32, dial_host: String, url: String, ip: String, io: ChanIo) {
-    let ChanIo {
-        planner,
+/// 一条常驻通道：领段 → Range 下载 → 流到 end 自停 → 再领/待命。
+/// 断点 = part 文件长度；静默超线自己重连（保段，从 pos 续传）；
+/// 本段迟迟无首字节（僵尸）弃段报死，段余量由主循环入队。
+async fn worker(
+    id: u32,
+    dial_host: String,
+    url: String,
+    ip: String,
+    grace: Duration,
+    io: WorkerIo,
+) {
+    let WorkerIo {
+        queue,
+        all_done,
         dead,
         sent,
         pos: pos_a,
-        speed: speed_a,
+        end: end_a,
         log,
     } = io;
     let mut conn: Option<H1Channel> = None;
-    let mut after: Option<u64> = None;
     let mut failures = 0u32;
-    loop {
-        // 领活（锁不跨 await：先算 assign，没活再开锁看是否完工）。
-        let assigned = planner.lock().unwrap().assign(id, after.take());
-        let a: Assignment = match assigned {
-            Some(a) => a,
-            None => {
-                if planner.lock().unwrap().is_complete() {
-                    return;
-                }
-                tokio::time::sleep(IDLE_LOOK).await;
-                continue;
+    'outer: loop {
+        // 领段（队列锁内顺带查完工旗 + 立刻登记 pos/end，防主循环把 R 看成 0）。
+        let span = {
+            let mut q = queue.lock().unwrap();
+            if all_done.load(Ordering::SeqCst) {
+                return;
             }
+            let s = q.pop_front();
+            if let Some(s) = s {
+                pos_a.store(s.start, Ordering::Relaxed);
+                end_a.store(s.end, Ordering::Relaxed);
+            }
+            s
         };
-        // 盘上长度对齐：段起点 + 已写量。缓存比进度长（写盘中断残留）就截掉；短了是盘出问题，报死。
-        let seg_start = a.from - a.written;
-        let (mut file, _) = match cache::open_part_checked(seg_start, a.written) {
+        let Some(span) = span else {
+            tokio::time::sleep(IDLE_LOOK).await;
+            continue;
+        };
+        // 断点 = part 文件长度。
+        let (mut file, have) = match cache::open_part_append(span.start) {
             Ok(v) => v,
             Err(e) => {
-                planner.lock().unwrap().release(id);
                 let _ = dead.send(Msg::Dead(id, e)).await;
                 return;
             }
         };
-        // 连接：坏了才重开，好的复用。
-        if conn.is_none() {
-            match open_chan(&dial_host, &ip, &log).await {
-                Ok(c) => conn = Some(c),
-                Err(e) => {
-                    planner.lock().unwrap().release(id);
-                    failures += 1;
-                    if failures > MAX_FAILURES {
-                        let _ = dead.send(Msg::Dead(id, format!("建连失败: {e}"))).await;
-                        return;
-                    }
-                    tokio::time::sleep(RETRY_DELAY).await;
-                    continue;
-                }
-            }
+        let mut pos = span.start + have;
+        if pos >= span.end {
+            continue;
         }
-        let ch = conn.as_mut().unwrap();
-        let Ok(req) = range_req(&dial_host, &url, a.from, a.to) else {
-            planner.lock().unwrap().release(id);
-            let _ = dead.send(Msg::Dead(id, "请求构造失败".to_string())).await;
-            return;
-        };
-        let resp = match ch.send(req, HEAD_BUDGET).await {
-            Ok(r) => r,
-            Err(e) => {
-                planner.lock().unwrap().release(id);
-                conn = None;
-                failures += 1;
-                if failures > MAX_FAILURES {
-                    let _ = dead.send(Msg::Dead(id, format!("请求失败: {e}"))).await;
-                    return;
-                }
-                continue;
-            }
-        };
-        if resp.status() != http::StatusCode::PARTIAL_CONTENT {
-            // 这个来源不支持 Range，没法分段下载：退段报死。
-            let status = resp.status();
-            planner.lock().unwrap().release(id);
-            let _ = dead
-                .send(Msg::Dead(id, format!("期望 206, 实得 {status}")))
-                .await;
-            return;
-        }
-        let mut body = resp.into_body();
-        let mut pos = a.from;
-        let t0 = Instant::now();
+        pos_a.store(pos, Ordering::Relaxed);
         let mut got = 0u64;
         let mut last_byte = Instant::now();
-        loop {
-            tokio::select! {
-                frame = body.frame() => {
-                    match frame {
-                        Some(Ok(f)) => {
-                            let Some(d) = f.data_ref() else { continue };
-                            if d.is_empty() { continue; }
-                            let grant = planner.lock().unwrap().claim(id, pos, d.len() as u64);
-                            match grant {
-                                Claim::Granted(0) => {
-                                    // 段到头/被切到头：提交收尾再领。
-                                    after = planner.lock().unwrap().commit(id, pos);
-                                    break;
+        let span_t0 = Instant::now();
+        let mut reconnects = 0u32;
+        // 段内（重）请求循环：静默重连/切尾回到这里，从 pos 重新请求，段不变。
+        'span: loop {
+            let end_now = end_a.load(Ordering::Relaxed);
+            if pos >= end_now {
+                continue 'outer; // 段完成（含被切到头），领下一段。
+            }
+            if conn.is_none() {
+                match open_chan(&dial_host, &ip, &log).await {
+                    Ok(c) => conn = Some(c),
+                    Err(e) => {
+                        failures += 1;
+                        if failures > MAX_FAILURES {
+                            let _ = dead.send(Msg::Dead(id, format!("建连失败: {e}"))).await;
+                            return;
+                        }
+                        tokio::time::sleep(RETRY_DELAY).await;
+                        continue 'span;
+                    }
+                }
+            }
+            let ch = conn.as_mut().unwrap();
+            let Ok(req) = range_req(&dial_host, &url, pos, end_now) else {
+                let _ = dead.send(Msg::Dead(id, "请求构造失败".to_string())).await;
+                return;
+            };
+            let resp = match ch.send(req, HEAD_BUDGET).await {
+                Ok(r) => r,
+                Err(e) => {
+                    conn = None;
+                    failures += 1;
+                    if failures > MAX_FAILURES {
+                        let _ = dead.send(Msg::Dead(id, format!("请求失败: {e}"))).await;
+                        return;
+                    }
+                    continue 'span;
+                }
+            };
+            if resp.status() != http::StatusCode::PARTIAL_CONTENT {
+                let status = resp.status();
+                let _ = dead
+                    .send(Msg::Dead(id, format!("期望 206, 实得 {status}")))
+                    .await;
+                return;
+            }
+            let mut body = resp.into_body();
+            'stream: loop {
+                tokio::select! {
+                    frame = body.frame() => {
+                        match frame {
+                            Some(Ok(f)) => {
+                                let Some(d) = f.data_ref() else { continue };
+                                if d.is_empty() { continue; }
+                                let end_now = end_a.load(Ordering::Relaxed);
+                                let room = end_now.saturating_sub(pos);
+                                if room == 0 {
+                                    continue 'span; // 段被切到头，完成。
                                 }
-                                Claim::Granted(n) => {
-                                    let n = n as usize;
-                                    if let Err(e) = file.write_all(&d[..n]) {
-                                        planner.lock().unwrap().release(id);
-                                        let _ = dead.send(Msg::Dead(id, format!("写盘失败 {e}"))).await;
-                                        return;
-                                    }
-                                    got += n as u64;
-                                    pos += n as u64;
-                                    last_byte = Instant::now();
-                                    failures = 0;
-                                    sent.fetch_add(n as u64, Ordering::Relaxed);
-                                    pos_a.store(pos, Ordering::Relaxed);
-                                    // 累计速度：本段从首字节到现在，满 64KB 且 250ms 才报数。
-                                    let el = t0.elapsed();
-                                    if got >= schedule::SHOWN_BYTES && el >= schedule::SHOWN_TIME {
-                                        let bps = got as f64 / el.as_secs_f64();
-                                        speed_a.store(bps as u64, Ordering::Relaxed);
-                                    }
-                                    if let Some(end) = planner.lock().unwrap().commit(id, pos) {
-                                        after = Some(end);
-                                        break;
-                                    }
+                                let n = (d.len() as u64).min(room) as usize;
+                                if let Err(e) = file.write_all(&d[..n]) {
+                                    let _ = dead.send(Msg::Dead(id, format!("写盘失败 {e}"))).await;
+                                    return;
                                 }
-                                Claim::Lost => {
-                                    // 被抢占：重新领活。
-                                    break;
+                                pos += n as u64;
+                                got += n as u64;
+                                last_byte = Instant::now();
+                                failures = 0;
+                                sent.fetch_add(n as u64, Ordering::Relaxed);
+                                // 切尾竞态修正：end 刚被下调越过本次已写位置 →
+                                // 截掉多写的帧尾，pos 收回到新 end（尾巴另有人写）。
+                                let e2 = end_a.load(Ordering::Relaxed);
+                                if pos > e2 {
+                                    let keep = e2.saturating_sub(span.start);
+                                    if file.set_len(keep).is_ok() {
+                                        let _ = file.seek(SeekFrom::Start(keep));
+                                    }
+                                    pos = e2;
                                 }
+                                pos_a.store(pos, Ordering::Relaxed);
+                                if pos >= e2 {
+                                    continue 'span; // 段完成。
+                                }
+                                // n < 帧长：尾巴刚被切走，多余帧字节丢弃，下帧 room==0。
+                            }
+                            Some(Err(e)) => {
+                                conn = None;
+                                failures += 1;
+                                if failures > MAX_FAILURES {
+                                    let _ = dead.send(Msg::Dead(id, format!("流中断: {e}"))).await;
+                                    return;
+                                }
+                                break 'stream; // 重请求。
+                            }
+                            None => {
+                                conn = None;
+                                failures += 1;
+                                if failures > MAX_FAILURES {
+                                    let _ = dead
+                                        .send(Msg::Dead(id, "服务器提前关流".to_string()))
+                                        .await;
+                                    return;
+                                }
+                                break 'stream;
                             }
                         }
-                        Some(Err(e)) => {
-                            // 流断了（没到段尾）：退段重领，连接作废。
-                            planner.lock().unwrap().release(id);
-                            conn = None;
-                            failures += 1;
-                            if failures > MAX_FAILURES {
-                                let _ = dead.send(Msg::Dead(id, format!("流中断: {e}"))).await;
-                                return;
-                            }
-                            break;
-                        }
-                        None => {
-                            // 服务器提前关流：同样退段重领。
-                            planner.lock().unwrap().release(id);
-                            conn = None;
-                            failures += 1;
-                            if failures > MAX_FAILURES {
+                    }
+                    _ = tokio::time::sleep(STALL_RECONNECT) => {
+                        let silent = last_byte.elapsed();
+                        if got == 0 {
+                            // 首字节前：宽限内等待；超宽限重连；重连两次仍零字节 → 僵尸。
+                            if reconnects >= 2 && span_t0.elapsed().as_secs() >= ZOMBIE_SECS {
                                 let _ = dead
-                                    .send(Msg::Dead(id, "服务器提前关流".to_string()))
+                                    .send(Msg::Dead(id, "本段超时零字节, 判僵尸".to_string()))
                                     .await;
                                 return;
                             }
-                            break;
+                            if silent >= grace {
+                                reconnects += 1;
+                                conn = None;
+                                break 'stream;
+                            }
+                        } else if silent >= STALL_RECONNECT {
+                            conn = None;
+                            break 'stream;
                         }
                     }
-                }
-                _ = tokio::time::sleep(STALL_RECONNECT) => {
-                    let silent = last_byte.elapsed();
-                    let stuck = planner.lock().unwrap().stalled_tail(id);
-                    if stuck || silent >= FORCE_RECONNECT {
-                        // 这条路不通（或全线抖动）：退段重连重领，从盘上长度续传。
-                        planner.lock().unwrap().release(id);
-                        conn = None;
-                        failures += 1;
-                        if failures > MAX_FAILURES {
-                            let _ = dead.send(Msg::Dead(id, "静默超线重连失败".to_string())).await;
-                            return;
-                        }
-                        break;
-                    }
-                    // 全线都静默：不是这条路的错，继续等。
                 }
             }
         }
