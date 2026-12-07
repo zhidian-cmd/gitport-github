@@ -235,12 +235,14 @@ struct Chan {
     pos: Arc<AtomicU64>,
     /// 当前段终点（主循环切尾时下调，worker 每帧自查）。
     end: Arc<AtomicU64>,
-    /// 当前段起点（worker 领段登记；主循环用于识别段切换，防 pos 跳变污染速度）。
+    /// 当前段起点（worker 领段登记；主循环用于识别段切换）。
     span_start: Arc<AtomicU64>,
-    /// tick 间 pos 增量的 EWMA：对突发限速反应快，供修正与 UI。
+    /// 本段已下载字节（worker 领段清零、每帧更新；速度计量用，跳变免疫）。
+    span_got: Arc<AtomicU64>,
+    /// tick 间 span_got 增量的 EWMA：对突发限速反应快，供修正与 UI。
     ewma: f64,
-    /// 上次 tick 的 pos 快照（算增量）。
-    last_pos: u64,
+    /// 上次 tick 的段内进度快照。
+    last_got: u64,
     /// 上次 tick 的段身份（起点）。
     last_span: u64,
     dead: bool,
@@ -433,24 +435,25 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     }
                     (q_bytes + inflight, per, busy)
                 };
-                // EWMA 快反应速度。pos 在换段时会跳变（新段起点任意），只有
-                // 「同一 span 且 pos 前进」的 tick 才算速度；切换/回退 tick 跳过
-                // 测量、保留原 ewma 当先验（同通道同源，上段速度即合理估计）。
+                // EWMA 快反应速度。计量用 span 内进度 got（换段清零、段内单调）：
+                // 同段取差值；换段则新段的 got 全记本 tick——那些字节此前从未被
+                // 计入，总量因此恒精确，pos 的段间跳变不再污染速度。
                 let mut total_speed = 0u64;
                 for (i, c) in chans.iter_mut().enumerate() {
-                    let p_now = c.pos.load(Ordering::Relaxed);
+                    let g_now = c.span_got.load(Ordering::Relaxed);
                     let ss = c.span_start.load(Ordering::Relaxed);
-                    let same_span = ss == c.last_span && p_now >= c.last_pos;
+                    let dbytes = if ss == c.last_span {
+                        g_now.saturating_sub(c.last_got)
+                    } else {
+                        g_now
+                    };
                     c.last_span = ss;
-                    c.last_pos = p_now;
+                    c.last_got = g_now;
                     if !busy[i] {
                         c.ewma = 0.0;
                         continue;
                     }
-                    if same_span {
-                        let inst = (p_now - c.last_pos) as f64 * 2.0;
-                        c.ewma = c.ewma * 0.7 + inst * 0.3;
-                    }
+                    c.ewma = c.ewma * 0.7 + (dbytes as f64 * 2.0) * 0.3;
                     total_speed += c.ewma as u64;
                 }
                 let done = total.saturating_sub(r);
@@ -680,6 +683,7 @@ fn spawn_chan(
     let pos = Arc::new(AtomicU64::new(0));
     let end = Arc::new(AtomicU64::new(0));
     let span_start = Arc::new(AtomicU64::new(0));
+    let span_got = Arc::new(AtomicU64::new(0));
     let io = WorkerIo {
         queue: rt.queue.clone(),
         all_done: rt.all_done.clone(),
@@ -688,6 +692,7 @@ fn spawn_chan(
         pos: pos.clone(),
         end: end.clone(),
         span_start: span_start.clone(),
+        span_got: span_got.clone(),
         log: log.clone(),
     };
     let handle = tokio::spawn(worker(
@@ -705,8 +710,9 @@ fn spawn_chan(
         pos,
         end,
         span_start,
+        span_got,
         ewma: 0.0,
-        last_pos: 0,
+        last_got: 0,
         last_span: 0,
         dead: false,
         handle: Some(handle),
@@ -752,6 +758,7 @@ struct WorkerIo {
     pos: Arc<AtomicU64>,
     end: Arc<AtomicU64>,
     span_start: Arc<AtomicU64>,
+    span_got: Arc<AtomicU64>,
     log: LogFn,
 }
 
@@ -774,6 +781,7 @@ async fn worker(
         pos: pos_a,
         end: end_a,
         span_start: span_start_a,
+        span_got: span_got_a,
         log,
     } = io;
     let mut conn: Option<H1Channel> = None;
@@ -790,6 +798,7 @@ async fn worker(
                 pos_a.store(s.start, Ordering::Relaxed);
                 end_a.store(s.end, Ordering::Relaxed);
                 span_start_a.store(s.start, Ordering::Relaxed);
+                span_got_a.store(0, Ordering::Relaxed);
             }
             s
         };
@@ -885,6 +894,7 @@ async fn worker(
                                 // 截掉多写的帧尾，pos 收回到新 end（尾巴另有人写）。
                                 let e2 = end_a.load(Ordering::Relaxed);
                                 if pos > e2 {
+                                    got -= pos - e2; // 截掉的部分不计本段进度
                                     let keep = e2.saturating_sub(span.start);
                                     if file.set_len(keep).is_ok() {
                                         let _ = file.seek(SeekFrom::Start(keep));
@@ -892,6 +902,7 @@ async fn worker(
                                     pos = e2;
                                 }
                                 pos_a.store(pos, Ordering::Relaxed);
+                                span_got_a.store(got, Ordering::Relaxed);
                                 if pos >= e2 {
                                     continue 'span; // 段完成。
                                 }
