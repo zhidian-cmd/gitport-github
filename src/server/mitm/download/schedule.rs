@@ -77,36 +77,47 @@ pub fn plan_cuts(cands: &[ChanView], total_remaining: u64) -> Vec<(u32, u64)> {
         .collect()
 }
 
-/// 扩容选源：比例公平——给「估速/(现有通道+1)」最大的源加下一条，加完后
-/// 各源人均速度最均匀（快源多得但不通吃）。估速全 0（还没有任何样本）时
-/// 按传入顺序轮转分散下注，不用假速度。返回新通道挂在哪个源。
-/// `sources`: (估速=该源活通道 ewma 均速, 可用)；`live`: 各源当前活通道数；
-/// `rr`: 轮转游标（无样本路径用，调用方持有）。
-pub fn pick_source(sources: &[(f64, bool)], live: &[u32], rr: &mut usize) -> Option<usize> {
-    let have_sample = sources.iter().any(|(v, usable)| *usable && *v > 0.0);
-    if have_sample {
-        let mut best: Option<(usize, f64)> = None;
-        for (i, ((v, usable), &l)) in sources.iter().zip(live).enumerate() {
-            if !usable {
-                continue;
-            }
-            let fair = v / (l as f64 + 1.0);
-            if best.map(|(_, b)| fair > b).unwrap_or(true) {
-                best = Some((i, fair));
-            }
+/// 派发裁决：一块活给谁。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Assignee {
+    /// 交给这条空闲通道。
+    Chan(u32),
+    /// 在这个源上新建通道来接。
+    Build(usize),
+}
+
+/// 派发公式：所有空闲通道 + 所有未建立通道一起比 ect，最小者胜；
+/// 未建立的赢了就当场建。ect = piece ÷ 速度 + 爬坡（+ 建连时间，仅未建立）。
+/// 无速度样本的候选不参与（不用假速度）；全无样本返回 None（等下一轮有样本再派）。
+///
+/// `idle`: (通道 id, 该通道 ewma 速度, 其源 ramp_ms)
+/// `build`: (源下标, 该源估速, 其源 ramp_ms, 其源 dial_ms)
+pub fn plan_dispatch(
+    piece: u64,
+    idle: &[(u32, f64, u64)],
+    build: &[(usize, f64, u64, u64)],
+) -> Option<Assignee> {
+    let p = piece as f64;
+    let mut best: Option<(Assignee, f64)> = None;
+    for &(id, v, ramp) in idle {
+        if v <= 0.0 {
+            continue;
         }
-        best.filter(|(_, fair)| *fair > 0.0).map(|(i, _)| i)
-    } else {
-        let n = sources.len();
-        for step in 0..n {
-            let i = (rr.wrapping_add(step)) % n;
-            if sources[i].1 {
-                *rr = (i + 1) % n.max(1);
-                return Some(i);
-            }
+        let ect = p / v + ramp as f64 / 1000.0;
+        if best.as_ref().is_none_or(|(_, b)| ect < *b) {
+            best = Some((Assignee::Chan(id), ect));
         }
-        None
     }
+    for &(si, v, ramp, dial) in build {
+        if v <= 0.0 {
+            continue;
+        }
+        let ect = p / v + (ramp + dial) as f64 / 1000.0;
+        if best.as_ref().is_none_or(|(_, b)| ect < *b) {
+            best = Some((Assignee::Build(si), ect));
+        }
+    }
+    best.map(|(a, _)| a)
 }
 
 #[cfg(test)]

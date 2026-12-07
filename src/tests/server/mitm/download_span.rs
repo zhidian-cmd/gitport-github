@@ -85,45 +85,51 @@ fn cuts_from_current_position_not_span_start() {
     assert_eq!(cuts, vec![(0, 15 * MB)]);
 }
 
-// ---- 扩容选源（比例公平 + 无样本轮转）----------------------------------------------------------
+// ---- 派发公式（所有空闲 + 所有未建立一起比 ect）------------------------------------------------
 
 #[test]
-fn pick_source_is_proportionally_fair() {
-    // 两源各 0 条通道：快源先得（10/1 > 5/1）。
-    let samples = vec![(10.0 * MB as f64, true), (5.0 * MB as f64, true)];
-    let live = vec![0u32, 0];
-    let mut rr = 0;
-    assert_eq!(pick_source(&samples, &live, &mut rr), Some(0));
-    // 快源已有 3 条、慢源 0 条：人均 2.5MB vs 5MB → 该轮到慢源。
-    let live = vec![3u32, 0];
-    assert_eq!(pick_source(&samples, &live, &mut rr), Some(1));
-    // 人均打平后继续轮替，不会赢家通吃。
-    let live = vec![3u32, 1];
-    assert_eq!(pick_source(&samples, &live, &mut rr), Some(0), "10/4=2.5 vs 5/2=2.5 取先者");
-    // 速度为 0 的源不参选（有样本时）。
-    let mixed = vec![(0.0, true), (5.0 * MB as f64, true)];
-    let live = vec![0u32, 2];
-    assert_eq!(pick_source(&mixed, &live, &mut rr), Some(1), "0/1=0 < 5/3");
+fn dispatch_prefers_fastest_idle_over_building() {
+    // 块 10MB：空闲通道 5MB/s → ect 2s；未建立源 10MB/s + 建连500ms + 爬坡0 → ect 1.5s。
+    // 未建立更快 → 建新。
+    let idle = vec![(0u32, 5.0 * MB as f64, 0)];
+    let build = vec![(0usize, 10.0 * MB as f64, 0, 500)];
+    assert_eq!(plan_dispatch(10 * MB, &idle, &build), Some(Assignee::Build(0)));
+    // 空闲通道 20MB/s → ect 0.5s，快过建新 → 接力不建。
+    let idle = vec![(0u32, 20.0 * MB as f64, 0)];
+    assert_eq!(plan_dispatch(10 * MB, &idle, &build), Some(Assignee::Chan(0)));
 }
 
 #[test]
-fn pick_source_rotates_without_samples() {
-    // 无任何样本：轮转分散下注，不按建连成本赢家通吃。
-    let samples = vec![(0.0, true), (0.0, true), (0.0, true)];
-    let live = vec![0u32, 0, 0];
-    let mut rr = 0;
-    assert_eq!(pick_source(&samples, &live, &mut rr), Some(0));
-    assert_eq!(pick_source(&samples, &live, &mut rr), Some(1));
-    assert_eq!(pick_source(&samples, &live, &mut rr), Some(2));
-    assert_eq!(pick_source(&samples, &live, &mut rr), Some(0), "轮转回绕");
-    // 不可用的源跳过。
-    let skip = vec![(0.0, false), (0.0, true)];
-    let live = vec![0u32, 0];
-    assert_eq!(pick_source(&skip, &live, &mut rr), Some(1));
-    // 全不可用 → None。
-    let none = vec![(0.0, false)];
-    let live = vec![0u32];
-    assert_eq!(pick_source(&none, &live, &mut rr), None);
+fn dispatch_picks_fastest_idle() {
+    // 两条空闲：3MB/s 和 5MB/s → 5MB/s 的 ect 小，给快的。
+    let idle = vec![(0u32, 3.0 * MB as f64, 0), (1u32, 5.0 * MB as f64, 0)];
+    assert_eq!(plan_dispatch(10 * MB, &idle, &[]), Some(Assignee::Chan(1)));
+    // 同速比爬坡：带 500ms 爬坡的 ect 高，输给无爬坡的。
+    let idle = vec![(0u32, 5.0 * MB as f64, 500), (1u32, 5.0 * MB as f64, 0)];
+    assert_eq!(plan_dispatch(10 * MB, &idle, &[]), Some(Assignee::Chan(1)));
+}
+
+#[test]
+fn dispatch_skips_unsampled_candidates() {
+    // 无样本（速度 0）的候选不参选——不用假速度。
+    let idle = vec![(0u32, 0.0, 0)];
+    let build = vec![(0usize, 0.0, 0, 0)];
+    assert_eq!(plan_dispatch(10 * MB, &idle, &build), None, "全无样本 → 等下轮");
+    // 有样本的照常参选。
+    let idle = vec![(0u32, 0.0, 0)];
+    let build = vec![(0usize, 5.0 * MB as f64, 0, 0)];
+    assert_eq!(plan_dispatch(10 * MB, &idle, &build), Some(Assignee::Build(0)));
+}
+
+#[test]
+fn dispatch_small_piece_prefers_idle_over_dial() {
+    // 碎尾 100KB：新建要付建连 1s（ect ≈ 1.02s），空闲 5MB/s 接力只要 0.02s → 空闲。
+    let idle = vec![(0u32, 5.0 * MB as f64, 0)];
+    let build = vec![(0usize, 10.0 * MB as f64, 0, 1000)];
+    assert_eq!(plan_dispatch(100 * 1024, &idle, &build), Some(Assignee::Chan(0)));
+    // 没有空闲时：即使碎尾，未建立也是唯一候选（建了连接还能继续吃后续块）。
+    let build = vec![(0usize, 10.0 * MB as f64, 0, 1000)];
+    assert_eq!(plan_dispatch(100 * 1024, &[], &build), Some(Assignee::Build(0)));
 }
 
 #[test]

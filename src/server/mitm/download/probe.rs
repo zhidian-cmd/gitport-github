@@ -25,8 +25,7 @@ pub struct Probed {
     pub dial_host: String,
     pub url: String,
     pub ip: String,
-    /// 建连耗时（探测实测；调度不再消费，留作诊断数据）。
-    #[allow(dead_code)]
+    /// 建连耗时（探测实测；派发公式的建连项）。
     pub dial_ms: u64,
     pub ramp_ms: u64,
     /// 是否首字节先到（赢家）。

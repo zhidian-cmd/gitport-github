@@ -15,7 +15,7 @@ use crate::robot::h1_channel::{self, H1Channel};
 use crate::server::upstream::BROWSER_UA;
 use crate::util::LogFn;
 use http_body_util::BodyExt;
-use schedule::{plan_cuts, pick_source, deal_spans, ChanView, Span};
+use schedule::{plan_cuts, plan_dispatch, deal_spans, Assignee, ChanView, Span};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{Seek, SeekFrom, Write};
@@ -47,11 +47,6 @@ const INITIAL_PIECE: u64 = 64 * 1024;
 /// 冻结段回收：忙通道连续这么多 tick 零进度（约 3 秒，期间 worker 已自重连一次）
 /// 且本段已有产出 → 整段剩余割给队列，不再等持有者慢慢死。
 const STALL_CUT_TICKS: u32 = 6;
-/// 扩容只为不小于此的块开新通道（碎尾留给现有通道消化，不为一口碎肉开连接）。
-const EXPAND_MIN_PIECE: u64 = 1024 * 1024;
-/// 扩容切大段的下限：剩余不足两倍此值的段不再切。
-const EXPAND_MIN_CUT: u64 = 1024 * 1024;
-
 /// 单个通道的对外状态。
 #[derive(Clone, Serialize)]
 pub struct ChannelInfo {
@@ -226,6 +221,9 @@ struct Source {
     dial_host: String,
     url: String,
     ip: String,
+    /// 探测实测：建连毫秒 / 首字节爬坡毫秒（派发公式的建连+爬坡项）。
+    dial_ms: u64,
+    ramp_ms: u64,
     /// 连续失败次数（超过上限不再给它加通道）。
     fail_count: u32,
 }
@@ -380,6 +378,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             dial_host: p.dial_host.clone(),
             url: p.url.clone(),
             ip: p.ip.clone(),
+            dial_ms: p.dial_ms,
+            ramp_ms: p.ramp_ms,
             fail_count: 0,
         })
         .collect();
@@ -407,8 +407,6 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     let mut no_progress_rounds = 0u32;
     let mut last_done = 0u64;
     let mut revive_attempts = 0u32;
-    // 无样本轮转游标（扩容选源用）。
-    let mut rr = 0usize;
     loop {
         tokio::select! {
             msg = dead_rx.recv() => {
@@ -509,7 +507,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     per.iter().filter(|(_, a)| *a).count()
                 ));
                 // 规则① 修正：水位填充切尾（不增减通道）。
-                rebalance(&rt, &chans, r, log);
+                rebalance(&rt, &mut chans, &mut sources, r, max_chans, log);
                 // 规则①b 冻结段回收：忙通道连续 STALL_CUT_TICKS 零进度（本段已有
                 // 产出，连接已废）→ 整段剩余割掉定向交接，健康通道接管，不等持有者死。
                 {
@@ -529,7 +527,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                             let c = &mut chans[*i];
                             c.end.store(span.start, Ordering::Relaxed);
                             c.stall_ticks = 0;
-                            hand_off(&rt, &chans, *span);
+                            dispatch_span(&rt, &mut chans, &mut sources, *span, max_chans, log);
                         }
                         (log)(&format!(
                             "[下载器] 冻结回收: {} 段零进度割回队列",
@@ -537,8 +535,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                         ));
                     }
                 }
-                // 规则② 扩容：live < K 且有活可分 → 一次补满。
-                expand(&rt, &mut chans, &mut sources, max_chans, &mut rr, log);
+                // 规则② 扩容：live < K → 每忙通道切一半产活，逐块派发公式。
+                expand(&rt, &mut chans, &mut sources, max_chans, log);
                 // 规则③ 全灭兜底：还有活但一条活通道都没有，计次重开，超限失败。
                 if !chans.iter().any(|c| !c.dead) {
                     revive_attempts += 1;
@@ -546,7 +544,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                         abort_all(&mut chans);
                         return Err("所有通道都建不起来，下载失败".to_string());
                     }
-                    expand(&rt, &mut chans, &mut sources, max_chans, &mut rr, log);
+                    expand(&rt, &mut chans, &mut sources, max_chans, log);
                 } else {
                     revive_attempts = 0;
                 }
@@ -587,42 +585,87 @@ fn abort_all(chans: &mut [Chan]) {
 
 /// 规则① 修正：水位填充切尾。理想剩余 Rᵢ* = R·vᵢ/Σv，超 Rᵢ*×1.3 的通道把
 /// end 下调到 pos+Rᵢ*，尾巴入队（空闲通道领，或触发扩容）。不增减通道。
-/// 尾巴交接：优先定向派给最快的空闲通道（ect = piece/v，立即接力零建连），
-/// 没有能接的空闲才入队（等其它通道自取或扩容建新）。
-/// 定向 = 写信箱 + 立刻登记 pos/end（主循环的 R 当场可见，不会提前判完成）。
-fn hand_off(rt: &Rt, chans: &[Chan], span: Span) -> bool {
-    let mut best: Option<(usize, f64)> = None;
-    for (i, c) in chans.iter().enumerate() {
-        if c.dead {
-            continue;
+/// 派发一块活：所有空闲通道 + 所有未建立通道(live<K、fail 未超限)一起比 ect，
+/// 最小者胜；未建立的赢了就当场建通道接这块。无速度样本的候选不参选，
+/// 全无样本 → 块入队等下一轮(有样本后再派)。
+fn dispatch_span(
+    rt: &Rt,
+    chans: &mut Vec<Chan>,
+    sources: &mut [Source],
+    span: Span,
+    k: usize,
+    log: &LogFn,
+) -> bool {
+    let piece = span.len();
+    // 空闲通道候选：活着、段间(pos == end)。
+    let idle: Vec<(u32, f64, u64)> = chans
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            !c.dead && c.end.load(Ordering::Relaxed) == c.pos.load(Ordering::Relaxed)
+        })
+        .map(|(i, c)| {
+            let ramp = sources[c.src].ramp_ms;
+            (i as u32, c.ewma, ramp)
+        })
+        .collect();
+    // 未建立通道候选：每源一条(live<K 时才有)。
+    let live = chans.iter().filter(|c| !c.dead).count();
+    let build: Vec<(usize, f64, u64, u64)> = if live < k {
+        sources
+            .iter()
+            .enumerate()
+            .filter(|(_si, s)| s.fail_count < SOURCE_FAIL_CAP)
+            .map(|(si, s)| {
+                let same: Vec<f64> = chans
+                    .iter()
+                    .filter(|c| c.src == si && !c.dead && c.ewma > 0.0)
+                    .map(|c| c.ewma)
+                    .collect();
+                let v = if same.is_empty() {
+                    0.0
+                } else {
+                    same.iter().sum::<f64>() / same.len() as f64
+                };
+                (si, v, s.ramp_ms, s.dial_ms)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    match plan_dispatch(piece, &idle, &build) {
+        Some(Assignee::Chan(id)) => {
+            let c = &mut chans[id as usize];
+            c.mail.lock().unwrap().replace(span);
+            c.span_start.store(span.start, Ordering::Relaxed);
+            c.pos.store(span.start, Ordering::Relaxed);
+            c.end.store(span.end, Ordering::Relaxed);
+            c.span_got.store(0, Ordering::Relaxed);
+            c.stall_ticks = 0;
+            true
         }
-        // 空闲 = 段间（pos == end）；在跑的不接。
-        let p = c.pos.load(Ordering::Relaxed);
-        let e = c.end.load(Ordering::Relaxed);
-        if e > p {
-            continue;
+        Some(Assignee::Build(si)) => {
+            let id = spawn_chan(chans, sources, si, rt, log);
+            chans[id as usize]
+                .mail
+                .lock()
+                .unwrap()
+                .replace(span);
+            true
         }
-        if best.map(|(_, bv)| c.ewma > bv).unwrap_or(true) {
-            best = Some((i, c.ewma));
+        None => {
+            rt.queue.lock().unwrap().push_back(span);
+            false
         }
     }
-    let Some((i, _)) = best else {
-        rt.queue.lock().unwrap().push_back(span);
-        return false;
-    };
-    let c = &chans[i];
-    c.mail.lock().unwrap().replace(span);
-    c.span_start.store(span.start, Ordering::Relaxed);
-    c.pos.store(span.start, Ordering::Relaxed);
-    c.end.store(span.end, Ordering::Relaxed);
-    c.span_got.store(0, Ordering::Relaxed);
-    true
 }
 
 fn rebalance(
     rt: &Rt,
-    chans: &[Chan],
+    chans: &mut Vec<Chan>,
+    sources: &mut [Source],
     total_remaining: u64,
+    k: usize,
     log: &LogFn,
 ) {
     let cands: Vec<ChanView> = chans
@@ -646,7 +689,7 @@ fn rebalance(
         let old = c.end.load(Ordering::Relaxed);
         if cut < old {
             c.end.store(cut, Ordering::Relaxed);
-            hand_off(rt, chans, Span { start: cut, end: old });
+            dispatch_span(rt, chans, sources, Span { start: cut, end: old }, k, log);
             n += 1;
         }
     }
@@ -655,98 +698,57 @@ fn rebalance(
     }
 }
 
-/// 规则② 扩容：live < K 且有配得上一条通道的活（≥EXPAND_MIN_PIECE 的队尾，
-/// 或可切出这么大半段的段）→ 一次补满。选源比例公平（估速/(现有+1) 最大者），
-/// 无样本时轮转分散，不用假速度、不赢家通吃。
-/// （chans 传 Vec 是因为 spawn_chan 要往里推；本函数自身只读。）
-#[allow(clippy::ptr_arg)]
+/// 规则② 扩容：live < K 时，把每条忙通道剩余切一半（≥2×MIN_KEEP 才切，
+/// 不足的不切防碎片）产生活，连同队列现有块逐块走派发公式（所有空闲 +
+/// 所有未建立一起比 ect，未建立赢就建），直到 K 满或无活/无候选。
 fn expand(
     rt: &Rt,
     chans: &mut Vec<Chan>,
     sources: &mut [Source],
     k: usize,
-    rr: &mut usize,
     log: &LogFn,
 ) {
+    let live = chans.iter().filter(|c| !c.dead).count();
+    if live >= k {
+        return; // 通道已满：切尾只会打转，队列里的块由完工通道自取。
+    }
     let mut spawns = 0usize;
-    loop {
-        let live = chans.iter().filter(|c| !c.dead).count();
-        if live >= k || spawns >= k {
-            break;
-        }
-        // 有配得上一条通道的活？
-        let has_work = {
-            let mut q = rt.queue.lock().unwrap();
-            let qmax = q.iter().map(|s| s.len()).max().unwrap_or(0);
-            if qmax >= EXPAND_MIN_PIECE {
-                true
-            } else {
-                // 队列没有大块：切最大段的一半（段也要够大才值得切）。
-                let best = chans
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| !c.dead)
-                    .map(|(i, c)| (i, c.live_remain()))
-                    .filter(|(_, remain)| *remain >= EXPAND_MIN_CUT * 2)
-                    .max_by_key(|(_, remain)| *remain);
-                match best {
-                    None => false,
-                    Some((i, remain)) => {
-                        let c = &chans[i];
-                        let pos = c.pos.load(Ordering::Relaxed);
-                        let mid = pos + remain / 2;
-                        let old = c.end.load(Ordering::Relaxed);
-                        if mid <= pos || mid >= old {
-                            false
-                        } else {
-                            c.end.store(mid, Ordering::Relaxed);
-                            q.push_back(Span { start: mid, end: old });
-                            true
-                        }
-                    }
-                }
+    // 产活：每条剩余 ≥ 2×MIN_KEEP 的忙通道各切一半（切完剩余减半，下轮
+    // 还能再切，几何递减到门槛为止）。
+    {
+        let mut q = rt.queue.lock().unwrap();
+        for c in chans.iter() {
+            if c.dead {
+                continue;
             }
+            let remain = c.live_remain();
+            if remain < schedule::MIN_KEEP * 2 {
+                continue;
+            }
+            let pos = c.pos.load(Ordering::Relaxed);
+            let mid = pos + remain / 2;
+            let old = c.end.load(Ordering::Relaxed);
+            if mid > pos && mid < old {
+                c.end.store(mid, Ordering::Relaxed);
+                q.push_back(Span { start: mid, end: old });
+            }
+        }
+    }
+    // 逐块派发：所有空闲 + 所有未建立一起比 ect，未建立赢就建。
+    loop {
+        let span = {
+            let mut q = rt.queue.lock().unwrap();
+            q.pop_front()
         };
-        if !has_work {
-            break;
+        let Some(span) = span else { break };
+        if !dispatch_span(rt, chans, sources, span, k, log) {
+            break; // 全无样本：块已放回队列，等下一轮有样本再派。
         }
-        // 建新通道前先比一场：空闲通道接力零建连，恒快于新建（你公式里
-        // 「已建立 vs 未建立」那场）。有空闲在，活归它，不建。
-        let has_idle = chans
-            .iter()
-            .any(|c| !c.dead && c.end.load(Ordering::Relaxed) == c.pos.load(Ordering::Relaxed));
-        if has_idle {
-            break;
-        }
-        // 各源：活通道数 + 估速（该源活通道 ewma 均速，无样本为 0）。
-        let mut live_n = vec![0u32; sources.len()];
-        for c in chans.iter().filter(|c| !c.dead) {
-            live_n[c.src] += 1;
-        }
-        let samples: Vec<(f64, bool)> = sources
-            .iter()
-            .enumerate()
-            .map(|(si, s)| {
-                let same: Vec<f64> = chans
-                    .iter()
-                    .filter(|c| c.src == si && !c.dead && c.ewma > 0.0)
-                    .map(|c| c.ewma)
-                    .collect();
-                let speed = if same.is_empty() {
-                    0.0
-                } else {
-                    same.iter().sum::<f64>() / same.len() as f64
-                };
-                (speed, s.fail_count < SOURCE_FAIL_CAP)
-            })
-            .collect();
-        let Some(si) = pick_source(&samples, &live_n, rr) else { break; };
-        spawn_chan(chans, sources, si, rt, log);
         spawns += 1;
     }
     if spawns > 0 {
         let live = chans.iter().filter(|c| !c.dead).count();
-        (log)(&format!("[下载器] 扩容: +{spawns} → {live} 条 (K={k})"));
+        (log)(&format!("[下载器] 扩容: 派 {spawns} 块 → {live} 条 (K={k})"));
     }
 }
 
