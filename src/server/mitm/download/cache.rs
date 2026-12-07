@@ -29,6 +29,7 @@ pub fn open_part_append(start: u64) -> Result<(File, u64), String> {
     let p = part_path(start);
     let mut f = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&p)
@@ -40,6 +41,27 @@ pub fn open_part_append(start: u64) -> Result<(File, u64), String> {
     f.seek(SeekFrom::Start(have))
         .map_err(|e| format!("缓存定位失败: {e}"))?;
     Ok((f, have))
+}
+
+/// 打开某片缓存并对齐到调度器认可的进度 `expect`：
+/// 盘上比进度长（写盘中断的残留尾帧）就截掉；比进度短说明盘出了问题，直接报错
+/// （那些字节必须重下，不能静默拼出坏文件）。
+pub fn open_part_checked(start: u64, expect: u64) -> Result<(File, u64), String> {
+    let (mut f, have) = open_part_append(start)?;
+    if have == expect {
+        return Ok((f, have));
+    }
+    if have > expect {
+        f.set_len(expect)
+            .map_err(|e| format!("截掉缓存残留失败: {e}"))?;
+        f.seek(SeekFrom::Start(expect))
+            .map_err(|e| format!("缓存定位失败: {e}"))?;
+        return Ok((f, expect));
+    }
+    Err(format!(
+        "缓存 {} 实有 {have}B 少于进度 {expect}B, 数据存疑",
+        part_path(start).display()
+    ))
 }
 
 /// 扫缓存目录，返回已存在的片 (起点, 长度)，按起点升序。
@@ -65,10 +87,21 @@ pub fn existing_parts() -> Vec<(u64, u64)> {
 }
 
 /// 合并：所有片按起点排序拼进目标文件，返回最终大小。
+/// 分片必须从 0 起首尾相接，有缺口/重叠直接报错，不静默拼出坏文件。
 pub fn merge(target: &Path) -> Result<u64, String> {
     let parts = existing_parts();
     if parts.is_empty() {
         return Err("没有可合并的分片".to_string());
+    }
+    let mut expect = 0u64;
+    for (start, len) in &parts {
+        if *start != expect {
+            return Err(format!(
+                "分片不连续: 期望起点 {expect}, 实得 {start} (缺口 {})",
+                start.saturating_sub(expect)
+            ));
+        }
+        expect += len;
     }
     let mut out = File::create(target).map_err(|e| format!("创建目标文件失败: {e}"))?;
     let mut written = 0u64;
