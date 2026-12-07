@@ -242,7 +242,8 @@ struct ChanRec {
     produced: Arc<AtomicU64>,
     /// 被给出时刻（TTFB 基准）。
     given_at: Option<Instant>,
-    cmd_tx: mpsc::Sender<Cmd>,
+    /// 指令通道用无界：send 永不因容量失败，派活可靠送达；旧指令由代次号在 worker 侧丢弃。
+    cmd_tx: mpsc::UnboundedSender<Cmd>,
     handle: Option<tokio::task::JoinHandle<()>>,
     /// 累计写入（UI 用）。
     written: u64,
@@ -378,6 +379,8 @@ impl Registry {
 
 /// worker 上报的事件。
 enum Ev {
+    /// (通道, 段起点, 分片文件已有长度) —— worker 接段时把账本游标对齐到磁盘真相。
+    Resumed(u32, u64, u64),
     /// (通道, n) —— 已写 n 字节（账本游标推进）。
     Written(u32, u64),
     /// 段完成（流到终点）。
@@ -392,8 +395,8 @@ enum Ev {
 
 /// 主循环下发给 worker 的指令。
 enum Cmd {
-    /// 下载 [from, to)。
-    Download { from: u64, to: u64 },
+    /// 下载 [from, to)，gen = 主流程给出的代次号（过期指令 worker 直接丢弃）。
+    Download { from: u64, to: u64, gen: u64 },
     /// 段收缩到新终点（切尾；流到新终点自停）。
     Shrink { to: u64 },
 }
@@ -683,6 +686,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
 
     // ⑥ 收尾：账本清零即无在写字节，worker 自会停，兜底掐一遍再合并。
     abort_all(&mut reg);
+    // 合并前先自检分片首尾相接、总长吻合，精确报错不写半个坏文件。
+    cache::verify_parts(total)?;
     let written = cache::merge(&full_path)?;
     if written != total {
         return Err(format!("合并大小 {written} != 总大小 {total}"));
@@ -703,6 +708,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
 /// 事件进账本 + 字典里的通道记录统计。
 fn apply_event(ledger: &mut Ledger, reg: &mut Registry, ev: Ev, log: &LogFn) -> Option<Tail> {
     match ev {
+        Ev::Resumed(id, start, have) => {
+            // 以磁盘文件长度为准对齐账本游标，杜绝异步 Written 丢失造成账本虚高。
+            ledger.resume(id, start, have);
+            None
+        }
         Ev::Written(id, n) => {
             ledger.written(id, n);
             if let Some(arc) = reg.find(id) {
@@ -756,7 +766,7 @@ fn apply_event(ledger: &mut Ledger, reg: &mut Registry, ev: Ev, log: &LogFn) -> 
                     h.abort();
                 }
                 let tx = g.cmd_tx.clone();
-                let _ = tx.try_send(Cmd::Shrink { to: cur });
+                let _ = tx.send(Cmd::Shrink { to: cur });
                 let label = g.label.clone();
                 (log)(&format!("[下载器] {label} 零速冻结: 余量 {}B 交回派发", tail.len()));
             }
@@ -816,7 +826,7 @@ fn rebalance(
         if tail.len() > 0 {
             if let Some(arc) = reg.find(id) {
                 let tx = arc.lock().unwrap().cmd_tx.clone();
-                let _ = tx.try_send(Cmd::Shrink { to: cut });
+                let _ = tx.send(Cmd::Shrink { to: cut });
             }
             dispatch_tail(ledger, reg, tail, ev_tx, grace, k, log);
             n += 1;
@@ -860,7 +870,7 @@ fn expand(
             let tail = ledger.shrink(g.id, mid);
             if tail.len() > 0 {
                 let tx = g.cmd_tx.clone();
-                let _ = tx.try_send(Cmd::Shrink { to: mid });
+                let _ = tx.send(Cmd::Shrink { to: mid });
                 produced.push(tail);
             }
         }
@@ -930,10 +940,13 @@ fn dispatch_tail(
             build.push((si, total_out / (live_s + 1) as f64, s.ramp_ms, s.dial_ms));
         }
     }
+    // 分片文件起点只能是账本段起点 start，不能用 cursor：
+    // 段被 release 重派时 start 不变、cursor 已推进，若用 cursor 命名会与旧分片重叠断裂。
+    // worker 打开 {start}.part 后从「start + 文件已有长度」续传，账本 cursor 由 Written 事件对齐。
     match plan_dispatch(piece, &idle, &build) {
         Some(Assignee::Chan(id)) => {
             if ledger.assign(start, id) {
-                give_chan(reg, id, ev_tx, cursor, end);
+                give_chan(reg, id, ev_tx, start, end);
                 true
             } else {
                 false
@@ -942,7 +955,7 @@ fn dispatch_tail(
         Some(Assignee::Build(si)) => {
             let id = spawn_chan(reg, si, ev_tx, grace, None, log);
             if ledger.assign(start, id) {
-                give_chan(reg, id, ev_tx, cursor, end);
+                give_chan(reg, id, ev_tx, start, end);
                 true
             } else {
                 false
@@ -968,7 +981,7 @@ fn spawn_chan(
         (s.label.clone(), s.dial_host.clone(), s.url.clone(), s.ip.clone())
     };
     let id = reg.alloc_id();
-    let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(8);
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
     let produced = Arc::new(AtomicU64::new(0));
     let killed = Arc::new(AtomicBool::new(false));
     // 初始宽限用赢家首包；之后主循环按该源 TTFB 均值刷新这个原子量。
@@ -1115,7 +1128,8 @@ fn give_chan(reg: &Registry, id: u32, ev_tx: &mpsc::Sender<Ev>, from: u64, to: u
     let handle = tokio::spawn(meter_task(arc.clone(), gen, ev_tx.clone()));
     arc.lock().unwrap().meter_handle = Some(handle);
     let tx = arc.lock().unwrap().cmd_tx.clone();
-    let _ = tx.try_send(Cmd::Download { from, to });
+    // 指令带代次号：worker 只认 >= 自己已处理代次的 Download，旧的丢弃不写盘。
+    let _ = tx.send(Cmd::Download { from, to, gen });
 }
 
 /// 掐掉所有 worker（下载结束/失败时；worker 平时自己停，这里是兜底）。
@@ -1167,7 +1181,7 @@ async fn worker(
     url: String,
     ip: String,
     grace_ms: Arc<AtomicU64>,
-    mut cmd_rx: mpsc::Receiver<Cmd>,
+    mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
     ev: mpsc::Sender<Ev>,
     produced: Arc<AtomicU64>,
     seed_conn: Option<H1Channel>,
@@ -1176,10 +1190,23 @@ async fn worker(
     // 探路赢家交还的连接直接作为第一条连接复用，省一次建连。
     let mut conn: Option<H1Channel> = seed_conn;
     let mut failures = 0u32;
+    // 已处理的最大代次：队列里残留的旧 Download（段已被切走/重派）一律跳过，不写盘。
+    let mut last_gen = 0u64;
     'outer: loop {
-        // 等指令。通道被 abort → recv 错误 → 退出。
-        let Some(Cmd::Download { from, to }) = cmd_rx.recv().await else {
-            return;
+        // 等一条不过期的 Download 指令。通道被 abort → recv 错误 → 退出。
+        let (from, to) = loop {
+            match cmd_rx.recv().await {
+                Some(Cmd::Download { from, to, gen }) => {
+                    if gen < last_gen {
+                        continue; // 过期指令：段已不属于本通道，丢弃。
+                    }
+                    last_gen = gen;
+                    break (from, to);
+                }
+                // Shrink 不该出现在段外（段内 select 已处理）；丢了也无害。
+                Some(Cmd::Shrink { .. }) => continue,
+                None => return,
+            }
         };
         let (mut file, have) = match cache::open_part_append(from) {
             Ok(v) => v,
@@ -1188,6 +1215,8 @@ async fn worker(
                 return;
             }
         };
+        // 磁盘真相优先：先让账本把游标对齐到文件已有长度，再决定是否续传/完成。
+        let _ = ev.send(Ev::Resumed(id, from, have)).await;
         let mut pos = from + have;
         if pos >= to {
             let _ = ev.send(Ev::SpanDone(id)).await;

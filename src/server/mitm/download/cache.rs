@@ -65,6 +65,34 @@ pub fn existing_parts() -> Vec<(u64, u64)> {
     out
 }
 
+/// 合并前自检：分片必须从 0 起首尾相接、且总长恰为 total。
+/// 在动目标文件之前把缺口/重叠精确报出来，不写半个坏文件。
+pub fn verify_parts(total: u64) -> Result<(), String> {
+    let parts = existing_parts();
+    if parts.is_empty() {
+        return Err("没有可合并的分片".to_string());
+    }
+    let mut expect = 0u64;
+    for (start, len) in &parts {
+        if *start != expect {
+            let detail = if *start > expect {
+                format!("缺失 [{expect}, {start}) 共 {}B", start - expect)
+            } else {
+                format!("重叠 [{start}, {expect}) 共 {}B", expect - start)
+            };
+            return Err(format!("分片自检失败: 期望起点 {expect}, 实得 {start} ({detail})"));
+        }
+        expect += len;
+    }
+    if expect != total {
+        return Err(format!(
+            "分片自检失败: 拼接总长 {expect}B != 文件总长 {total}B (差 {}B)",
+            total.abs_diff(expect)
+        ));
+    }
+    Ok(())
+}
+
 /// 合并：所有片按起点排序拼进目标文件，返回最终大小。
 /// 分片必须从 0 起首尾相接，有缺口/重叠直接报错，不静默拼出坏文件。
 pub fn merge(target: &Path) -> Result<u64, String> {
@@ -75,9 +103,15 @@ pub fn merge(target: &Path) -> Result<u64, String> {
     let mut expect = 0u64;
     for (start, len) in &parts {
         if *start != expect {
+            // 精确报出断裂区间：缺失 [expect, start) 或重叠（start < expect）。
+            let detail = if *start > expect {
+                format!("缺失 [{expect}, {start}) 共 {}B", start - expect)
+            } else {
+                format!("重叠 [{start}, {expect}) 共 {}B", expect - start)
+            };
+            let prev = if expect > 0 { format!(", 上一片止于 {expect}") } else { String::new() };
             return Err(format!(
-                "分片不连续: 期望起点 {expect}, 实得 {start} (缺口 {})",
-                start.saturating_sub(expect)
+                "分片不连续: 期望起点 {expect}, 实得 {start} ({detail}{prev})"
             ));
         }
         expect += len;

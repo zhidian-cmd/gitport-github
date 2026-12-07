@@ -131,6 +131,21 @@ impl Ledger {
             .insert(pos, LSpan { start, end, cursor: start, holder: None });
     }
 
+    /// 持有者续传：把段游标直接对齐到文件已有长度（start + have）。
+    /// 文件长度是唯一真相——Written 事件可能滞后/丢失，重派时以磁盘为准重新对齐，
+    /// 保证账本游标 == 分片文件已覆盖字节，杜绝账本说完成而文件有洞。
+    pub fn resume(&mut self, holder: u32, start: u64, have: u64) -> bool {
+        if let Some(s) = self.spans.iter_mut().find(|s| s.holder == Some(holder) && s.start == start) {
+            // 游标只进不退：文件长度比账本多就追上（纠正 Written 丢失），
+            // 比账本少就保留（切尾已钳过的游标不许回退）。
+            let disk = (start + have).clamp(s.start, s.end);
+            s.cursor = s.cursor.max(disk);
+            true
+        } else {
+            false
+        }
+    }
+
     /// 持有者上报写入 n 字节：游标推进（截到段终点）。
     pub fn written(&mut self, holder: u32, n: u64) {
         if let Some(s) = self.spans.iter_mut().find(|s| s.holder == Some(holder)) {

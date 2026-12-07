@@ -242,3 +242,40 @@ fn random_events_write_every_byte_exactly_once() {
         assert_eq!(l.done(), total, "seed {seed}: 总量对不上");
     }
 }
+
+// ---- 磁盘真相对齐（release 重派场景）--------------------------------------------------------
+
+#[test]
+fn resume_aligns_cursor_to_file_length_after_release() {
+    // 段 [0, 10MB) 派给 holder 7，写了 3MB 后崩溃 release（起点不变，游标保留）。
+    let mut l = Ledger::new(0, 10 * MB);
+    assert!(l.assign(0, 7));
+    l.written(7, 3 * MB);
+    assert_eq!(l.holder_span(7).unwrap().2, 3 * MB);
+    l.release(7);
+    let (_s, e, c) = l.spans().iter().find(|s| s.start == 0).map(|s| (s.start, s.end, s.cursor)).unwrap();
+    assert_eq!((_s, e, c), (0, 10 * MB, 3 * MB));
+
+    // 重派同一个起点 0：磁盘文件 {0}.part 长度就是 3MB（Written 曾丢失也没关系）。
+    assert!(l.assign(0, 9));
+    assert!(l.resume(9, 0, 3 * MB));
+    assert_eq!(l.holder_span(9).unwrap().2, 3 * MB, "游标对齐到文件长度");
+    // 续写剩余，账本恰好完成，不多不少。
+    l.written(9, 7 * MB);
+    l.complete_span(9);
+    assert!(l.is_complete());
+    assert_eq!(l.done(), 10 * MB, "每字节恰好一次，不重叠不遗漏");
+}
+
+#[test]
+fn resume_never_moves_cursor_backward() {
+    let mut l = Ledger::new(0, 10 * MB);
+    assert!(l.assign(0, 1));
+    l.written(1, 2 * MB);
+    // 切尾把段终点从 10MB 缩到 4MB（游标 2MB 不动，holder 仍是 1）。
+    l.shrink(1, 4 * MB);
+    assert_eq!(l.holder_span(1).unwrap().2, 2 * MB);
+    // 迟到的 Resumed 只报文件 1MB —— 不许把游标回退到 1MB。
+    assert!(l.resume(1, 0, MB));
+    assert_eq!(l.holder_span(1).unwrap().2, 2 * MB, "游标只进不退");
+}
