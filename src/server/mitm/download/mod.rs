@@ -235,10 +235,14 @@ struct Chan {
     pos: Arc<AtomicU64>,
     /// 当前段终点（主循环切尾时下调，worker 每帧自查）。
     end: Arc<AtomicU64>,
+    /// 当前段起点（worker 领段登记；主循环用于识别段切换，防 pos 跳变污染速度）。
+    span_start: Arc<AtomicU64>,
     /// tick 间 pos 增量的 EWMA：对突发限速反应快，供修正与 UI。
     ewma: f64,
     /// 上次 tick 的 pos 快照（算增量）。
     last_pos: u64,
+    /// 上次 tick 的段身份（起点）。
+    last_span: u64,
     dead: bool,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -429,18 +433,25 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     }
                     (q_bytes + inflight, per, busy)
                 };
-                // EWMA 快反应速度。
+                // EWMA 快反应速度。pos 在换段时会跳变（新段起点任意），只有
+                // 「同一 span 且 pos 前进」的 tick 才算速度；切换/回退 tick 跳过
+                // 测量、保留原 ewma 当先验（同通道同源，上段速度即合理估计）。
                 let mut total_speed = 0u64;
                 for (i, c) in chans.iter_mut().enumerate() {
                     let p_now = c.pos.load(Ordering::Relaxed);
-                    let inst = p_now.saturating_sub(c.last_pos) as f64 * 2.0;
+                    let ss = c.span_start.load(Ordering::Relaxed);
+                    let same_span = ss == c.last_span && p_now >= c.last_pos;
+                    c.last_span = ss;
                     c.last_pos = p_now;
-                    if busy[i] {
-                        c.ewma = c.ewma * 0.7 + inst * 0.3;
-                        total_speed += c.ewma as u64;
-                    } else {
+                    if !busy[i] {
                         c.ewma = 0.0;
+                        continue;
                     }
+                    if same_span {
+                        let inst = (p_now - c.last_pos) as f64 * 2.0;
+                        c.ewma = c.ewma * 0.7 + inst * 0.3;
+                    }
+                    total_speed += c.ewma as u64;
                 }
                 let done = total.saturating_sub(r);
                 set_status(|s| {
@@ -592,7 +603,7 @@ fn expand(
     loop {
         let live = chans.iter().filter(|c| !c.dead).count();
         if live >= k || spawns >= k {
-            return;
+            break;
         }
         // 有活可分？
         let piece = {
@@ -608,13 +619,13 @@ fn expand(
                         .map(|(i, c)| (i, c.live_remain()))
                         .filter(|(_, remain)| *remain >= schedule::MIN_SPAN * 2)
                         .max_by_key(|(_, remain)| *remain);
-                    let Some((i, remain)) = best else { return; };
+                    let Some((i, remain)) = best else { break; };
                     let c = &chans[i];
                     let pos = c.pos.load(Ordering::Relaxed);
                     let mid = pos + remain / 2;
                     let old = c.end.load(Ordering::Relaxed);
                     if mid <= pos || mid >= old {
-                        return;
+                        break;
                     }
                     c.end.store(mid, Ordering::Relaxed);
                     q.push_back(Span { start: mid, end: old });
@@ -622,7 +633,7 @@ fn expand(
                 }
             }
         };
-        let Some(piece) = piece else { return; };
+        let Some(piece) = piece else { break; };
         let views: Vec<SourceView> = sources
             .iter()
             .enumerate()
@@ -645,9 +656,13 @@ fn expand(
                 }
             })
             .collect();
-        let Some(si) = pick_source(&views, piece) else { return; };
+        let Some(si) = pick_source(&views, piece) else { break; };
         spawn_chan(chans, sources, si, rt, log);
         spawns += 1;
+    }
+    if spawns > 0 {
+        let live = chans.iter().filter(|c| !c.dead).count();
+        (log)(&format!("[下载器] 扩容: +{spawns} → {live} 条 (K={k})"));
     }
 }
 
@@ -664,6 +679,7 @@ fn spawn_chan(
     let sent = Arc::new(AtomicU64::new(0));
     let pos = Arc::new(AtomicU64::new(0));
     let end = Arc::new(AtomicU64::new(0));
+    let span_start = Arc::new(AtomicU64::new(0));
     let io = WorkerIo {
         queue: rt.queue.clone(),
         all_done: rt.all_done.clone(),
@@ -671,6 +687,7 @@ fn spawn_chan(
         sent: sent.clone(),
         pos: pos.clone(),
         end: end.clone(),
+        span_start: span_start.clone(),
         log: log.clone(),
     };
     let handle = tokio::spawn(worker(
@@ -687,8 +704,10 @@ fn spawn_chan(
         sent,
         pos,
         end,
+        span_start,
         ewma: 0.0,
         last_pos: 0,
+        last_span: 0,
         dead: false,
         handle: Some(handle),
     });
@@ -732,6 +751,7 @@ struct WorkerIo {
     sent: Arc<AtomicU64>,
     pos: Arc<AtomicU64>,
     end: Arc<AtomicU64>,
+    span_start: Arc<AtomicU64>,
     log: LogFn,
 }
 
@@ -753,6 +773,7 @@ async fn worker(
         sent,
         pos: pos_a,
         end: end_a,
+        span_start: span_start_a,
         log,
     } = io;
     let mut conn: Option<H1Channel> = None;
@@ -768,6 +789,7 @@ async fn worker(
             if let Some(s) = s {
                 pos_a.store(s.start, Ordering::Relaxed);
                 end_a.store(s.end, Ordering::Relaxed);
+                span_start_a.store(s.start, Ordering::Relaxed);
             }
             s
         };
