@@ -89,37 +89,36 @@ async fn fetch_full(
     if parts.status == StatusCode::PARTIAL_CONTENT {
         let (seg_end, total) = parse_content_range(parts.headers.get("content-range"))
             .ok_or_else(|| "content-range 不可读".to_string())?;
-        let first = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
-            .await
-            .map_err(|e| format!("初片收体失败({e})"))?;
-        if first.len() as u64 != seg_end + 1 {
-            return Err(format!(
-                "初片长度不符(要 {}, 得 {})",
-                seg_end + 1,
-                first.len()
-            ));
-        }
         if total <= SEGMENT_BYTES {
-            // 小文件：初片即全文件，修头后回。
+            // 小文件：初片收完即全文件，修头后回。
+            let first = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
+                .await
+                .map_err(|e| format!("初片收体失败({e})"))?;
+            if first.len() as u64 != seg_end + 1 {
+                return Err(format!(
+                    "初片长度不符(要 {}, 得 {})",
+                    seg_end + 1,
+                    first.len()
+                ));
+            }
             let hdrs = replay_headers(&parts.headers, first.len());
             (log)(&format!("[分片] {name} 初片即全部 ({}B)", first.len()));
             return Ok(build_response(StatusCode::OK, hdrs, first));
         }
-        // 大文件：初片当 1 号分片，剩余开段并发拉，合并后回。
-        let remaining = total - first.len() as u64;
+        // 大文件：头一到就开段并发，不等初片收完——初片流继续收着当 1 号分片，
+        // 与并发段同时跑（首包即切，省一整段 128KB 的串行等待）。
+        let remaining = total - SEGMENT_BYTES;
         let strands = strand_count(remaining);
         (log)(&format!(
-            "[分片] {name} 总 {total}B, 初片 {}B 在手, 开 {strands} 段并发",
-            first.len()
+            "[分片] {name} 总 {total}B, 头到即开 {strands} 段并发, 初片 {SEGMENT_BYTES}B 同步收"
         ));
         let enc = parts
             .headers
             .get("content-encoding")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let mut segs = vec![(0u64, first.to_vec())];
         let mut futs = Vec::with_capacity(strands as usize);
-        let mut offset = first.len() as u64;
+        let mut offset = SEGMENT_BYTES;
         for _ in 0..strands {
             let end = (offset + remaining.div_ceil(strands)).min(total) - 1;
             let (a, b) = (offset, end);
@@ -135,7 +134,21 @@ async fn fetch_full(
                 log,
             ));
         }
-        for r in futures_util::future::join_all(futs).await {
+        // 初片与并发段同跑，两拨都收完才拼（错误语义不变：任何一段败整单败）。
+        let (first_res, strand_res) = tokio::join!(
+            collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS)),
+            futures_util::future::join_all(futs)
+        );
+        let first = first_res.map_err(|e| format!("初片收体失败({e})"))?;
+        if first.len() as u64 != seg_end + 1 {
+            return Err(format!(
+                "初片长度不符(要 {}, 得 {})",
+                seg_end + 1,
+                first.len()
+            ));
+        }
+        let mut segs = vec![(0u64, first.to_vec())];
+        for r in strand_res {
             match r {
                 Ok(seg) => segs.push(seg),
                 Err(e) => return Err(e),

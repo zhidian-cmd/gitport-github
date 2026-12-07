@@ -244,6 +244,10 @@ struct Chan {
     pos: Arc<AtomicU64>,
     /// 当前段累计速度（字节/秒；UI + 加派估速）。
     speed: Arc<AtomicU64>,
+    /// tick 间 pos 增量的 EWMA（主循环侧维护）：对突发限速反应快，供水位填充。
+    ewma: f64,
+    /// 上次 tick 的 pos 快照（算增量）。
+    last_pos: u64,
     dead: bool,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -341,6 +345,27 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         total - head.len() as u64
     ));
 
+    // 通道上限：settings downloadThreads（0=自动封顶 16），小文件不多开。
+    let by_size = (total / INITIAL_PIECE).max(1) as usize;
+    let k = crate::settings::download_threads() as usize;
+    let max_chans = if k > 0 {
+        by_size.min(k).min(32)
+    } else {
+        by_size.min(MAX_CHANS)
+    };
+
+    // ③½ 起步均分：剩余预切成约 max_chans 等份，每条通道一出生就领自己那份，
+    // 不再串行等前一条切出来，也不超量请求。
+    {
+        let mut p = planner.lock().unwrap();
+        p.spread(max_chans as u32);
+    }
+    (log)(&format!(
+        "[下载器] 起步均分: 剩余 {}B 预切 {} 份",
+        total - head.len() as u64,
+        max_chans
+    ));
+
     // ④ 来源池：每个来源先起一条通道；后续按 ect 在来源之间加派。
     let (dead_tx, mut dead_rx) = mpsc::channel::<Msg>(64);
     let mut sources: Vec<Source> = probes
@@ -359,14 +384,6 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             fail_count: 0,
         })
         .collect();
-    // 通道上限：settings downloadThreads（0=自动封顶 16），小文件不多开。
-    let by_size = (total / INITIAL_PIECE).max(1) as usize;
-    let k = crate::settings::download_threads() as usize;
-    let max_chans = if k > 0 {
-        by_size.min(k).min(32)
-    } else {
-        by_size.min(MAX_CHANS)
-    };
     let mut chans: Vec<Chan> = Vec::new();
     let initial = sources.len().min(max_chans);
     for i in 0..initial {
@@ -406,19 +423,30 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             }
             _ = ticker.tick() => {
                 // 进度 + UI（真相在 Planner：游标即已写盘）。
-                let (done, complete, total_speed, per) = {
+                let (done, complete, per, busy_flags) = {
                     let p = planner.lock().unwrap();
-                    let mut total_speed = 0u64;
                     let mut per = Vec::with_capacity(chans.len());
+                    let mut busy_flags = Vec::with_capacity(chans.len());
                     for (i, c) in chans.iter().enumerate() {
-                        let busy = !c.dead && p.holds(i as u32);
-                        if busy {
-                            total_speed += c.speed.load(Ordering::Relaxed);
-                        }
                         per.push((c.sent.load(Ordering::Relaxed), !c.dead));
+                        busy_flags.push(!c.dead && p.holds(i as u32));
                     }
-                    (p.downloaded(), p.is_complete(), total_speed, per)
+                    (p.downloaded(), p.is_complete(), per, busy_flags)
                 };
+                // 快反应速度：tick 间 pos 增量的 EWMA——突发限速 1~2 秒就反映到
+                // 水位填充；账面累计速度衰减太慢，只留给僵尸判定与派发估速。
+                let mut total_speed = 0u64;
+                for (i, c) in chans.iter_mut().enumerate() {
+                    let pos_now = c.pos.load(Ordering::Relaxed);
+                    let inst = pos_now.saturating_sub(c.last_pos) as f64 * 2.0; // 500ms→每秒
+                    c.last_pos = pos_now;
+                    if busy_flags[i] {
+                        c.ewma = c.ewma * 0.7 + inst * 0.3;
+                        total_speed += c.ewma as u64;
+                    } else {
+                        c.ewma = 0.0;
+                    }
+                }
                 set_status(|s| {
                     s.done = done;
                     s.percent = if s.total > 0 { done as f64 / s.total as f64 * 100.0 } else { 0.0 };
@@ -537,22 +565,20 @@ fn shed_slows(planner: &Mutex<Planner>, chans: &[Chan], log: &LogFn) {
     if stalls > 0 {
         (log)(&format!("[下载器] 卡死体检: {stalls} 条静默超线, 尾巴切回无主"));
     }
-    // 水位再平衡只比已亮速的（爬坡中的不参战；滴字僵尸由超时规则清）。
+    // 水位再平衡吃 EWMA（对突发限速反应快）；ewma=0=还没样本（爬坡中不参战，
+    // 滴字僵尸由超时规则清）。
     let mut cands: Vec<(u32, f64, u64)> = Vec::new();
     for (i, c) in chans.iter().enumerate() {
-        if c.dead || !p.holds(i as u32) {
+        if c.dead || !p.holds(i as u32) || c.ewma <= 0.0 {
             continue;
         }
-        let Some(v) = p.shown_speed_of(i as u32) else {
-            continue;
-        };
         let Some(room) = p.room(i as u32, c.pos.load(Ordering::Relaxed)) else {
             continue;
         };
         if room < MIN_SPLIT {
             continue;
         }
-        cands.push((i as u32, v, room));
+        cands.push((i as u32, c.ewma, room));
     }
     let remaining = p.size().saturating_sub(p.downloaded());
     let cuts = schedule::plan_rebalance(&cands, remaining, REBALANCE_HYSTERESIS);
@@ -703,6 +729,8 @@ fn spawn_chan(
         sent,
         pos,
         speed,
+        ewma: 0.0,
+        last_pos: 0,
         dead: false,
         handle: Some(handle),
     });

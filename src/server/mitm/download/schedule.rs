@@ -366,9 +366,14 @@ impl Planner {
         let heard = s
             .listening_since
             .filter(|_| s.worker.is_some() && s.cursor < s.end)?;
-        let limit = self
-            .stall_after
-            .max(s.longest_gap * STALL_GAPS);
+        // 还没收到首字节的：请求可能在路上，给足抢占宽限的两倍，免得慢首包的
+        // 镜像被反复掐了重连（周期性跳水）。收到数据后回到正常卡死线。
+        let base = if s.receiving {
+            self.stall_after
+        } else {
+            self.stall_after.max(self.preempt_after * 2)
+        };
+        let limit = base.max(s.longest_gap * STALL_GAPS);
         (now.saturating_duration_since(heard) >= limit).then_some((heard, limit))
     }
 
@@ -396,6 +401,58 @@ impl Planner {
         true
     }
 
+    /// 起步均分：把还没人认领的剩余预切成约 n 等份，每条新通道一出生就领到
+    /// 自己那份——首请求不再超量问整段、不再串行等前一条切出来。已有超过一条
+    /// 通道在干活时不重复切；每份不足 min_split 就少切几份。
+    pub fn spread(&mut self, n: u32) {
+        if self.segs.iter().filter(|s| s.worker.is_some()).count() > 1 {
+            return;
+        }
+        let mut pieces: Vec<u64> = self
+            .segs
+            .iter()
+            .map(|s| u64::from(s.unclaimed() > 0))
+            .collect();
+        let mut given: u64 = pieces.iter().sum();
+        if given >= u64::from(n) {
+            return;
+        }
+        while given < u64::from(n) {
+            // 下一份给「再多一份后每份仍最大」的段：切出来大体均匀。
+            let next = self
+                .segs
+                .iter()
+                .zip(&pieces)
+                .enumerate()
+                .filter(|(_, (_, k))| **k > 0)
+                .map(|(i, (s, k))| (i, s.unclaimed() / (k + 1)))
+                .max_by_key(|&(i, piece)| (piece, std::cmp::Reverse(i)));
+            match next {
+                Some((i, piece)) if piece >= self.min_split => pieces[i] += 1,
+                _ => break,
+            }
+            given += 1;
+        }
+        let mut segs = Vec::with_capacity(given as usize);
+        for (s, &k) in self.segs.iter().zip(&pieces) {
+            let cuts = cuts(s.reserved, s.end, k);
+            let Some(&first_end) = cuts.first() else {
+                segs.push(*s);
+                continue;
+            };
+            // 首份留给原段（保留游标与已认领字节），其余全部新开。
+            segs.push(Segment {
+                end: first_end,
+                ..*s
+            });
+            for (j, &start) in cuts.iter().enumerate() {
+                let end = cuts.get(j + 1).copied().unwrap_or(s.end);
+                segs.push(fresh(start, end, None));
+            }
+        }
+        self.segs = segs;
+    }
+
     /// 新来一条连接能立刻领到多大一块活：无主未完段的大小，或最大可切段的一半。
     /// None：没活可加人（都分完了或都不值得再切）。
     pub fn work_for_new(&self) -> Option<u64> {
@@ -412,6 +469,27 @@ impl Planner {
         let half = seg.unclaimed() / 2;
         (half >= self.min_split).then_some(half)
     }
+}
+
+/// 把 `[from, end)` 切成 k 份的分割点（k<2 无点），尽量落在 ALIGN 边界且不产生空份。
+fn cuts(from: u64, end: u64, k: u64) -> Vec<u64> {
+    if k < 2 {
+        return Vec::new();
+    }
+    let piece = (end - from) / k;
+    let mut cuts: Vec<u64> = (1..k)
+        .map(|i| {
+            let at = from + i * piece;
+            let aligned = at - at % ALIGN;
+            if aligned > from + (i - 1) * piece {
+                aligned
+            } else {
+                at
+            }
+        })
+        .collect();
+    cuts.dedup();
+    cuts
 }
 
 /// 段 `s` 的连接已亮出的速度（字节/秒）：收到够量、跑了够久才算数。

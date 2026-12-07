@@ -386,6 +386,65 @@ fn work_for_new_prefers_unassigned_then_the_largest_half() {
     assert_eq!(small.work_for_new(), None);
 }
 
+// ---- 起步均分 ----------------------------------------------------------------------------------
+
+#[test]
+fn spread_deals_equal_pieces_up_front() {
+    let mut p = Planner::new(10 * MB, MB, 0);
+    p.spread(4);
+    check_invariants(&p);
+    assert_eq!(p.segments().len(), 4, "预切 4 份");
+    // 每条新连接一出生就领到自己那份，起点等距。
+    let mut froms = Vec::new();
+    for w in 0..4u32 {
+        let a = p.assign(w, None).unwrap();
+        froms.push(a.from);
+        check_invariants(&p);
+    }
+    let step = 10 * MB / 4;
+    assert_eq!(froms, vec![0, step, 2 * step, 3 * step]);
+    // 预切份领完后，第 5 条连接仍按规则切最大段的一半（每份 2.5MB ≥ 2×min_split）；
+    // 四份同大，取最低位——切的是第一份。
+    let a5 = p.assign(4, None).unwrap();
+    assert_eq!(a5.to, step, "同分取低位：切第一份的上半");
+    assert!(a5.from >= step / 2, "切点在第一份后半: {}", a5.from);
+    check_invariants(&p);
+}
+
+#[test]
+fn spread_keeps_head_and_respects_min_split() {
+    // 首片 8KB 已在盘上：首份保留游标，从 8KB 起续。
+    let mut p = Planner::new(10 * MB, MB, 8 * 1024);
+    p.spread(2);
+    check_invariants(&p);
+    let a = p.assign(0, None).unwrap();
+    assert_eq!((a.from, a.written), (8 * 1024, 8 * 1024));
+    // 每份低于 min_split 就少切：3MB / min 2MB 只切成 1 份。
+    let mut small = Planner::new(3 * MB, 2 * MB, 0);
+    small.spread(4);
+    assert_eq!(small.segments().len(), 1, "切不动就保持整段");
+    check_invariants(&small);
+}
+
+#[test]
+fn spread_skips_when_owner_already_at_work() {
+    let mut p = Planner::new(8 * MB, MB, 0);
+    p.assign(0, None).unwrap();
+    assert_eq!(p.claim(0, 0, MB), Claim::Granted(MB));
+    p.commit(0, MB);
+    p.spread(4);
+    check_invariants(&p);
+    // 已有 1 条在干：原段缩成首份，认领的字节不丢，其余新开无主段。
+    assert_eq!(p.downloaded(), MB);
+    assert_eq!(p.segments().len(), 4);
+    let w0 = p
+        .segments()
+        .iter()
+        .find(|s| s.worker == Some(0))
+        .unwrap();
+    assert_eq!(w0.cursor, MB, "已写盘的游标保留");
+}
+
 // ---- 水位填充再平衡 + 僵尸判定辅助 --------------------------------------------------------------
 
 #[test]
