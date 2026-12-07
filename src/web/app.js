@@ -218,11 +218,14 @@ async function refreshDownload() {
 $('dlStart').onclick = async () => {
   const url = $('dlUrl').value.trim();
   const path = $('dlPath').value.trim();
+  const thr = parseInt($('dlThreads') && $('dlThreads').value, 10);
   const msg = $('dlMsg');
   if (!url || !path) { msg.textContent = '请填写 URL 和保存文件夹'; return; }
   msg.textContent = '启动中…';
+  const body = {url, path};
+  if (thr > 0) body.threads = thr; // 留空 = 自动，不覆盖已存值
   let r;
-  try { r = await postJSON('/api/download', {url, path}); } catch (e) { msg.textContent = '请求失败: ' + e; return; }
+  try { r = await postJSON('/api/download', body); } catch (e) { msg.textContent = '请求失败: ' + e; return; }
   if (!r.ok) { msg.textContent = '失败: ' + (r.error || ''); return; }
   msg.textContent = '已启动';
   refreshDownload();

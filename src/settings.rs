@@ -131,6 +131,25 @@ pub fn download_threads() -> u32 {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 线程数写入（0=自动），settings.json 持久化。
+pub fn set_download_threads(n: u32) -> Result<(), String> {
+    // 改内存与写盘须持同一把锁。
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let prev = state()
+        .download_threads
+        .swap(n, std::sync::atomic::Ordering::Relaxed);
+    if let Err(e) = save_locked() {
+        // 仅当当前值仍为本次写入时才回滚，避免覆盖并发写入。
+        if state().download_threads.load(std::sync::atomic::Ordering::Relaxed) == n {
+            state()
+                .download_threads
+                .store(prev, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 // 只动 WinINET 的 AutoConfigURL；ProxyServer/ProxyEnable 永不触碰。
 
 fn pac_url() -> String {

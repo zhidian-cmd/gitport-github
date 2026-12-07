@@ -350,9 +350,12 @@ struct OnBody {
 struct DownloadBody {
     url: String,
     path: String,
+    /// 线程数（并发通道上限）；缺省/0 = 自动，不覆盖已存值。
+    #[serde(default)]
+    threads: Option<u32>,
 }
 
-/// 启动下载：URL + 本地保存路径交给孤岛下载器。
+/// 启动下载：URL + 本地保存路径 + 线程数交给孤岛下载器。
 async fn api_download(
     State(st): State<Arc<App>>,
     axum::Json(body): axum::Json<DownloadBody>,
@@ -364,6 +367,12 @@ async fn api_download(
     }
     if path.is_empty() {
         return write_json(&serde_json::json!({"ok": false, "error": "请填写保存路径"}));
+    }
+    if let Some(t) = body.threads {
+        let t = t.min(crate::server::mitm::download::MAX_K as u32);
+        if let Err(e) = settings::set_download_threads(t) {
+            return write_json(&serde_json::json!({"ok": false, "error": format!("线程数保存失败: {e}")}));
+        }
     }
     match crate::server::mitm::download::start(url, path, st.log_fn()) {
         Ok(()) => write_json(&serde_json::json!({"ok": true})),

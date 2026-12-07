@@ -41,7 +41,7 @@ const ZOMBIE_SECS: u64 = 4;
 /// 来源连续失败这么多次就不再给它加新通道。
 const SOURCE_FAIL_CAP: u32 = 3;
 /// K 缺省自动时的硬上限（settings.downloadThreads 可压到 ≤32）。
-const MAX_K: usize = 32;
+pub(crate) const MAX_K: usize = 32;
 /// 自动 K 的最小摊粒：每 64KB 最多一条通道（小文件不多开）。
 const INITIAL_PIECE: u64 = 64 * 1024;
 
