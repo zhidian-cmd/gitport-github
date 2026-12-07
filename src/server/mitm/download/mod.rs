@@ -255,6 +255,9 @@ struct ChanRec {
     killed: Arc<AtomicBool>,
     /// 首字节前重连宽限毫秒：主循环按该源 TTFB 均值刷新，worker 判僵尸时读。
     grace_ms: Arc<AtomicU64>,
+    /// 切尾硬终点（原子）：主流程切尾时立即设置，worker 每帧写盘前读它钳制，
+    /// 不依赖 Shrink 消息；worker 已退出时消息没人收，这个原子量仍保证边界正确。
+    cut_off: Arc<AtomicU64>,
     /// 测速任务世代：每次被给出 +1，旧任务据此自查退出。
     meter_gen: u64,
     /// 当前测速任务句柄（掐断时一并 abort）。
@@ -381,8 +384,8 @@ impl Registry {
 enum Ev {
     /// (通道, 段起点, 分片文件已有长度) —— worker 接段时把账本游标对齐到磁盘真相。
     Resumed(u32, u64, u64),
-    /// (通道, n) —— 已写 n 字节（账本游标推进）。
-    Written(u32, u64),
+    /// (通道, 段起点, n) —— 已写 n 字节（按通道+段起点精确匹配，迟到事件作废）。
+    Written(u32, u64, u64),
     /// 段完成（流到终点）。
     SpanDone(u32),
     /// 段弃置：余量交回账本（失败/僵尸），通道仍活。
@@ -713,8 +716,8 @@ fn apply_event(ledger: &mut Ledger, reg: &mut Registry, ev: Ev, log: &LogFn) -> 
             ledger.resume(id, start, have);
             None
         }
-        Ev::Written(id, n) => {
-            ledger.written(id, n);
+        Ev::Written(id, start, n) => {
+            ledger.written(id, start, n);
             if let Some(arc) = reg.find(id) {
                 arc.lock().unwrap().written += n;
             }
@@ -728,6 +731,12 @@ fn apply_event(ledger: &mut Ledger, reg: &mut Registry, ev: Ev, log: &LogFn) -> 
             None
         }
         Ev::SpanGone(id, why) => {
+            // worker 退出/弃段前把分片文件截到账本游标，杜绝残留超长与后续尾巴重叠。
+            if let Some((s, _e, cur)) = ledger.holder_span(id) {
+                if let Err(e) = cache::truncate_part(s, cur.saturating_sub(s)) {
+                    (log)(&format!("[下载器] 弃段截断分片失败: {e}"));
+                }
+            }
             ledger.release(id);
             if let Some((si, arc)) = reg.find_src(id) {
                 reg.sources[si].fail_count += 1;
@@ -739,6 +748,12 @@ fn apply_event(ledger: &mut Ledger, reg: &mut Registry, ev: Ev, log: &LogFn) -> 
             None
         }
         Ev::ChanGone(id, why) => {
+            // 同上：通道永久退出前兜底截断，文件边界与账本一致。
+            if let Some((s, _e, cur)) = ledger.holder_span(id) {
+                if let Err(e) = cache::truncate_part(s, cur.saturating_sub(s)) {
+                    (log)(&format!("[下载器] 退出截断分片失败: {e}"));
+                }
+            }
             ledger.release(id);
             if let Some((si, arc)) = reg.find_src(id) {
                 reg.sources[si].fail_count += 1;
@@ -762,6 +777,8 @@ fn apply_event(ledger: &mut Ledger, reg: &mut Registry, ev: Ev, log: &LogFn) -> 
             if let Some(arc) = reg.find(id) {
                 let mut g = arc.lock().unwrap();
                 g.busy = false;
+                // 硬终点立即生效：worker 下一帧就停，不依赖 Shrink 消息是否有人收。
+                g.cut_off.store(cur, Ordering::Relaxed);
                 if let Some(h) = g.meter_handle.take() {
                     h.abort();
                 }
@@ -825,7 +842,9 @@ fn rebalance(
         let tail = ledger.shrink(id, cut);
         if tail.len() > 0 {
             if let Some(arc) = reg.find(id) {
-                let tx = arc.lock().unwrap().cmd_tx.clone();
+                let g = arc.lock().unwrap();
+                g.cut_off.store(cut, Ordering::Relaxed); // 硬终点立即生效，不依赖消息
+                let tx = g.cmd_tx.clone();
                 let _ = tx.send(Cmd::Shrink { to: cut });
             }
             dispatch_tail(ledger, reg, tail, ev_tx, grace, k, log);
@@ -869,6 +888,7 @@ fn expand(
             let mid = cursor + remain / 2;
             let tail = ledger.shrink(g.id, mid);
             if tail.len() > 0 {
+                g.cut_off.store(mid, Ordering::Relaxed); // 硬终点立即生效
                 let tx = g.cmd_tx.clone();
                 let _ = tx.send(Cmd::Shrink { to: mid });
                 produced.push(tail);
@@ -902,7 +922,14 @@ fn dispatch_tail(
     if tail.len() == 0 {
         return true;
     }
-    ledger.insert_unowned(tail.start, tail.end);
+    // 两种尾巴：① 账本里已存在的无主段（release 重派）——起点已存在，直接派；
+    // ② 切尾新产生的尾巴——需 insert，重叠则拒绝（不能让两条 worker 写同一区间）。
+    if !ledger.spans().iter().any(|s| s.start == tail.start)
+        && !ledger.insert_unowned(tail.start, tail.end)
+    {
+        (log)(&format!("[下载器] 拒绝重叠尾巴 [{}, {})", tail.start, tail.end));
+        return false;
+    }
     let (start, end, cursor) = ledger
         .spans()
         .iter()
@@ -986,6 +1013,7 @@ fn spawn_chan(
     let killed = Arc::new(AtomicBool::new(false));
     // 初始宽限用赢家首包；之后主循环按该源 TTFB 均值刷新这个原子量。
     let grace_ms = Arc::new(AtomicU64::new(grace.as_millis() as u64));
+    let cut_off = Arc::new(AtomicU64::new(u64::MAX));
     let handle = tokio::spawn(worker(
         id,
         dial_host,
@@ -995,6 +1023,7 @@ fn spawn_chan(
         cmd_rx,
         ev_tx.clone(),
         produced.clone(),
+        cut_off.clone(),
         seed_conn,
         log.clone(),
     ));
@@ -1015,6 +1044,7 @@ fn spawn_chan(
         zero_streak: 0,
         killed,
         grace_ms,
+        cut_off,
         meter_gen: 0,
         meter_handle: None,
     })));
@@ -1123,6 +1153,7 @@ fn give_chan(reg: &Registry, id: u32, ev_tx: &mpsc::Sender<Ev>, from: u64, to: u
         g.ever_out = false;
         g.zero_streak = 0;
         g.produced.store(0, Ordering::Relaxed);
+        g.cut_off.store(to, Ordering::Relaxed); // 新段的硬终点 = 本段终点
         g.meter_gen
     };
     let handle = tokio::spawn(meter_task(arc.clone(), gen, ev_tx.clone()));
@@ -1184,6 +1215,7 @@ async fn worker(
     mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
     ev: mpsc::Sender<Ev>,
     produced: Arc<AtomicU64>,
+    cut_off: Arc<AtomicU64>,
     seed_conn: Option<H1Channel>,
     log: LogFn,
 ) {
@@ -1288,14 +1320,14 @@ async fn worker(
                                     got = got.min(pos - from);
                                 }
                                 if pos >= end {
-                                    if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                    if batch > 0 { let _ = ev.send(Ev::Written(id, from, batch)).await; }
                                     let _ = ev.send(Ev::SpanDone(id)).await;
                                     continue 'outer;
                                 }
                             }
                             Some(Cmd::Download { .. }) => {}
                             None => {
-                                if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                if batch > 0 { let _ = ev.send(Ev::Written(id, from, batch)).await; }
                                 return;
                             }
                         }
@@ -1303,11 +1335,30 @@ async fn worker(
                     frame = body.frame() => {
                         match frame {
                             Some(Ok(f)) => {
+                                // 主流程切尾会同步压低 cut_off（不依赖 Shrink 消息）。
+                                // 每帧写盘前据此收紧硬终点；worker 已退出时这条就够了。
+                                let limit = cut_off.load(Ordering::Relaxed);
+                                if limit < end {
+                                    end = limit;
+                                    if pos > end {
+                                        let keep = end - from;
+                                        if file.set_len(keep).is_ok() {
+                                            let _ = file.seek(SeekFrom::Start(keep));
+                                        }
+                                        pos = end;
+                                        batch = 0;
+                                    }
+                                }
+                                if pos >= end {
+                                    if batch > 0 { let _ = ev.send(Ev::Written(id, from, batch)).await; }
+                                    let _ = ev.send(Ev::SpanDone(id)).await;
+                                    continue 'outer;
+                                }
                                 let Some(d) = f.data_ref() else { continue };
                                 if d.is_empty() { continue; }
                                 let n = (d.len() as u64).min(end - pos) as usize;
                                 if let Err(e) = file.write_all(&d[..n]) {
-                                    if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                    if batch > 0 { let _ = ev.send(Ev::Written(id, from, batch)).await; }
                                     let _ = ev.send(Ev::SpanGone(id, format!("写盘失败 {e}"))).await;
                                     let _ = ev.send(Ev::ChanGone(id, format!("写盘失败 {e}"))).await;
                                     return;
@@ -1319,11 +1370,11 @@ async fn worker(
                                 last_byte = Instant::now();
                                 failures = 0;
                                 if batch >= REPORT_BYTES {
-                                    let _ = ev.send(Ev::Written(id, batch)).await;
+                                    let _ = ev.send(Ev::Written(id, from, batch)).await;
                                     batch = 0;
                                 }
                                 if pos >= end {
-                                    if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                    if batch > 0 { let _ = ev.send(Ev::Written(id, from, batch)).await; }
                                     let _ = ev.send(Ev::SpanDone(id)).await;
                                     continue 'outer;
                                 }
@@ -1331,7 +1382,7 @@ async fn worker(
                             Some(Err(e)) => {
                                 conn = None;
                                 failures += 1;
-                                if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                if batch > 0 { let _ = ev.send(Ev::Written(id, from, batch)).await; }
                                 batch = 0;
                                 if failures > MAX_FAILURES {
                                     let _ = ev.send(Ev::SpanGone(id, format!("流中断: {e}"))).await;
@@ -1343,7 +1394,7 @@ async fn worker(
                             None => {
                                 conn = None;
                                 failures += 1;
-                                if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                if batch > 0 { let _ = ev.send(Ev::Written(id, from, batch)).await; }
                                 batch = 0;
                                 if failures > MAX_FAILURES {
                                     let _ = ev.send(Ev::ChanGone(id, "服务器提前关流".to_string())).await;
@@ -1358,7 +1409,7 @@ async fn worker(
                         if got == 0 {
                             // 首字节前：宽限内等待；超宽限重连；重连两次仍零字节 → 僵尸。
                             if reconnects >= 2 && span_t0.elapsed().as_secs() >= ZOMBIE_SECS {
-                                if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                if batch > 0 { let _ = ev.send(Ev::Written(id, from, batch)).await; }
                                 let _ = ev.send(Ev::SpanGone(id, "本段超时零字节, 判僵尸".to_string())).await;
                                 let _ = ev.send(Ev::ChanGone(id, "本段超时零字节, 判僵尸".to_string())).await;
                                 return;

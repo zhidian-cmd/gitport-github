@@ -101,6 +101,7 @@ fn rate_reads_series_newest_only() {
         zero_streak: 0,
         killed: Arc::new(AtomicBool::new(false)),
         grace_ms: Arc::new(AtomicU64::new(2000)),
+        cut_off: Arc::new(AtomicU64::new(u64::MAX)),
         meter_gen: 0,
         meter_handle: None,
     };
@@ -122,7 +123,7 @@ fn release_and_redispatch_keeps_part_files_contiguous() {
 
     // 第一次派给 worker A，写了 3000 字节后崩溃 release。
     assert!(ledger.assign(start, 0));
-    ledger.written(0, 3000); // 文件 {1000}.part 长 3000
+    ledger.written(0, start, 3000); // 文件 {1000}.part 长 3000
     let cursor_after_crash = ledger.holder_span(0).unwrap().2;
     assert_eq!(cursor_after_crash, start + 3000);
     ledger.release(0);
@@ -133,7 +134,7 @@ fn release_and_redispatch_keeps_part_files_contiguous() {
     assert_eq!(ledger.holder_span(1).unwrap().2, start + 3000);
 
     // B 续写剩下的，完成。文件 {1000}.part 最终长 8000，覆盖 [1000, 9000)。
-    ledger.written(1, end - (start + 3000));
+    ledger.written(1, start, end - (start + 3000));
     ledger.complete_span(1);
     assert!(ledger.is_complete());
 

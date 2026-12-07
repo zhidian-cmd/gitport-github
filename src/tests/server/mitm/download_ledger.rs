@@ -43,12 +43,12 @@ fn assign_written_complete_cycle() {
     assert!(l.holder_span(7).is_some());
 
     // 分批写入,游标推进。
-    l.written(7, 3 * MB);
+    l.written(7, 0, 3 * MB);
     assert_eq!(l.done(), 3 * MB);
     assert_eq!(l.remaining(), 7 * MB);
 
     // 段完成:游标到终点,释放持有。
-    l.written(7, 7 * MB);
+    l.written(7, 0, 7 * MB);
     l.complete_span(7);
     assert!(l.is_complete());
     assert_eq!(l.done(), 10 * MB);
@@ -59,7 +59,7 @@ fn assign_written_complete_cycle() {
 fn release_keeps_cursor_for_resume() {
     let mut l = Ledger::new(0, 10 * MB);
     l.assign(0, 1);
-    l.written(1, 4 * MB);
+    l.written(1, 0, 4 * MB);
     // 连接废了,段收回:无主,游标保留。
     l.release(1);
     assert!(l.holder_span(1).is_none());
@@ -69,7 +69,7 @@ fn release_keeps_cursor_for_resume() {
     let (start, _end, cursor) = l.largest_unowned().unwrap();
     assert_eq!((start, cursor), (0, 4 * MB));
     assert!(l.assign(start, 2));
-    l.written(2, 6 * MB);
+    l.written(2, 0, 6 * MB);
     l.complete_span(2);
     assert!(l.is_complete());
     assert_eq!(l.done(), 10 * MB, "每字节恰好一次");
@@ -79,7 +79,7 @@ fn release_keeps_cursor_for_resume() {
 fn shrink_cuts_tail_back_to_unowned() {
     let mut l = Ledger::new(0, 10 * MB);
     l.assign(0, 1);
-    l.written(1, 2 * MB); // 游标 2MB
+    l.written(1, 0, 2 * MB); // 游标 2MB
 
     // 切尾:终点缩到 6MB,尾巴 [6,10) 变无主(账本暂只覆盖 [0,6))。
     let tail = l.shrink(1, 6 * MB);
@@ -92,11 +92,11 @@ fn shrink_cuts_tail_back_to_unowned() {
     let (s, e, c) = l.largest_unowned().unwrap();
     assert_eq!((s, e, c), (6 * MB, 10 * MB, 6 * MB));
     assert!(l.assign(s, 2));
-    l.written(2, 4 * MB);
+    l.written(2, 0, 4 * MB);
     l.complete_span(2);
 
     // 原持有者写到切点收尾。
-    l.written(1, 4 * MB);
+    l.written(1, 0, 4 * MB);
     l.complete_span(1);
     assert!(l.is_complete());
 }
@@ -105,7 +105,7 @@ fn shrink_cuts_tail_back_to_unowned() {
 fn shrink_clamps_cursor_and_skips_empty() {
     let mut l = Ledger::new(0, MB);
     l.assign(0, 1);
-    l.written(1, MB); // 已写到终点
+    l.written(1, 0, MB); // 已写到终点
     // 切到游标之前:钳回游标,尾巴为空(已写的字节不回吐)。
     let tail = l.shrink(1, 0);
     assert_eq!(tail.len(), 0);
@@ -119,7 +119,7 @@ fn written_clamps_at_end() {
     let mut l = Ledger::new(0, MB);
     l.assign(0, 1);
     // 多报的字节(切尾竞态)被钳住,不越过终点。
-    l.written(1, 2 * MB);
+    l.written(1, 0, 2 * MB);
     assert_eq!(l.done(), MB);
     assert!(l.is_complete());
 }
@@ -187,7 +187,7 @@ fn random_events_write_every_byte_exactly_once() {
             } else if pick < 85 {
                 // 写一批。
                 if holding[w as usize].is_some() {
-                    let Some((_s, e, c)) = l.holder_span(w) else { continue };
+                    let Some((s, e, c)) = l.holder_span(w) else { continue };
                     let remain = e - c;
                     if remain == 0 {
                         l.complete_span(w);
@@ -195,7 +195,7 @@ fn random_events_write_every_byte_exactly_once() {
                         continue;
                     }
                     let n = 1 + rng.next() % remain.max(1);
-                    l.written(w, n);
+                    l.written(w, s, n);
                     if c + n >= e {
                         l.complete_span(w);
                         holding[w as usize] = None;
@@ -235,7 +235,7 @@ fn random_events_write_every_byte_exactly_once() {
             guard += 1;
             let Some((start, e, c)) = l.largest_unowned() else { break };
             assert!(l.assign(start, 0));
-            l.written(0, e - c);
+            l.written(0, 0, e - c);
             l.complete_span(0);
         }
         assert!(l.is_complete(), "seed {seed}: 卡住没下完");
@@ -250,7 +250,7 @@ fn resume_aligns_cursor_to_file_length_after_release() {
     // 段 [0, 10MB) 派给 holder 7，写了 3MB 后崩溃 release（起点不变，游标保留）。
     let mut l = Ledger::new(0, 10 * MB);
     assert!(l.assign(0, 7));
-    l.written(7, 3 * MB);
+    l.written(7, 0, 3 * MB);
     assert_eq!(l.holder_span(7).unwrap().2, 3 * MB);
     l.release(7);
     let (_s, e, c) = l.spans().iter().find(|s| s.start == 0).map(|s| (s.start, s.end, s.cursor)).unwrap();
@@ -261,7 +261,7 @@ fn resume_aligns_cursor_to_file_length_after_release() {
     assert!(l.resume(9, 0, 3 * MB));
     assert_eq!(l.holder_span(9).unwrap().2, 3 * MB, "游标对齐到文件长度");
     // 续写剩余，账本恰好完成，不多不少。
-    l.written(9, 7 * MB);
+    l.written(9, 0, 7 * MB);
     l.complete_span(9);
     assert!(l.is_complete());
     assert_eq!(l.done(), 10 * MB, "每字节恰好一次，不重叠不遗漏");
@@ -271,11 +271,54 @@ fn resume_aligns_cursor_to_file_length_after_release() {
 fn resume_never_moves_cursor_backward() {
     let mut l = Ledger::new(0, 10 * MB);
     assert!(l.assign(0, 1));
-    l.written(1, 2 * MB);
+    l.written(1, 0, 2 * MB);
     // 切尾把段终点从 10MB 缩到 4MB（游标 2MB 不动，holder 仍是 1）。
     l.shrink(1, 4 * MB);
     assert_eq!(l.holder_span(1).unwrap().2, 2 * MB);
     // 迟到的 Resumed 只报文件 1MB —— 不许把游标回退到 1MB。
     assert!(l.resume(1, 0, MB));
     assert_eq!(l.holder_span(1).unwrap().2, 2 * MB, "游标只进不退");
+}
+
+// ---- 重叠守护（防止两条 worker 写同一区间）----------------------------------------------------
+
+#[test]
+fn insert_unowned_rejects_overlapping_range() {
+    let mut l = Ledger::new(0, 10 * MB);
+    check_coverage(&l, 0, 10 * MB);
+    // 起点不同但区间落在现有段内部 → 必须拒绝（这正是实测重叠分片的成因）。
+    assert!(!l.insert_unowned(3 * MB, 6 * MB), "重叠尾巴不得入账");
+    assert!(!l.insert_unowned(8 * MB, 12 * MB), "尾部相交也不得入账");
+    check_coverage(&l, 0, 10 * MB); // 账本没被破坏
+}
+
+#[test]
+fn cut_tail_then_insert_stays_disjoint() {
+    let mut l = Ledger::new(0, 10 * MB);
+    assert!(l.assign(0, 1));
+    l.written(1, 0, 2 * MB);
+    // 切尾：段缩到 [0,4MB)，尾巴 [4MB,10MB) —— 两段不重叠。
+    let tail = l.shrink(1, 4 * MB);
+    assert_eq!((tail.start, tail.end), (4 * MB, 10 * MB));
+    assert!(l.insert_unowned(tail.start, tail.end), "合法尾巴可入账");
+    check_coverage(&l, 0, 10 * MB);
+    // 再想插一条与尾巴重叠的 → 拒绝。
+    assert!(!l.insert_unowned(5 * MB, 7 * MB));
+}
+
+#[test]
+fn late_written_event_does_not_hit_new_span() {
+    let mut l = Ledger::new(0, 10 * MB);
+    l.seed(vec![(0, 5 * MB), (5 * MB, 10 * MB)]);
+    assert!(l.assign(0, 1));
+    l.written(1, 0, 2 * MB);
+    l.release(1);
+    // 同一 holder 被派了另一个起点（5MB）的新段。
+    assert!(l.assign(5 * MB, 1));
+    // 迟到的旧段（起点 0）Written 到达：按 (holder,start) 匹配不到，作废。
+    l.written(1, 0, 3 * MB);
+    assert_eq!(l.holder_span(1), Some((5 * MB, 10 * MB, 5 * MB)), "新段游标未被错投推高");
+    // 新段自己的写入正常推进。
+    l.written(1, 5 * MB, 2 * MB);
+    assert_eq!(l.holder_span(1).unwrap().2, 7 * MB);
 }

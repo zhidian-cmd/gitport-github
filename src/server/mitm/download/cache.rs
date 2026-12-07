@@ -43,6 +43,19 @@ pub fn open_part_append(start: u64) -> Result<(File, u64), String> {
     Ok((f, have))
 }
 
+/// 把某片截断到指定长度（主流程切尾/冻结后按账本边界兜底截断；文件不存在则忽略）。
+/// 幂等：长度不小于当前值时不动作。
+pub fn truncate_part(start: u64, len: u64) -> Result<(), String> {
+    let p = part_path(start);
+    let Ok(f) = OpenOptions::new().write(true).open(&p) else {
+        return Ok(()); // 文件还没建，无需截断
+    };
+    if f.metadata().map(|m| m.len()).unwrap_or(0) <= len {
+        return Ok(());
+    }
+    f.set_len(len).map_err(|e| format!("截断分片 {} 失败: {e}", p.display()))
+}
+
 /// 扫缓存目录，返回已存在的片 (起点, 长度)，按起点升序。
 pub fn existing_parts() -> Vec<(u64, u64)> {
     let mut out = Vec::new();

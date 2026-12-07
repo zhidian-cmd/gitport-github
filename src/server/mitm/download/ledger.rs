@@ -120,15 +120,24 @@ impl Ledger {
         true
     }
 
-    /// 把切尾产物插回账本为无主段（按起点有序；空段/重复起点忽略）。
-    /// 切尾只缩短原段，尾巴必须由此入账——否则它就成了账本外的第三栖息地。
-    pub fn insert_unowned(&mut self, start: u64, end: u64) {
-        if end <= start || self.spans.iter().any(|s| s.start == start) {
-            return;
+    /// 把切尾产物插回账本为无主段（按起点有序）。
+    /// 不变量①要求段首尾相接不重叠：起点相同或区间与任何现有段相交都拒绝，
+    /// 返回 false。调用方必须据此停止派发，绝不让重叠段进账本——
+    /// 重叠段会让两条 worker 写同一字节区间，合并时出现重叠分片。
+    pub fn insert_unowned(&mut self, start: u64, end: u64) -> bool {
+        if end <= start {
+            return false;
+        }
+        if self.spans.iter().any(|s| {
+            // 起点重复，或区间 [start,end) 与 [s.start,s.end) 相交（半开区间）。
+            s.start == start || (start < s.end && s.start < end)
+        }) {
+            return false;
         }
         let pos = self.spans.partition_point(|s| s.start < start);
         self.spans
             .insert(pos, LSpan { start, end, cursor: start, holder: None });
+        true
     }
 
     /// 持有者续传：把段游标直接对齐到文件已有长度（start + have）。
@@ -146,9 +155,13 @@ impl Ledger {
         }
     }
 
-    /// 持有者上报写入 n 字节：游标推进（截到段终点）。
-    pub fn written(&mut self, holder: u32, n: u64) {
-        if let Some(s) = self.spans.iter_mut().find(|s| s.holder == Some(holder)) {
+    /// 持有者上报写入 n 字节：按 (holder, 段起点) 精确匹配，游标推进（截到段终点）。
+    /// 带段起点是为了防错投：一条通道先后持两段时，迟到的旧段事件不能推新段的游标。
+    /// 匹配不到（段已被切走/重派）即作废，不影响任何段。
+    pub fn written(&mut self, holder: u32, start: u64, n: u64) {
+        if let Some(s) = self.spans.iter_mut()
+            .find(|s| s.holder == Some(holder) && s.start == start)
+        {
             s.cursor = (s.cursor + n).min(s.end);
         }
     }
