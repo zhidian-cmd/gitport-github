@@ -252,6 +252,8 @@ struct Chan {
     last_span: u64,
     /// 忙碌但连续零进度的 tick 数（冻结段回收判据）。
     stall_ticks: u32,
+    /// 定向派发信箱：修正/扩容切下的段指名投递，worker 轮询取走。
+    mail: Arc<Mutex<Option<Span>>>,
     dead: bool,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -507,27 +509,32 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     per.iter().filter(|(_, a)| *a).count()
                 ));
                 // 规则① 修正：水位填充切尾（不增减通道）。
-                rebalance(&rt.queue, &chans, r, log);
+                rebalance(&rt, &chans, r, log);
                 // 规则①b 冻结段回收：忙通道连续 STALL_CUT_TICKS 零进度（本段已有
-                // 产出，连接已废）→ 整段剩余割回队列，健康通道接管，不等持有者死。
+                // 产出，连接已废）→ 整段剩余割掉定向交接，健康通道接管，不等持有者死。
                 {
-                    let mut q = rt.queue.lock().unwrap();
-                    let mut n = 0usize;
-                    for c in chans.iter_mut() {
-                        if c.dead || c.stall_ticks < STALL_CUT_TICKS {
-                            continue;
-                        }
-                        let p = c.pos.load(Ordering::Relaxed);
-                        let e = c.end.load(Ordering::Relaxed);
-                        if e > p && c.span_got.load(Ordering::Relaxed) > 0 {
-                            c.end.store(p, Ordering::Relaxed);
-                            q.push_back(Span { start: p, end: e });
+                    let frozen: Vec<(usize, Span)> = chans
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| !c.dead && c.stall_ticks >= STALL_CUT_TICKS)
+                        .filter_map(|(i, c)| {
+                            let p = c.pos.load(Ordering::Relaxed);
+                            let e = c.end.load(Ordering::Relaxed);
+                            (e > p && c.span_got.load(Ordering::Relaxed) > 0)
+                                .then_some((i, Span { start: p, end: e }))
+                        })
+                        .collect();
+                    if !frozen.is_empty() {
+                        for (i, span) in &frozen {
+                            let c = &mut chans[*i];
+                            c.end.store(span.start, Ordering::Relaxed);
                             c.stall_ticks = 0;
-                            n += 1;
+                            hand_off(&rt, &chans, *span);
                         }
-                    }
-                    if n > 0 {
-                        (log)(&format!("[下载器] 冻结回收: {n} 段零进度割回队列"));
+                        (log)(&format!(
+                            "[下载器] 冻结回收: {} 段零进度割回队列",
+                            frozen.len()
+                        ));
                     }
                 }
                 // 规则② 扩容：live < K 且有活可分 → 一次补满。
@@ -580,8 +587,40 @@ fn abort_all(chans: &mut [Chan]) {
 
 /// 规则① 修正：水位填充切尾。理想剩余 Rᵢ* = R·vᵢ/Σv，超 Rᵢ*×1.3 的通道把
 /// end 下调到 pos+Rᵢ*，尾巴入队（空闲通道领，或触发扩容）。不增减通道。
+/// 尾巴交接：优先定向派给最快的空闲通道（ect = piece/v，立即接力零建连），
+/// 没有能接的空闲才入队（等其它通道自取或扩容建新）。
+/// 定向 = 写信箱 + 立刻登记 pos/end（主循环的 R 当场可见，不会提前判完成）。
+fn hand_off(rt: &Rt, chans: &[Chan], span: Span) -> bool {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, c) in chans.iter().enumerate() {
+        if c.dead {
+            continue;
+        }
+        // 空闲 = 段间（pos == end）；在跑的不接。
+        let p = c.pos.load(Ordering::Relaxed);
+        let e = c.end.load(Ordering::Relaxed);
+        if e > p {
+            continue;
+        }
+        if best.map(|(_, bv)| c.ewma > bv).unwrap_or(true) {
+            best = Some((i, c.ewma));
+        }
+    }
+    let Some((i, _)) = best else {
+        rt.queue.lock().unwrap().push_back(span);
+        return false;
+    };
+    let c = &chans[i];
+    c.mail.lock().unwrap().replace(span);
+    c.span_start.store(span.start, Ordering::Relaxed);
+    c.pos.store(span.start, Ordering::Relaxed);
+    c.end.store(span.end, Ordering::Relaxed);
+    c.span_got.store(0, Ordering::Relaxed);
+    true
+}
+
 fn rebalance(
-    queue: &Arc<Mutex<VecDeque<Span>>>,
+    rt: &Rt,
     chans: &[Chan],
     total_remaining: u64,
     log: &LogFn,
@@ -601,14 +640,13 @@ fn rebalance(
     if cuts.is_empty() {
         return;
     }
-    let mut q = queue.lock().unwrap();
     let mut n = 0usize;
     for (id, cut) in cuts {
         let c = &chans[id as usize];
         let old = c.end.load(Ordering::Relaxed);
         if cut < old {
             c.end.store(cut, Ordering::Relaxed);
-            q.push_back(Span { start: cut, end: old });
+            hand_off(rt, chans, Span { start: cut, end: old });
             n += 1;
         }
     }
@@ -672,6 +710,14 @@ fn expand(
         if !has_work {
             break;
         }
+        // 建新通道前先比一场：空闲通道接力零建连，恒快于新建（你公式里
+        // 「已建立 vs 未建立」那场）。有空闲在，活归它，不建。
+        let has_idle = chans
+            .iter()
+            .any(|c| !c.dead && c.end.load(Ordering::Relaxed) == c.pos.load(Ordering::Relaxed));
+        if has_idle {
+            break;
+        }
         // 各源：活通道数 + 估速（该源活通道 ewma 均速，无样本为 0）。
         let mut live_n = vec![0u32; sources.len()];
         for c in chans.iter().filter(|c| !c.dead) {
@@ -719,6 +765,7 @@ fn spawn_chan(
     let end = Arc::new(AtomicU64::new(0));
     let span_start = Arc::new(AtomicU64::new(0));
     let span_got = Arc::new(AtomicU64::new(0));
+    let mail = Arc::new(Mutex::new(None));
     let io = WorkerIo {
         queue: rt.queue.clone(),
         all_done: rt.all_done.clone(),
@@ -728,6 +775,7 @@ fn spawn_chan(
         end: end.clone(),
         span_start: span_start.clone(),
         span_got: span_got.clone(),
+        mail: mail.clone(),
         log: log.clone(),
     };
     let handle = tokio::spawn(worker(
@@ -746,6 +794,7 @@ fn spawn_chan(
         end,
         span_start,
         span_got,
+        mail,
         ewma: 0.0,
         last_got: 0,
         last_span: 0,
@@ -795,6 +844,7 @@ struct WorkerIo {
     end: Arc<AtomicU64>,
     span_start: Arc<AtomicU64>,
     span_got: Arc<AtomicU64>,
+    mail: Arc<Mutex<Option<Span>>>,
     log: LogFn,
 }
 
@@ -818,25 +868,30 @@ async fn worker(
         end: end_a,
         span_start: span_start_a,
         span_got: span_got_a,
+        mail,
         log,
     } = io;
     let mut conn: Option<H1Channel> = None;
     let mut failures = 0u32;
     'outer: loop {
-        // 领段（队列锁内顺带查完工旗 + 立刻登记 pos/end，防主循环把 R 看成 0）。
-        let span = {
-            let mut q = queue.lock().unwrap();
-            if all_done.load(Ordering::SeqCst) {
-                return;
+        // 领段：定向信箱优先（修正/扩容指名投递），没有才走队列。
+        // 队列路径在锁内顺带查完工旗 + 立刻登记 pos/end，防主循环把 R 看成 0。
+        let span = match mail.lock().unwrap().take() {
+            Some(s) => Some(s),
+            None => {
+                let mut q = queue.lock().unwrap();
+                if all_done.load(Ordering::SeqCst) {
+                    return;
+                }
+                let s = q.pop_front();
+                if let Some(s) = s {
+                    pos_a.store(s.start, Ordering::Relaxed);
+                    end_a.store(s.end, Ordering::Relaxed);
+                    span_start_a.store(s.start, Ordering::Relaxed);
+                    span_got_a.store(0, Ordering::Relaxed);
+                }
+                s
             }
-            let s = q.pop_front();
-            if let Some(s) = s {
-                pos_a.store(s.start, Ordering::Relaxed);
-                end_a.store(s.end, Ordering::Relaxed);
-                span_start_a.store(s.start, Ordering::Relaxed);
-                span_got_a.store(0, Ordering::Relaxed);
-            }
-            s
         };
         let Some(span) = span else {
             tokio::time::sleep(IDLE_LOOK).await;
