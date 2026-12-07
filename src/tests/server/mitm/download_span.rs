@@ -20,10 +20,10 @@ fn deal_spans_covers_remaining_equally() {
     for w in spans.windows(2) {
         assert_eq!(w[0].end, w[1].start, "段必须首尾相接");
     }
-    let covered: u64 = spans.iter().map(|s| s.len()).sum();
+    let covered: u64 = spans.iter().map(|s| s.end - s.start).sum();
     assert_eq!(covered, total - head, "精确覆盖剩余");
     // 等长。
-    let lens: Vec<u64> = spans.iter().map(|s| s.len()).collect();
+    let lens: Vec<u64> = spans.iter().map(|s| s.end - s.start).collect();
     assert!(lens[..3].iter().all(|l| *l == lens[0]), "前段等长: {lens:?}");
     assert!(lens[3] >= lens[0], "末段带零头不小于等长: {lens:?}");
 }
@@ -44,8 +44,8 @@ fn deal_spans_edges() {
 
 // ---- 水位切尾 ----------------------------------------------------------------------------------
 
-fn view(id: u32, ewma: f64, pos: u64, end: u64) -> ChanView {
-    ChanView { id, ewma, pos, end }
+fn view(id: u32, speed: f64, pos: u64, end: u64) -> ChanView {
+    ChanView { id, speed, pos, remain: end - pos }
 }
 
 #[test]
@@ -133,9 +133,11 @@ fn dispatch_small_piece_prefers_idle_over_dial() {
 }
 
 #[test]
-fn span_len_is_half_open() {
-    assert_eq!(Span { start: 5, end: 5 }.len(), 0);
-    assert_eq!(Span { start: 5, end: 10 }.len(), 5);
+fn span_is_half_open() {
+    let a = Span { start: 5, end: 5 };
+    let b = Span { start: 5, end: 10 };
+    assert_eq!(a.end - a.start, 0, "空段");
+    assert_eq!(b.end - b.start, 5);
 }
 
 /// 静默宽限公式：max(2s, 4×赢家首字节时间)。

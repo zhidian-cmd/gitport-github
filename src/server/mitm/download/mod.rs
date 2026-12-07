@@ -1,12 +1,16 @@
 //! 孤岛下载器：不挂代理总机、不转发浏览器 Range。
 //! ① 探路：8KB 并发，首字节赢，其余掐断；建连成功的来源（镜像+直连）全部留用。
 //! ② 三步模型：起步按来源数均分大段（测速可靠）→ 修正每 tick 跑（水位填充切尾，
-//!    快源多拿慢源少拿）→ 扩容按 UI 线程数 K 补满（切大段半/领队尾，直到分够）。
-//! ③ 单写者：一段任一时刻只有一个通道在写；切尾 = 下调 end 原子量，通道流到
-//!    新 end 自停，尾巴入队归别人；断点 = part 文件长度，cache/merge 零改动。
-//! ④ 全部落盘后按起点合并、校验。
+//!    快源多拿慢源少拿）→ 扩容按 UI 线程数 K 补满（每忙通道切一半重派，直到分够）。
+//! ③ 派发公式（用户 ect）：所有空闲通道 + 所有未建立通道一起比
+//!    ect = piece ÷ 速度 + 爬坡（+ 建连时间，仅未建立），最小者胜；
+//!    未建立的赢了就当场建。无速度样本的候选不参选，不用假速度。
+//! ④ 事件溯源账本（ledger）：唯一的调度真值。worker 只执行 + 上报事件
+//!    （写了 n 字节 / 段完成 / 段弃置 / 通道退出），主循环独占账本；
+//!    进度、剩余、速度全部从事件流推导——没有可漂移的影子状态。
 
 pub(crate) mod cache;
+pub(crate) mod ledger;
 pub(crate) mod merge;
 pub(crate) mod probe;
 pub(crate) mod schedule;
@@ -15,28 +19,28 @@ use crate::robot::h1_channel::{self, H1Channel};
 use crate::server::upstream::BROWSER_UA;
 use crate::util::LogFn;
 use http_body_util::BodyExt;
-use schedule::{plan_cuts, plan_dispatch, deal_spans, Assignee, ChanView, Span};
+use ledger::{Ledger, Tail};
+use schedule::{plan_cuts, plan_dispatch, deal_spans, Assignee};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{Seek, SeekFrom, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// 巡检周期。
 const TICK: Duration = Duration::from_millis(500);
+/// 速度窗口的 tick 数（4 秒；速率 = 窗口产出 ÷ 4s，窗口逐 tick 淘汰即衰减）。
+const WINDOW_TICKS: usize = 8;
 /// 单请求响应头预算。
 const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// worker 静默多久重连（有数据流之后；首字节前用更宽的宽限）。
 const STALL_RECONNECT: Duration = Duration::from_secs(2);
-/// 领段后无空闲通道可让时，worker 空转再看队列的间隔。
-const IDLE_LOOK: Duration = Duration::from_millis(200);
-/// 一条通道连续失败（建连/断流）这么多次就报死；有进展即清零。
+/// 一条通道连续失败（建连/断流）这么多次就永久退出；有进展即清零。
 const MAX_FAILURES: u32 = 5;
 /// 失败重试间隔。
 const RETRY_DELAY: Duration = Duration::from_secs(1);
-/// 僵尸判定：本段 0 字节且已重连 2 次仍无首字节、握段超此时限 → 弃段报死。
+/// 僵尸判定：本段 0 字节且已重连 2 次仍无首字节、握段超此时限 → 弃段退出。
 const ZOMBIE_SECS: u64 = 4;
 /// 来源连续失败这么多次就不再给它加新通道。
 const SOURCE_FAIL_CAP: u32 = 3;
@@ -44,9 +48,13 @@ const SOURCE_FAIL_CAP: u32 = 3;
 pub(crate) const MAX_K: usize = 32;
 /// 自动 K 的最小摊粒：每 64KB 最多一条通道（小文件不多开）。
 const INITIAL_PIECE: u64 = 64 * 1024;
-/// 冻结段回收：忙通道连续这么多 tick 零进度（约 3 秒，期间 worker 已自重连一次）
-/// 且本段已有产出 → 整段剩余割给队列，不再等持有者慢慢死。
+/// 长时间零进展判失败（120 轮 × 0.5s = 60s）。
+const NO_PROGRESS_ROUNDS: u32 = 120;
+/// 冻结回收：忙通道连续这么多 tick 零产出（约 3 秒）→ 整段剩余交回派发。
 const STALL_CUT_TICKS: u32 = 6;
+/// 事件批量上报门槛（账本游标粒度）。
+const REPORT_BYTES: u64 = 256 * 1024;
+
 /// 单个通道的对外状态。
 #[derive(Clone, Serialize)]
 pub struct ChannelInfo {
@@ -65,7 +73,7 @@ pub struct DownloadStatus {
     pub total: u64,
     pub done: u64,
     pub percent: f64,
-    /// 总速度（字节/秒，各在跑通道 EWMA 之和）。
+    /// 总速度（字节/秒，各通道 4 秒窗口实际产出之和）。
     pub speed: u64,
     pub channels: Vec<ChannelInfo>,
     pub error: String,
@@ -228,57 +236,56 @@ struct Source {
     fail_count: u32,
 }
 
-/// 一条通道在主循环侧的状态（运行真相在原子量与尾巴队列里）。
+/// 一条通道在主循环侧的状态（运行真相在账本与事件流里）。
 struct Chan {
     src: usize,
     label: String,
-    /// 累计已传字节（worker 实时累加，UI 用）。
-    sent: Arc<AtomicU64>,
-    /// 当前段已下到哪（段内绝对偏移）。
-    pos: Arc<AtomicU64>,
-    /// 当前段终点（主循环切尾时下调，worker 每帧自查）。
-    end: Arc<AtomicU64>,
-    /// 当前段起点（worker 领段登记；主循环用于识别段切换）。
-    span_start: Arc<AtomicU64>,
-    /// 本段已下载字节（worker 领段清零、每帧更新；速度计量用，跳变免疫）。
-    span_got: Arc<AtomicU64>,
-    /// tick 间 span_got 增量的 EWMA：对突发限速反应快，供修正与 UI。
-    ewma: f64,
-    /// 上次 tick 的段内进度快照。
-    last_got: u64,
-    /// 上次 tick 的段身份（起点）。
-    last_span: u64,
-    /// 忙碌但连续零进度的 tick 数（冻结段回收判据）。
-    stall_ticks: u32,
-    /// 定向派发信箱：修正/扩容切下的段指名投递，worker 轮询取走。
-    mail: Arc<Mutex<Option<Span>>>,
+    cmd_tx: mpsc::Sender<Cmd>,
     dead: bool,
+    /// 生命周期累计写入（事件推导，UI 用）。
+    written: u64,
+    /// 最近 WINDOW_TICKS 的每 tick 产出（字节）；速率 = Σ ÷ WINDOW_TICKS × 2。
+    win: VecDeque<u64>,
+    /// 本 tick 产出累计（tick 结束入窗口）。
+    tick_out: u64,
+    /// 忙碌但连续零产出 tick 数（冻结回收判据）。
+    stall: u32,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Chan {
-    fn live_remain(&self) -> u64 {
-        if self.dead {
-            0
-        } else {
-            self.end.load(Ordering::Relaxed).saturating_sub(self.pos.load(Ordering::Relaxed))
+    /// 最近窗口实际产出速率（字节/秒）。
+    fn rate(&self) -> f64 {
+        if self.win.is_empty() {
+            return 0.0;
         }
+        let sum: u64 = self.win.iter().sum();
+        sum as f64 / self.win.len() as f64 * 2.0
+    }
+    /// 是否空手（账本里没有它持有的段）——可接新活。
+    fn is_idle(&self, ledger: &Ledger, id: u32) -> bool {
+        !self.dead && ledger.holder_span(id).is_none()
     }
 }
 
-/// worker 报死消息。
-enum Msg {
-    /// (通道号, 原因)。段余量由主循环统一入队。
-    Dead(u32, String),
+/// worker 上报的事件。
+enum Ev {
+    /// (通道, n) —— 已写 n 字节（账本游标推进）。
+    Written(u32, u64),
+    /// 段完成（流到终点）。
+    SpanDone(u32),
+    /// 段弃置：余量交回账本（失败/僵尸），通道仍活。
+    SpanGone(u32, String),
+    /// 通道永久退出（段已随 SpanGone 交回）。
+    ChanGone(u32, String),
 }
 
-/// 主循环与 worker 共享的运行时句柄束。
-struct Rt {
-    queue: Arc<Mutex<VecDeque<Span>>>,
-    all_done: Arc<AtomicBool>,
-    dead: mpsc::Sender<Msg>,
-    /// 首字节宽限：max(2s, 4×赢家首字节时间)。
-    grace: Duration,
+/// 主循环下发给 worker 的指令。
+enum Cmd {
+    /// 下载 [from, to)。
+    Download { from: u64, to: u64 },
+    /// 段收缩到新终点（切尾；流到新终点自停）。
+    Shrink { to: u64 },
 }
 
 /// 启动一次下载（后台任务，不阻塞 webui）。
@@ -327,12 +334,12 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     }
     mirrors.push(("直连".to_string(), direct_url));
     let probes = probe::probe_all(mirrors, log).await?;
-    let win = probes
+    let win_probe = probes
         .iter()
         .find(|p| p.win)
         .ok_or_else(|| "探测无赢家".to_string())?;
-    let total = win.total;
-    let head = win.head.clone();
+    let total = win_probe.total;
+    let head = win_probe.head.clone();
     if total == 0 {
         return Err("探测没拿到文件总大小".to_string());
     }
@@ -340,33 +347,34 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         return Err("探测没拿到第一片".to_string());
     }
 
-    // ② 目标 + 缓存 + 首片。
+    // ② 目标 + 缓存 + 首片 + 账本。
     let full_path = target_path(path, url)?;
     cache::reset()?;
     (log)(&format!("[下载器] 落盘: {}", full_path.display()));
     std::fs::write(cache::part_path(0), &head).map_err(|e| format!("写首片失败: {e}"))?;
+    let mut ledger = Ledger::new(head.len() as u64, total);
 
-    // ③ K 与起步均分。
+    // ③ K 与起步均分：账本注入分段，每源通道直接指派（起步不派发，均分即可）。
     let by_size = (total / INITIAL_PIECE).max(1) as usize;
     let k = crate::settings::download_threads() as usize;
     let max_chans = if k > 0 { k.min(MAX_K) } else { by_size.min(MAX_K) };
     let n0 = probes.len().min(max_chans);
-    let spans = deal_spans(head.len() as u64, total, n0 as u32);
-    let (dead_tx, mut dead_rx) = mpsc::channel::<Msg>(64);
-    // 慢首包宽限：抢占宽限（2×赢家首字节时间）的两倍，下限 2s。
-    let rt = Arc::new(Rt {
-        queue: Arc::new(Mutex::new(spans.iter().copied().collect())),
-        all_done: Arc::new(AtomicBool::new(false)),
-        dead: dead_tx,
-        grace: Duration::from_millis(((win.ramp_ms * 4) as u64).max(2000)),
-    });
+    ledger.seed(
+        deal_spans(head.len() as u64, total, n0 as u32)
+            .into_iter()
+            .map(|s| (s.start, s.end))
+            .collect(),
+    );
     (log)(&format!(
         "[下载器] 总 {total}B, 首片 {}B, 起步均分 {} 段 (K={max_chans})",
         head.len(),
-        spans.len()
+        ledger.spans().len()
     ));
 
-    // ④ 每源 1 条通道（K < 源数时取前 K 个源）。
+    // ④ 每源 1 条通道，直接指派起步段。
+    let (ev_tx, mut ev_rx) = mpsc::channel::<Ev>(256);
+    // 慢首包宽限：4×赢家首字节时间，下限 2s。
+    let grace = Duration::from_millis(((win_probe.ramp_ms * 4) as u64).max(2000));
     let mut sources: Vec<Source> = probes
         .iter()
         .map(|p| Source {
@@ -384,8 +392,19 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         })
         .collect();
     let mut chans: Vec<Chan> = Vec::new();
-    for (i, _) in probes.iter().enumerate().take(n0) {
-        spawn_chan(&mut chans, &sources, i, &rt, log);
+    let initial: Vec<(u64, u64)> = ledger
+        .spans()
+        .iter()
+        .take(n0)
+        .map(|s| (s.start, s.end))
+        .collect();
+    for (i, (start, end)) in initial.iter().enumerate() {
+        let id = spawn_chan(&mut chans, &sources, i, &ev_tx, grace, log);
+        assert!(ledger.assign(*start, id), "起步指派失败");
+        let _ = chans[id as usize]
+            .cmd_tx
+            .send(Cmd::Download { from: *start, to: *end })
+            .await;
     }
     set_status(|s| {
         s.stage = "下载中".to_string();
@@ -401,7 +420,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             .collect();
     });
 
-    // ⑤ 主循环。
+    // ⑤ 主循环：事件进账本，规则出指令。
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut no_progress_rounds = 0u32;
@@ -409,81 +428,59 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     let mut revive_attempts = 0u32;
     loop {
         tokio::select! {
-            msg = dead_rx.recv() => {
-                if let Some(Msg::Dead(id, err)) = msg {
-                    let c = &chans[id as usize];
-                    let (p, e, src, label) = (
-                        c.pos.load(Ordering::Relaxed),
-                        c.end.load(Ordering::Relaxed),
-                        c.src,
-                        c.label.clone(),
-                    );
-                    chans[id as usize].dead = true;
-                    sources[src].fail_count += 1;
-                    if p < e {
-                        rt.queue.lock().unwrap().push_back(Span { start: p, end: e });
+            ev = ev_rx.recv() => {
+                match ev {
+                    Some(e) => {
+                        apply_event(&mut ledger, &mut chans, &mut sources, e, log);
+                        // 事件驱动派发：有通道空手且有无主块 → 立刻按公式派（不等 tick）。
+                        dispatch_idle(
+                            &mut ledger, &mut chans, &mut sources, &ev_tx, grace, max_chans, log,
+                        );
+                        if ledger.is_complete() {
+                            break;
+                        }
                     }
-                    (log)(&format!("[下载器] {label} 通道退出: {err}"));
+                    None => {
+                        // 全部 worker 退出且事件流关闭：完成或全灭，交 tick 分支处理。
+                    }
                 }
             }
             _ = ticker.tick() => {
-                // 采样（队列锁内读，防中途 pop 造成 R 失真）+ UI。
-                let (r, per, busy) = {
-                    let q = rt.queue.lock().unwrap();
-                    let q_bytes: u64 = q.iter().map(|s| s.len()).sum();
-                    let mut inflight = 0u64;
-                    let mut per = Vec::with_capacity(chans.len());
-                    let mut busy = Vec::with_capacity(chans.len());
-                    for c in chans.iter() {
-                        let remain = c.live_remain();
-                        inflight += remain;
-                        per.push((c.sent.load(Ordering::Relaxed), !c.dead));
-                        busy.push(!c.dead && remain > 0);
-                    }
-                    (q_bytes + inflight, per, busy)
-                };
-                // EWMA 快反应速度。计量用 span 内进度 got（换段清零、段内单调）：
-                // 同段取差值；换段则新段的 got 全记本 tick——那些字节此前从未被
-                // 计入，总量因此恒精确，pos 的段间跳变不再污染速度。
-                let mut total_speed = 0u64;
+                // 结算本 tick：窗口入列、速率、冻结计数。
                 for (i, c) in chans.iter_mut().enumerate() {
-                    let g_now = c.span_got.load(Ordering::Relaxed);
-                    let ss = c.span_start.load(Ordering::Relaxed);
-                    let dbytes = if ss == c.last_span {
-                        g_now.saturating_sub(c.last_got)
-                    } else {
-                        g_now
-                    };
-                    c.last_span = ss;
-                    c.last_got = g_now;
-                    if !busy[i] {
-                        c.ewma = 0.0;
-                        c.stall_ticks = 0;
-                        continue;
+                    let out = c.tick_out;
+                    c.win.push_back(out);
+                    while c.win.len() > WINDOW_TICKS {
+                        c.win.pop_front();
                     }
-                    if dbytes == 0 {
-                        c.stall_ticks += 1;
+                    c.tick_out = 0;
+                    let busy = ledger.holder_span(i as u32).is_some();
+                    if busy && out == 0 {
+                        c.stall += 1;
                     } else {
-                        c.stall_ticks = 0;
+                        c.stall = 0;
                     }
-                    c.ewma = c.ewma * 0.7 + (dbytes as f64 * 2.0) * 0.3;
-                    total_speed += c.ewma as u64;
                 }
-                let done = total.saturating_sub(r);
+                let done = ledger.done();
+                let total_speed: u64 = chans
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, c)| !c.dead && ledger.holder_span(*i as u32).is_some())
+                    .map(|(_, c)| c.rate() as u64)
+                    .sum();
                 set_status(|s| {
                     s.done = done;
                     s.percent = if s.total > 0 { done as f64 / s.total as f64 * 100.0 } else { 0.0 };
                     s.speed = total_speed;
                     for (i, ci) in s.channels.iter_mut().enumerate() {
-                        if let Some(&(d, alive)) = per.get(i) {
-                            ci.done = d;
-                            ci.alive = alive;
+                        if let Some(c) = chans.get(i) {
+                            ci.done = c.written;
+                            ci.alive = !c.dead;
                         }
                     }
                 });
-                // 完成：队列空且全部段流到终点。
-                if r == 0 {
-                    rt.all_done.store(true, Ordering::SeqCst);
+                // 完成：账本清零。
+                if ledger.is_complete() {
                     break;
                 }
                 // 长时间零进展：全卡死就判失败，不无限空转。
@@ -503,40 +500,49 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     }
                 }
                 (log)(&format!(
-                    "[下载器] {done}/{total}B, {total_speed}B/s, 活通道 {}, 剩余 {r}B",
-                    per.iter().filter(|(_, a)| *a).count()
+                    "[下载器] {done}/{total}B, {total_speed}B/s, 活通道 {}, 剩余 {}B",
+                    chans.iter().filter(|c| !c.dead).count(),
+                    ledger.remaining()
                 ));
-                // 规则① 修正：水位填充切尾（不增减通道）。
-                rebalance(&rt, &mut chans, &mut sources, r, max_chans, log);
-                // 规则①b 冻结段回收：忙通道连续 STALL_CUT_TICKS 零进度（本段已有
-                // 产出，连接已废）→ 整段剩余割掉定向交接，健康通道接管，不等持有者死。
+                let r = ledger.remaining();
+                // 规则① 修正：水位填充切尾（不增减通道），尾巴走派发公式。
+                rebalance(
+                    &mut ledger, &mut chans, &mut sources, &ev_tx, grace, r, max_chans, log,
+                );
+                // 规则①b 冻结回收：忙通道连续 STALL_CUT_TICKS 零产出（本段已有
+                // 产出，连接已废）→ 整段剩余交回派发，健康通道接管，不等持有者死。
                 {
-                    let frozen: Vec<(usize, Span)> = chans
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| !c.dead && c.stall_ticks >= STALL_CUT_TICKS)
-                        .filter_map(|(i, c)| {
-                            let p = c.pos.load(Ordering::Relaxed);
-                            let e = c.end.load(Ordering::Relaxed);
-                            (e > p && c.span_got.load(Ordering::Relaxed) > 0)
-                                .then_some((i, Span { start: p, end: e }))
-                        })
-                        .collect();
+                    let mut frozen: Vec<(u32, Tail)> = Vec::new();
+                    for (i, c) in chans.iter().enumerate() {
+                        if c.dead || c.stall < STALL_CUT_TICKS {
+                            continue;
+                        }
+                        let Some((_s, e, cur)) = ledger.holder_span(i as u32) else {
+                            continue;
+                        };
+                        if e > cur && cur > _s {
+                            let tail = ledger.shrink(i as u32, cur);
+                            frozen.push((i as u32, tail));
+                        }
+                    }
                     if !frozen.is_empty() {
-                        for (i, span) in &frozen {
-                            let c = &mut chans[*i];
-                            c.end.store(span.start, Ordering::Relaxed);
-                            c.stall_ticks = 0;
-                            dispatch_span(&rt, &mut chans, &mut sources, *span, max_chans, log);
+                        for (id, tail) in &frozen {
+                            dispatch_tail(
+                                &mut ledger, &mut chans, &mut sources, *tail, &ev_tx,
+                                grace, max_chans, log,
+                            );
+                            chans[*id as usize].stall = 0;
                         }
                         (log)(&format!(
-                            "[下载器] 冻结回收: {} 段零进度割回队列",
+                            "[下载器] 冻结回收: {} 段零产出交回派发",
                             frozen.len()
                         ));
                     }
                 }
                 // 规则② 扩容：live < K → 每忙通道切一半产活，逐块派发公式。
-                expand(&rt, &mut chans, &mut sources, max_chans, log);
+                expand(
+                    &mut ledger, &mut chans, &mut sources, &ev_tx, grace, max_chans, log,
+                );
                 // 规则③ 全灭兜底：还有活但一条活通道都没有，计次重开，超限失败。
                 if !chans.iter().any(|c| !c.dead) {
                     revive_attempts += 1;
@@ -544,7 +550,9 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                         abort_all(&mut chans);
                         return Err("所有通道都建不起来，下载失败".to_string());
                     }
-                    expand(&rt, &mut chans, &mut sources, max_chans, log);
+                    expand(
+                        &mut ledger, &mut chans, &mut sources, &ev_tx, grace, max_chans, log,
+                    );
                 } else {
                     revive_attempts = 0;
                 }
@@ -552,7 +560,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         }
     }
 
-    // ⑥ 收尾：R==0 时没有在写的字节，worker 会自行退出，这里兜底掐一遍再合并。
+    // ⑥ 收尾：账本清零即无在写字节，worker 自会停，兜底掐一遍再合并。
     abort_all(&mut chans);
     let written = cache::merge(&full_path)?;
     if written != total {
@@ -571,112 +579,94 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     Ok(())
 }
 
-/// 长时间零进展判失败（120 轮 × 0.5s = 60s）。
-const NO_PROGRESS_ROUNDS: u32 = 120;
-
-/// 掐掉所有 worker（下载结束/失败时；worker 平时自己退，这里是兜底）。
-fn abort_all(chans: &mut [Chan]) {
-    for c in chans.iter_mut() {
-        if let Some(h) = c.handle.take() {
-            h.abort();
+/// 事件进账本 + 通道侧统计。
+fn apply_event(
+    ledger: &mut Ledger,
+    chans: &mut [Chan],
+    sources: &mut [Source],
+    ev: Ev,
+    log: &LogFn,
+) {
+    match ev {
+        Ev::Written(id, n) => {
+            ledger.written(id, n);
+            if let Some(c) = chans.get_mut(id as usize) {
+                c.written += n;
+                c.tick_out += n;
+            }
+        }
+        Ev::SpanDone(id) => {
+            ledger.complete_span(id);
+        }
+        Ev::SpanGone(id, why) => {
+            ledger.release(id);
+            if let Some(c) = chans.get(id as usize) {
+                sources[c.src].fail_count += 1;
+                (log)(&format!("[下载器] {} 弃段: {why}", c.label));
+            }
+        }
+        Ev::ChanGone(id, why) => {
+            ledger.release(id);
+            if let Some(c) = chans.get_mut(id as usize) {
+                c.dead = true;
+                sources[c.src].fail_count += 1;
+                (log)(&format!("[下载器] {} 通道退出: {why}", c.label));
+            }
         }
     }
 }
 
-/// 规则① 修正：水位填充切尾。理想剩余 Rᵢ* = R·vᵢ/Σv，超 Rᵢ*×1.3 的通道把
-/// end 下调到 pos+Rᵢ*，尾巴入队（空闲通道领，或触发扩容）。不增减通道。
-/// 派发一块活：所有空闲通道 + 所有未建立通道(live<K、fail 未超限)一起比 ect，
-/// 最小者胜；未建立的赢了就当场建通道接这块。无速度样本的候选不参选，
-/// 全无样本 → 块入队等下一轮(有样本后再派)。
-fn dispatch_span(
-    rt: &Rt,
+/// 事件驱动派发：有空闲通道且有无主块 → 按公式派（不等 tick）。
+fn dispatch_idle(
+    ledger: &mut Ledger,
     chans: &mut Vec<Chan>,
     sources: &mut [Source],
-    span: Span,
+    ev_tx: &mpsc::Sender<Ev>,
+    grace: Duration,
     k: usize,
     log: &LogFn,
-) -> bool {
-    let piece = span.len();
-    // 空闲通道候选：活着、段间(pos == end)。
-    let idle: Vec<(u32, f64, u64)> = chans
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| {
-            !c.dead && c.end.load(Ordering::Relaxed) == c.pos.load(Ordering::Relaxed)
-        })
-        .map(|(i, c)| {
-            let ramp = sources[c.src].ramp_ms;
-            (i as u32, c.ewma, ramp)
-        })
-        .collect();
-    // 未建立通道候选：每源一条(live<K 时才有)。
-    let live = chans.iter().filter(|c| !c.dead).count();
-    let build: Vec<(usize, f64, u64, u64)> = if live < k {
-        sources
-            .iter()
-            .enumerate()
-            .filter(|(_si, s)| s.fail_count < SOURCE_FAIL_CAP)
-            .map(|(si, s)| {
-                let same: Vec<f64> = chans
-                    .iter()
-                    .filter(|c| c.src == si && !c.dead && c.ewma > 0.0)
-                    .map(|c| c.ewma)
-                    .collect();
-                let v = if same.is_empty() {
-                    0.0
-                } else {
-                    same.iter().sum::<f64>() / same.len() as f64
-                };
-                (si, v, s.ramp_ms, s.dial_ms)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    match plan_dispatch(piece, &idle, &build) {
-        Some(Assignee::Chan(id)) => {
-            let c = &mut chans[id as usize];
-            c.mail.lock().unwrap().replace(span);
-            c.span_start.store(span.start, Ordering::Relaxed);
-            c.pos.store(span.start, Ordering::Relaxed);
-            c.end.store(span.end, Ordering::Relaxed);
-            c.span_got.store(0, Ordering::Relaxed);
-            c.stall_ticks = 0;
-            true
-        }
-        Some(Assignee::Build(si)) => {
-            let id = spawn_chan(chans, sources, si, rt, log);
-            chans[id as usize]
-                .mail
-                .lock()
-                .unwrap()
-                .replace(span);
-            true
-        }
-        None => {
-            rt.queue.lock().unwrap().push_back(span);
-            false
+) {
+    while let Some((start, end, _cursor)) = ledger.largest_unowned() {
+        if !dispatch_tail(
+            ledger,
+            chans,
+            sources,
+            Tail { start, end },
+            ev_tx,
+            grace,
+            k,
+            log,
+        ) {
+            break;
         }
     }
 }
 
+/// 规则① 修正：水位填充切尾（不增减通道），尾巴走派发公式。
+#[allow(clippy::too_many_arguments)]
 fn rebalance(
-    rt: &Rt,
+    ledger: &mut Ledger,
     chans: &mut Vec<Chan>,
     sources: &mut [Source],
+    ev_tx: &mpsc::Sender<Ev>,
+    grace: Duration,
     total_remaining: u64,
     k: usize,
     log: &LogFn,
 ) {
-    let cands: Vec<ChanView> = chans
+    let cands: Vec<schedule::ChanView> = chans
         .iter()
         .enumerate()
-        .filter(|(_, c)| !c.dead && c.ewma > 0.0)
-        .map(|(i, c)| ChanView {
-            id: i as u32,
-            ewma: c.ewma,
-            pos: c.pos.load(Ordering::Relaxed),
-            end: c.end.load(Ordering::Relaxed),
+                        .filter(|(_i, c)| !c.dead && c.rate() > 0.0)
+        .filter_map(|(i, c)| {
+            let (start, end, cursor) = ledger.holder_span(i as u32)?;
+            let _ = start;
+            Some(schedule::ChanView {
+                id: i as u32,
+                speed: c.rate(),
+                remain: end - cursor,
+                pos: cursor,
+            })
         })
         .collect();
     let cuts = plan_cuts(&cands, total_remaining);
@@ -685,11 +675,12 @@ fn rebalance(
     }
     let mut n = 0usize;
     for (id, cut) in cuts {
-        let c = &chans[id as usize];
-        let old = c.end.load(Ordering::Relaxed);
-        if cut < old {
-            c.end.store(cut, Ordering::Relaxed);
-            dispatch_span(rt, chans, sources, Span { start: cut, end: old }, k, log);
+        let tail = ledger.shrink(id, cut);
+        if tail.len() > 0 {
+            if let Some(c) = chans.get_mut(id as usize) {
+                let _ = c.cmd_tx.try_send(Cmd::Shrink { to: cut });
+            }
+            dispatch_tail(ledger, chans, sources, tail, ev_tx, grace, k, log);
             n += 1;
         }
     }
@@ -698,114 +689,188 @@ fn rebalance(
     }
 }
 
-/// 规则② 扩容：live < K 时，把每条忙通道剩余切一半（≥2×MIN_KEEP 才切，
-/// 不足的不切防碎片）产生活，连同队列现有块逐块走派发公式（所有空闲 +
-/// 所有未建立一起比 ect，未建立赢就建），直到 K 满或无活/无候选。
+/// 规则② 扩容：live < K → 每忙通道剩余 ≥ 2×MIN_KEEP 的各切一半产活，
+/// 逐块走派发公式（所有空闲 + 所有未建立一起比 ect，未建立赢就建）。
 fn expand(
-    rt: &Rt,
+    ledger: &mut Ledger,
     chans: &mut Vec<Chan>,
     sources: &mut [Source],
+    ev_tx: &mpsc::Sender<Ev>,
+    grace: Duration,
     k: usize,
     log: &LogFn,
 ) {
     let live = chans.iter().filter(|c| !c.dead).count();
     if live >= k {
-        return; // 通道已满：切尾只会打转，队列里的块由完工通道自取。
+        return;
     }
     let mut spawns = 0usize;
-    // 产活：每条剩余 ≥ 2×MIN_KEEP 的忙通道各切一半（切完剩余减半，下轮
-    // 还能再切，几何递减到门槛为止）。
     {
-        let mut q = rt.queue.lock().unwrap();
-        for c in chans.iter() {
-            if c.dead {
+        let mut produced: Vec<Tail> = Vec::new();
+        for i in 0..chans.len() {
+            if chans[i].dead {
                 continue;
             }
-            let remain = c.live_remain();
+            let Some((_start, end, cursor)) = ledger.holder_span(i as u32) else {
+                continue;
+            };
+            let remain = end - cursor;
             if remain < schedule::MIN_KEEP * 2 {
                 continue;
             }
-            let pos = c.pos.load(Ordering::Relaxed);
-            let mid = pos + remain / 2;
-            let old = c.end.load(Ordering::Relaxed);
-            if mid > pos && mid < old {
-                c.end.store(mid, Ordering::Relaxed);
-                q.push_back(Span { start: mid, end: old });
+            let mid = cursor + remain / 2;
+            let tail = ledger.shrink(i as u32, mid);
+            if tail.len() > 0 {
+                if let Some(c) = chans.get_mut(i) {
+                    let _ = c.cmd_tx.try_send(Cmd::Shrink { to: mid });
+                }
+                produced.push(tail);
+            }
+        }
+        // 逐块派发（大块优先）。
+        produced.sort_by_key(|t| std::cmp::Reverse(t.len()));
+        for tail in produced {
+            if dispatch_tail(ledger, chans, sources, tail, ev_tx, grace, k, log) {
+                spawns += 1;
             }
         }
     }
-    // 逐块派发：所有空闲 + 所有未建立一起比 ect，未建立赢就建。
-    loop {
-        let span = {
-            let mut q = rt.queue.lock().unwrap();
-            q.pop_front()
-        };
-        let Some(span) = span else { break };
-        if !dispatch_span(rt, chans, sources, span, k, log) {
-            break; // 全无样本：块已放回队列，等下一轮有样本再派。
-        }
-        spawns += 1;
-    }
     if spawns > 0 {
         let live = chans.iter().filter(|c| !c.dead).count();
-        (log)(&format!("[下载器] 扩容: 派 {spawns} 块 → {live} 条 (K={k})"));
+        (log)(&format!("[下载器] 扩容: +{spawns} → {live} 条 (K={k})"));
+    }
+}
+
+/// 派发一块尾巴：先插回账本为无主段（账本外无栖息地），再所有空闲通道 +
+/// 所有未建立通道一起比 ect，最小者胜；未建立的赢了就当场建。
+/// 无候选（全无样本）→ 尾巴留在账本，等下轮有样本再派。
+/// （chans 传 Vec：要往里 spawn。）
+#[allow(clippy::too_many_arguments, clippy::ptr_arg)]
+fn dispatch_tail(
+    ledger: &mut Ledger,
+    chans: &mut Vec<Chan>,
+    sources: &mut [Source],
+    tail: Tail,
+    ev_tx: &mpsc::Sender<Ev>,
+    grace: Duration,
+    k: usize,
+    log: &LogFn,
+) -> bool {
+    if tail.len() == 0 {
+        return true;
+    }
+    ledger.insert_unowned(tail.start, tail.end);
+    let (start, end, cursor) = ledger
+        .spans()
+        .iter()
+        .find(|s| s.start == tail.start)
+        .map(|s| (s.start, s.end, s.cursor))
+        .unwrap_or((tail.start, tail.end, tail.start));
+    let piece = end - cursor;
+    // 空闲通道候选：活着、账本里无持有段、有速度样本。
+    let idle: Vec<(u32, f64, u64)> = chans
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| c.is_idle(ledger, *i as u32) && c.rate() > 0.0)
+        .map(|(i, c)| (i as u32, c.rate(), sources[c.src].ramp_ms))
+        .collect();
+    // 未建立通道候选：live<K 且 fail 未超限的源；估速 = 该源边际容量。
+    let live = chans.iter().filter(|c| !c.dead).count();
+    let build: Vec<(usize, f64, u64, u64)> = if live < k {
+        sources
+            .iter()
+            .enumerate()
+            .filter(|(_si, s)| s.fail_count < SOURCE_FAIL_CAP)
+            .map(|(si, s)| {
+                let total_out: f64 = chans
+                    .iter()
+                    .filter(|c| c.src == si && !c.dead)
+                    .map(|c| c.rate())
+                    .sum();
+                let live_s = chans
+                    .iter()
+                    .filter(|c| c.src == si && !c.dead)
+                    .count();
+                // 边际容量：源总产出 ÷ (现有通道+1)——同源每加一条，
+                // 分到的是被摊薄的人均，不是又一份满速。
+                (si, total_out / (live_s + 1) as f64, s.ramp_ms, s.dial_ms)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    match plan_dispatch(piece, &idle, &build) {
+        Some(Assignee::Chan(id)) => {
+            if ledger.assign(start, id) {
+                if let Some(c) = chans.get_mut(id as usize) {
+                    let _ = c.cmd_tx.try_send(Cmd::Download { from: cursor, to: end });
+                }
+                true
+            } else {
+                false
+            }
+        }
+        Some(Assignee::Build(si)) => {
+            let id = spawn_chan(chans, sources, si, ev_tx, grace, log);
+            if ledger.assign(start, id) {
+                if let Some(c) = chans.get_mut(id as usize) {
+                    let _ = c.cmd_tx.try_send(Cmd::Download { from: cursor, to: end });
+                }
+                true
+            } else {
+                false
+            }
+        }
+        None => false,
     }
 }
 
 /// 新建一条通道：挂在指定来源下，用该来源的记忆 IP。
+/// （chans 传 Vec：要往里推。）
+#[allow(clippy::ptr_arg)]
 fn spawn_chan(
     chans: &mut Vec<Chan>,
     sources: &[Source],
     src: usize,
-    rt: &Rt,
+    ev_tx: &mpsc::Sender<Ev>,
+    grace: Duration,
     log: &LogFn,
 ) -> u32 {
     let s = &sources[src];
     let id = chans.len() as u32;
-    let sent = Arc::new(AtomicU64::new(0));
-    let pos = Arc::new(AtomicU64::new(0));
-    let end = Arc::new(AtomicU64::new(0));
-    let span_start = Arc::new(AtomicU64::new(0));
-    let span_got = Arc::new(AtomicU64::new(0));
-    let mail = Arc::new(Mutex::new(None));
-    let io = WorkerIo {
-        queue: rt.queue.clone(),
-        all_done: rt.all_done.clone(),
-        dead: rt.dead.clone(),
-        sent: sent.clone(),
-        pos: pos.clone(),
-        end: end.clone(),
-        span_start: span_start.clone(),
-        span_got: span_got.clone(),
-        mail: mail.clone(),
-        log: log.clone(),
-    };
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>(8);
     let handle = tokio::spawn(worker(
         id,
         s.dial_host.clone(),
         s.url.clone(),
         s.ip.clone(),
-        rt.grace,
-        io,
+        grace,
+        cmd_rx,
+        ev_tx.clone(),
+        log.clone(),
     ));
     chans.push(Chan {
         src,
         label: s.label.clone(),
-        sent,
-        pos,
-        end,
-        span_start,
-        span_got,
-        mail,
-        ewma: 0.0,
-        last_got: 0,
-        last_span: 0,
-        stall_ticks: 0,
+        cmd_tx,
         dead: false,
+        written: 0,
+        win: VecDeque::new(),
+        tick_out: 0,
+        stall: 0,
         handle: Some(handle),
     });
     (log)(&format!("[下载器] 新建通道 {} (ip {})", s.label, s.ip));
     id
+}
+
+/// 掐掉所有 worker（下载结束/失败时；worker 平时自己停，这里是兜底）。
+fn abort_all(chans: &mut [Chan]) {
+    for c in chans.iter_mut() {
+        if let Some(h) = c.handle.take() {
+            h.abort();
+        }
+    }
 }
 
 /// 建连：表内按记忆 IP 直拨，表外走系统 DNS。
@@ -836,91 +901,47 @@ fn range_req(
         .map_err(|e| format!("请求构造失败: {e}"))
 }
 
-/// worker 依赖的一束共享句柄。
-struct WorkerIo {
-    queue: Arc<Mutex<VecDeque<Span>>>,
-    all_done: Arc<AtomicBool>,
-    dead: mpsc::Sender<Msg>,
-    sent: Arc<AtomicU64>,
-    pos: Arc<AtomicU64>,
-    end: Arc<AtomicU64>,
-    span_start: Arc<AtomicU64>,
-    span_got: Arc<AtomicU64>,
-    mail: Arc<Mutex<Option<Span>>>,
-    log: LogFn,
-}
-
-/// 一条常驻通道：领段 → Range 下载 → 流到 end 自停 → 再领/待命。
-/// 断点 = part 文件长度；静默超线自己重连（保段，从 pos 续传）；
-/// 本段迟迟无首字节（僵尸）弃段报死，段余量由主循环入队。
+/// 一条常驻通道：收指令 → Range 下载 → 事件上报。无调度状态，无影子。
+#[allow(clippy::too_many_arguments)]
 async fn worker(
     id: u32,
     dial_host: String,
     url: String,
     ip: String,
     grace: Duration,
-    io: WorkerIo,
+    mut cmd_rx: mpsc::Receiver<Cmd>,
+    ev: mpsc::Sender<Ev>,
+    log: LogFn,
 ) {
-    let WorkerIo {
-        queue,
-        all_done,
-        dead,
-        sent,
-        pos: pos_a,
-        end: end_a,
-        span_start: span_start_a,
-        span_got: span_got_a,
-        mail,
-        log,
-    } = io;
     let mut conn: Option<H1Channel> = None;
     let mut failures = 0u32;
     'outer: loop {
-        // 领段：定向信箱优先（修正/扩容指名投递），没有才走队列。
-        // 队列路径在锁内顺带查完工旗 + 立刻登记 pos/end，防主循环把 R 看成 0。
-        let span = match mail.lock().unwrap().take() {
-            Some(s) => Some(s),
-            None => {
-                let mut q = queue.lock().unwrap();
-                if all_done.load(Ordering::SeqCst) {
-                    return;
-                }
-                let s = q.pop_front();
-                if let Some(s) = s {
-                    pos_a.store(s.start, Ordering::Relaxed);
-                    end_a.store(s.end, Ordering::Relaxed);
-                    span_start_a.store(s.start, Ordering::Relaxed);
-                    span_got_a.store(0, Ordering::Relaxed);
-                }
-                s
-            }
+        // 等指令。通道被 abort → recv 错误 → 退出。
+        let Some(Cmd::Download { from, to }) = cmd_rx.recv().await else {
+            return;
         };
-        let Some(span) = span else {
-            tokio::time::sleep(IDLE_LOOK).await;
-            continue;
-        };
-        // 断点 = part 文件长度。
-        let (mut file, have) = match cache::open_part_append(span.start) {
+        let (mut file, have) = match cache::open_part_append(from) {
             Ok(v) => v,
             Err(e) => {
-                let _ = dead.send(Msg::Dead(id, e)).await;
+                let _ = ev.send(Ev::ChanGone(id, e)).await;
                 return;
             }
         };
-        let mut pos = span.start + have;
-        if pos >= span.end {
+        let mut pos = from + have;
+        if pos >= to {
+            let _ = ev.send(Ev::SpanDone(id)).await;
             continue;
         }
-        pos_a.store(pos, Ordering::Relaxed);
+        let mut batch: u64 = 0;
         let mut got = 0u64;
         let mut last_byte = Instant::now();
-        let span_t0 = Instant::now();
         let mut reconnects = 0u32;
-        // 段内（重）请求循环：静默重连/切尾回到这里，从 pos 重新请求，段不变。
+        let span_t0 = Instant::now();
+        // 段内（重）请求循环：静默重连回到这里，从 pos 重新请求，段不变。
         'span: loop {
-            let end_now = end_a.load(Ordering::Relaxed);
-            if pos >= end_now {
-                continue 'outer; // 段完成（含被切到头），领下一段。
+            if pos >= to {
+                let _ = ev.send(Ev::SpanDone(id)).await;
+                continue 'outer;
             }
             if conn.is_none() {
                 match open_chan(&dial_host, &ip, &log).await {
@@ -928,7 +949,7 @@ async fn worker(
                     Err(e) => {
                         failures += 1;
                         if failures > MAX_FAILURES {
-                            let _ = dead.send(Msg::Dead(id, format!("建连失败: {e}"))).await;
+                            let _ = ev.send(Ev::ChanGone(id, format!("建连失败: {e}"))).await;
                             return;
                         }
                         tokio::time::sleep(RETRY_DELAY).await;
@@ -937,8 +958,8 @@ async fn worker(
                 }
             }
             let ch = conn.as_mut().unwrap();
-            let Ok(req) = range_req(&dial_host, &url, pos, end_now) else {
-                let _ = dead.send(Msg::Dead(id, "请求构造失败".to_string())).await;
+            let Ok(req) = range_req(&dial_host, &url, pos, to) else {
+                let _ = ev.send(Ev::ChanGone(id, "请求构造失败".to_string())).await;
                 return;
             };
             let resp = match ch.send(req, HEAD_BUDGET).await {
@@ -947,7 +968,7 @@ async fn worker(
                     conn = None;
                     failures += 1;
                     if failures > MAX_FAILURES {
-                        let _ = dead.send(Msg::Dead(id, format!("请求失败: {e}"))).await;
+                        let _ = ev.send(Ev::ChanGone(id, format!("请求失败: {e}"))).await;
                         return;
                     }
                     continue 'span;
@@ -955,68 +976,86 @@ async fn worker(
             };
             if resp.status() != http::StatusCode::PARTIAL_CONTENT {
                 let status = resp.status();
-                let _ = dead
-                    .send(Msg::Dead(id, format!("期望 206, 实得 {status}")))
-                    .await;
+                let _ = ev.send(Ev::SpanGone(id, format!("期望 206, 实得 {status}"))).await;
+                let _ = ev.send(Ev::ChanGone(id, format!("期望 206, 实得 {status}"))).await;
                 return;
             }
             let mut body = resp.into_body();
+            let mut end = to;
             'stream: loop {
                 tokio::select! {
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            Some(Cmd::Shrink { to: new_end }) => {
+                                end = new_end.min(end);
+                                if pos > end {
+                                    // 多写的帧尾截掉（账本侧已钳游标）。
+                                    let keep = end - from;
+                                    if file.set_len(keep).is_ok() {
+                                        let _ = file.seek(SeekFrom::Start(keep));
+                                    }
+                                    pos = end;
+                                    got = got.min(pos - from);
+                                }
+                                if pos >= end {
+                                    if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                    let _ = ev.send(Ev::SpanDone(id)).await;
+                                    continue 'outer;
+                                }
+                            }
+                            Some(Cmd::Download { .. }) => {}
+                            None => {
+                                if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                return;
+                            }
+                        }
+                    }
                     frame = body.frame() => {
                         match frame {
                             Some(Ok(f)) => {
                                 let Some(d) = f.data_ref() else { continue };
                                 if d.is_empty() { continue; }
-                                let end_now = end_a.load(Ordering::Relaxed);
-                                let room = end_now.saturating_sub(pos);
-                                if room == 0 {
-                                    continue 'span; // 段被切到头，完成。
-                                }
-                                let n = (d.len() as u64).min(room) as usize;
+                                let n = (d.len() as u64).min(end - pos) as usize;
                                 if let Err(e) = file.write_all(&d[..n]) {
-                                    let _ = dead.send(Msg::Dead(id, format!("写盘失败 {e}"))).await;
+                                    if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                    let _ = ev.send(Ev::SpanGone(id, format!("写盘失败 {e}"))).await;
+                                    let _ = ev.send(Ev::ChanGone(id, format!("写盘失败 {e}"))).await;
                                     return;
                                 }
                                 pos += n as u64;
                                 got += n as u64;
+                                batch += n as u64;
                                 last_byte = Instant::now();
                                 failures = 0;
-                                sent.fetch_add(n as u64, Ordering::Relaxed);
-                                // 切尾竞态修正：end 刚被下调越过本次已写位置 →
-                                // 截掉多写的帧尾，pos 收回到新 end（尾巴另有人写）。
-                                let e2 = end_a.load(Ordering::Relaxed);
-                                if pos > e2 {
-                                    got -= pos - e2; // 截掉的部分不计本段进度
-                                    let keep = e2.saturating_sub(span.start);
-                                    if file.set_len(keep).is_ok() {
-                                        let _ = file.seek(SeekFrom::Start(keep));
-                                    }
-                                    pos = e2;
+                                if batch >= REPORT_BYTES {
+                                    let _ = ev.send(Ev::Written(id, batch)).await;
+                                    batch = 0;
                                 }
-                                pos_a.store(pos, Ordering::Relaxed);
-                                span_got_a.store(got, Ordering::Relaxed);
-                                if pos >= e2 {
-                                    continue 'span; // 段完成。
+                                if pos >= end {
+                                    if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                    let _ = ev.send(Ev::SpanDone(id)).await;
+                                    continue 'outer;
                                 }
-                                // n < 帧长：尾巴刚被切走，多余帧字节丢弃，下帧 room==0。
                             }
                             Some(Err(e)) => {
                                 conn = None;
                                 failures += 1;
+                                if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                batch = 0;
                                 if failures > MAX_FAILURES {
-                                    let _ = dead.send(Msg::Dead(id, format!("流中断: {e}"))).await;
+                                    let _ = ev.send(Ev::SpanGone(id, format!("流中断: {e}"))).await;
+                                    let _ = ev.send(Ev::ChanGone(id, format!("流中断: {e}"))).await;
                                     return;
                                 }
-                                break 'stream; // 重请求。
+                                break 'stream;
                             }
                             None => {
                                 conn = None;
                                 failures += 1;
+                                if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                batch = 0;
                                 if failures > MAX_FAILURES {
-                                    let _ = dead
-                                        .send(Msg::Dead(id, "服务器提前关流".to_string()))
-                                        .await;
+                                    let _ = ev.send(Ev::ChanGone(id, "服务器提前关流".to_string())).await;
                                     return;
                                 }
                                 break 'stream;
@@ -1028,9 +1067,9 @@ async fn worker(
                         if got == 0 {
                             // 首字节前：宽限内等待；超宽限重连；重连两次仍零字节 → 僵尸。
                             if reconnects >= 2 && span_t0.elapsed().as_secs() >= ZOMBIE_SECS {
-                                let _ = dead
-                                    .send(Msg::Dead(id, "本段超时零字节, 判僵尸".to_string()))
-                                    .await;
+                                if batch > 0 { let _ = ev.send(Ev::Written(id, batch)).await; }
+                                let _ = ev.send(Ev::SpanGone(id, "本段超时零字节, 判僵尸".to_string())).await;
+                                let _ = ev.send(Ev::ChanGone(id, "本段超时零字节, 判僵尸".to_string())).await;
                                 return;
                             }
                             if silent >= grace {
