@@ -85,28 +85,45 @@ fn cuts_from_current_position_not_span_start() {
     assert_eq!(cuts, vec![(0, 15 * MB)]);
 }
 
-// ---- 扩容选源 ----------------------------------------------------------------------------------
+// ---- 扩容选源（比例公平 + 无样本轮转）----------------------------------------------------------
 
 #[test]
-fn pick_source_prefers_fast_and_cheap() {
-    // 块 10MB：源0 速度 10MB/s 建连 500ms → ect 1.5s；源1 速度 5MB/s 建连 0 → ect 2s。
-    // 快且便宜者胜。
-    let sources = vec![
-        SourceView { speed: 10.0 * MB as f64, dial_ms: 500, ramp_ms: 0, usable: true },
-        SourceView { speed: 5.0 * MB as f64, dial_ms: 0, ramp_ms: 0, usable: true },
-    ];
-    assert_eq!(pick_source(&sources, 10 * MB), Some(0));
-    // 建连太贵盖过速度优势：块只有 1MB 时源0 ect 0.6s vs 源1 0.2s。
-    assert_eq!(pick_source(&sources, MB), Some(1));
-    // fail 超限的源不参选。
-    let dead_first = vec![
-        SourceView { speed: 100.0, dial_ms: 0, ramp_ms: 0, usable: false },
-        SourceView { speed: 1.0, dial_ms: 0, ramp_ms: 0, usable: true },
-    ];
-    assert_eq!(pick_source(&dead_first, MB), Some(1));
+fn pick_source_is_proportionally_fair() {
+    // 两源各 0 条通道：快源先得（10/1 > 5/1）。
+    let samples = vec![(10.0 * MB as f64, true), (5.0 * MB as f64, true)];
+    let live = vec![0u32, 0];
+    let mut rr = 0;
+    assert_eq!(pick_source(&samples, &live, &mut rr), Some(0));
+    // 快源已有 3 条、慢源 0 条：人均 2.5MB vs 5MB → 该轮到慢源。
+    let live = vec![3u32, 0];
+    assert_eq!(pick_source(&samples, &live, &mut rr), Some(1));
+    // 人均打平后继续轮替，不会赢家通吃。
+    let live = vec![3u32, 1];
+    assert_eq!(pick_source(&samples, &live, &mut rr), Some(0), "10/4=2.5 vs 5/2=2.5 取先者");
+    // 速度为 0 的源不参选（有样本时）。
+    let mixed = vec![(0.0, true), (5.0 * MB as f64, true)];
+    let live = vec![0u32, 2];
+    assert_eq!(pick_source(&mixed, &live, &mut rr), Some(1), "0/1=0 < 5/3");
+}
+
+#[test]
+fn pick_source_rotates_without_samples() {
+    // 无任何样本：轮转分散下注，不按建连成本赢家通吃。
+    let samples = vec![(0.0, true), (0.0, true), (0.0, true)];
+    let live = vec![0u32, 0, 0];
+    let mut rr = 0;
+    assert_eq!(pick_source(&samples, &live, &mut rr), Some(0));
+    assert_eq!(pick_source(&samples, &live, &mut rr), Some(1));
+    assert_eq!(pick_source(&samples, &live, &mut rr), Some(2));
+    assert_eq!(pick_source(&samples, &live, &mut rr), Some(0), "轮转回绕");
+    // 不可用的源跳过。
+    let skip = vec![(0.0, false), (0.0, true)];
+    let live = vec![0u32, 0];
+    assert_eq!(pick_source(&skip, &live, &mut rr), Some(1));
     // 全不可用 → None。
-    let none = vec![SourceView { speed: 1.0, dial_ms: 0, ramp_ms: 0, usable: false }];
-    assert_eq!(pick_source(&none, MB), None);
+    let none = vec![(0.0, false)];
+    let live = vec![0u32];
+    assert_eq!(pick_source(&none, &live, &mut rr), None);
 }
 
 #[test]

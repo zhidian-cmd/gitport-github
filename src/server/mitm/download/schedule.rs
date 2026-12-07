@@ -9,8 +9,6 @@
 pub const HYSTERESIS: f64 = 1.3;
 /// 最小保留：理想份额低于此不切（切出的尾巴不值一个新请求+RTT）。
 pub const MIN_KEEP: u64 = 256 * 1024;
-/// 扩容切半的下限：剩余不足两倍 MIN_KEEP 的段不再切。
-pub const MIN_SPAN: u64 = 256 * 1024;
 
 /// 一段连续区间 [start, end)，队列交接单位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,28 +77,36 @@ pub fn plan_cuts(cands: &[ChanView], total_remaining: u64) -> Vec<(u32, u64)> {
         .collect()
 }
 
-/// 扩容选源：块长/该源估速 + 建连爬坡成本，最小者胜；不可用的源不参选。
-pub struct SourceView {
-    /// 该源估速（活通道 ewma 均速，无则全局均速，再无则 1）。
-    pub speed: f64,
-    pub dial_ms: u64,
-    pub ramp_ms: u64,
-    /// fail_count 未超限。
-    pub usable: bool,
-}
-
-pub fn pick_source(sources: &[SourceView], piece: u64) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
-    for (i, s) in sources.iter().enumerate() {
-        if !s.usable {
-            continue;
+/// 扩容选源：比例公平——给「估速/(现有通道+1)」最大的源加下一条，加完后
+/// 各源人均速度最均匀（快源多得但不通吃）。估速全 0（还没有任何样本）时
+/// 按传入顺序轮转分散下注，不用假速度。返回新通道挂在哪个源。
+/// `sources`: (估速=该源活通道 ewma 均速, 可用)；`live`: 各源当前活通道数；
+/// `rr`: 轮转游标（无样本路径用，调用方持有）。
+pub fn pick_source(sources: &[(f64, bool)], live: &[u32], rr: &mut usize) -> Option<usize> {
+    let have_sample = sources.iter().any(|(v, usable)| *usable && *v > 0.0);
+    if have_sample {
+        let mut best: Option<(usize, f64)> = None;
+        for (i, ((v, usable), &l)) in sources.iter().zip(live).enumerate() {
+            if !usable {
+                continue;
+            }
+            let fair = v / (l as f64 + 1.0);
+            if best.map(|(_, b)| fair > b).unwrap_or(true) {
+                best = Some((i, fair));
+            }
         }
-        let ect = piece as f64 / s.speed.max(1.0) + (s.dial_ms + s.ramp_ms) as f64 / 1000.0;
-        if best.map(|(_, b)| ect < b).unwrap_or(true) {
-            best = Some((i, ect));
+        best.filter(|(_, fair)| *fair > 0.0).map(|(i, _)| i)
+    } else {
+        let n = sources.len();
+        for step in 0..n {
+            let i = (rr.wrapping_add(step)) % n;
+            if sources[i].1 {
+                *rr = (i + 1) % n.max(1);
+                return Some(i);
+            }
         }
+        None
     }
-    best.map(|(i, _)| i)
 }
 
 #[cfg(test)]

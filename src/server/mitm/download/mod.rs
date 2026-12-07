@@ -15,7 +15,7 @@ use crate::robot::h1_channel::{self, H1Channel};
 use crate::server::upstream::BROWSER_UA;
 use crate::util::LogFn;
 use http_body_util::BodyExt;
-use schedule::{plan_cuts, pick_source, deal_spans, ChanView, SourceView, Span};
+use schedule::{plan_cuts, pick_source, deal_spans, ChanView, Span};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{Seek, SeekFrom, Write};
@@ -44,6 +44,13 @@ const SOURCE_FAIL_CAP: u32 = 3;
 pub(crate) const MAX_K: usize = 32;
 /// 自动 K 的最小摊粒：每 64KB 最多一条通道（小文件不多开）。
 const INITIAL_PIECE: u64 = 64 * 1024;
+/// 冻结段回收：忙通道连续这么多 tick 零进度（约 3 秒，期间 worker 已自重连一次）
+/// 且本段已有产出 → 整段剩余割给队列，不再等持有者慢慢死。
+const STALL_CUT_TICKS: u32 = 6;
+/// 扩容只为不小于此的块开新通道（碎尾留给现有通道消化，不为一口碎肉开连接）。
+const EXPAND_MIN_PIECE: u64 = 1024 * 1024;
+/// 扩容切大段的下限：剩余不足两倍此值的段不再切。
+const EXPAND_MIN_CUT: u64 = 1024 * 1024;
 
 /// 单个通道的对外状态。
 #[derive(Clone, Serialize)]
@@ -219,8 +226,6 @@ struct Source {
     dial_host: String,
     url: String,
     ip: String,
-    dial_ms: u64,
-    ramp_ms: u64,
     /// 连续失败次数（超过上限不再给它加通道）。
     fail_count: u32,
 }
@@ -245,6 +250,8 @@ struct Chan {
     last_got: u64,
     /// 上次 tick 的段身份（起点）。
     last_span: u64,
+    /// 忙碌但连续零进度的 tick 数（冻结段回收判据）。
+    stall_ticks: u32,
     dead: bool,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -371,8 +378,6 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             dial_host: p.dial_host.clone(),
             url: p.url.clone(),
             ip: p.ip.clone(),
-            dial_ms: p.dial_ms,
-            ramp_ms: p.ramp_ms,
             fail_count: 0,
         })
         .collect();
@@ -400,6 +405,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     let mut no_progress_rounds = 0u32;
     let mut last_done = 0u64;
     let mut revive_attempts = 0u32;
+    // 无样本轮转游标（扩容选源用）。
+    let mut rr = 0usize;
     loop {
         tokio::select! {
             msg = dead_rx.recv() => {
@@ -451,7 +458,13 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     c.last_got = g_now;
                     if !busy[i] {
                         c.ewma = 0.0;
+                        c.stall_ticks = 0;
                         continue;
+                    }
+                    if dbytes == 0 {
+                        c.stall_ticks += 1;
+                    } else {
+                        c.stall_ticks = 0;
                     }
                     c.ewma = c.ewma * 0.7 + (dbytes as f64 * 2.0) * 0.3;
                     total_speed += c.ewma as u64;
@@ -495,8 +508,30 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                 ));
                 // 规则① 修正：水位填充切尾（不增减通道）。
                 rebalance(&rt.queue, &chans, r, log);
+                // 规则①b 冻结段回收：忙通道连续 STALL_CUT_TICKS 零进度（本段已有
+                // 产出，连接已废）→ 整段剩余割回队列，健康通道接管，不等持有者死。
+                {
+                    let mut q = rt.queue.lock().unwrap();
+                    let mut n = 0usize;
+                    for c in chans.iter_mut() {
+                        if c.dead || c.stall_ticks < STALL_CUT_TICKS {
+                            continue;
+                        }
+                        let p = c.pos.load(Ordering::Relaxed);
+                        let e = c.end.load(Ordering::Relaxed);
+                        if e > p && c.span_got.load(Ordering::Relaxed) > 0 {
+                            c.end.store(p, Ordering::Relaxed);
+                            q.push_back(Span { start: p, end: e });
+                            c.stall_ticks = 0;
+                            n += 1;
+                        }
+                    }
+                    if n > 0 {
+                        (log)(&format!("[下载器] 冻结回收: {n} 段零进度割回队列"));
+                    }
+                }
                 // 规则② 扩容：live < K 且有活可分 → 一次补满。
-                expand(&rt, &mut chans, &mut sources, max_chans, log);
+                expand(&rt, &mut chans, &mut sources, max_chans, &mut rr, log);
                 // 规则③ 全灭兜底：还有活但一条活通道都没有，计次重开，超限失败。
                 if !chans.iter().any(|c| !c.dead) {
                     revive_attempts += 1;
@@ -504,7 +539,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                         abort_all(&mut chans);
                         return Err("所有通道都建不起来，下载失败".to_string());
                     }
-                    expand(&rt, &mut chans, &mut sources, max_chans, log);
+                    expand(&rt, &mut chans, &mut sources, max_chans, &mut rr, log);
                 } else {
                     revive_attempts = 0;
                 }
@@ -582,8 +617,9 @@ fn rebalance(
     }
 }
 
-/// 规则② 扩容：live < K 且有活可分（队列非空，或最大段可切半）→ 一次补满。
-/// spawn 选源按「块长/估速 + 建连爬坡」最省的来。
+/// 规则② 扩容：live < K 且有配得上一条通道的活（≥EXPAND_MIN_PIECE 的队尾，
+/// 或可切出这么大半段的段）→ 一次补满。选源比例公平（估速/(现有+1) 最大者），
+/// 无样本时轮转分散，不用假速度、不赢家通吃。
 /// （chans 传 Vec 是因为 spawn_chan 要往里推；本函数自身只读。）
 #[allow(clippy::ptr_arg)]
 fn expand(
@@ -591,53 +627,57 @@ fn expand(
     chans: &mut Vec<Chan>,
     sources: &mut [Source],
     k: usize,
+    rr: &mut usize,
     log: &LogFn,
 ) {
-    // 全局估速：活通道 ewma 均速（无样本则 0，选源回退 1.0）。
-    let global = {
-        let n = chans.iter().filter(|c| !c.dead && c.ewma > 0.0).count();
-        if n > 0 {
-            chans.iter().filter(|c| !c.dead).map(|c| c.ewma).sum::<f64>() / n as f64
-        } else {
-            0.0
-        }
-    };
     let mut spawns = 0usize;
     loop {
         let live = chans.iter().filter(|c| !c.dead).count();
         if live >= k || spawns >= k {
             break;
         }
-        // 有活可分？
-        let piece = {
+        // 有配得上一条通道的活？
+        let has_work = {
             let mut q = rt.queue.lock().unwrap();
-            match q.front() {
-                Some(s) => Some(s.len()),
-                None => {
-                    // 队列空：切最大段一半喂新通道。
-                    let best = chans
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| !c.dead)
-                        .map(|(i, c)| (i, c.live_remain()))
-                        .filter(|(_, remain)| *remain >= schedule::MIN_SPAN * 2)
-                        .max_by_key(|(_, remain)| *remain);
-                    let Some((i, remain)) = best else { break; };
-                    let c = &chans[i];
-                    let pos = c.pos.load(Ordering::Relaxed);
-                    let mid = pos + remain / 2;
-                    let old = c.end.load(Ordering::Relaxed);
-                    if mid <= pos || mid >= old {
-                        break;
+            let qmax = q.iter().map(|s| s.len()).max().unwrap_or(0);
+            if qmax >= EXPAND_MIN_PIECE {
+                true
+            } else {
+                // 队列没有大块：切最大段的一半（段也要够大才值得切）。
+                let best = chans
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| !c.dead)
+                    .map(|(i, c)| (i, c.live_remain()))
+                    .filter(|(_, remain)| *remain >= EXPAND_MIN_CUT * 2)
+                    .max_by_key(|(_, remain)| *remain);
+                match best {
+                    None => false,
+                    Some((i, remain)) => {
+                        let c = &chans[i];
+                        let pos = c.pos.load(Ordering::Relaxed);
+                        let mid = pos + remain / 2;
+                        let old = c.end.load(Ordering::Relaxed);
+                        if mid <= pos || mid >= old {
+                            false
+                        } else {
+                            c.end.store(mid, Ordering::Relaxed);
+                            q.push_back(Span { start: mid, end: old });
+                            true
+                        }
                     }
-                    c.end.store(mid, Ordering::Relaxed);
-                    q.push_back(Span { start: mid, end: old });
-                    Some(old - mid)
                 }
             }
         };
-        let Some(piece) = piece else { break; };
-        let views: Vec<SourceView> = sources
+        if !has_work {
+            break;
+        }
+        // 各源：活通道数 + 估速（该源活通道 ewma 均速，无样本为 0）。
+        let mut live_n = vec![0u32; sources.len()];
+        for c in chans.iter().filter(|c| !c.dead) {
+            live_n[c.src] += 1;
+        }
+        let samples: Vec<(f64, bool)> = sources
             .iter()
             .enumerate()
             .map(|(si, s)| {
@@ -647,19 +687,14 @@ fn expand(
                     .map(|c| c.ewma)
                     .collect();
                 let speed = if same.is_empty() {
-                    if global > 0.0 { global } else { 1.0 }
+                    0.0
                 } else {
                     same.iter().sum::<f64>() / same.len() as f64
                 };
-                SourceView {
-                    speed,
-                    dial_ms: s.dial_ms,
-                    ramp_ms: s.ramp_ms,
-                    usable: s.fail_count < SOURCE_FAIL_CAP,
-                }
+                (speed, s.fail_count < SOURCE_FAIL_CAP)
             })
             .collect();
-        let Some(si) = pick_source(&views, piece) else { break; };
+        let Some(si) = pick_source(&samples, &live_n, rr) else { break; };
         spawn_chan(chans, sources, si, rt, log);
         spawns += 1;
     }
@@ -714,6 +749,7 @@ fn spawn_chan(
         ewma: 0.0,
         last_got: 0,
         last_span: 0,
+        stall_ticks: 0,
         dead: false,
         handle: Some(handle),
     });
