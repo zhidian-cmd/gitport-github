@@ -2,6 +2,7 @@
 //! 全部走 mod.rs 里抽出的纯函数，不依赖真实网络与 500ms 时钟。
 
 use super::*;
+use crate::server::mitm::download::ledger::Ledger;
 use std::time::Duration;
 
 #[test]
