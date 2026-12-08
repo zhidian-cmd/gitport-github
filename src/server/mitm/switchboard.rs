@@ -4,6 +4,7 @@ use super::super::upstream::{stream_on, ERR_BUDGET_TIMEOUT};
 use super::{
     gh_defuse, mitm_unavailable, page_cache, path_of, quiet, redirect_memo, shard_fetch, UpstreamInfo,
 };
+use crate::config;
 use crate::pool;
 use crate::util::LogFn;
 use bytes::Bytes;
@@ -47,6 +48,20 @@ pub(in crate::server::mitm) fn takes(host: &str, path_with_query: &str) -> bool 
     MEDIA_EXTS.iter().any(|e| lower.ends_with(e))
 }
 
+/// 转交资格：github 发布下载路径、发布资产两域、codeload 压缩包。
+fn dl_takes(host: &str, path: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    if matches!(
+        h.as_str(),
+        "release-assets.githubusercontent.com"
+            | "objects.githubusercontent.com"
+            | "codeload.github.com"
+    ) {
+        return true;
+    }
+    h == "github.com" && path.contains("/releases/download/")
+}
+
 /// 全路由分诊：Ok = (响应, 真路由名)，包装交调用方；Err = 最终应答。
 pub(super) async fn dispatch(
     log: &LogFn,
@@ -85,6 +100,38 @@ pub(super) async fn dispatch(
                 .unwrap();
             return Ok((resp, "302memo"));
         }
+    }
+    // 转交下载器：GET 且无 Range 的发布资产/仓库压缩包 → 孤岛下载器落盘。
+    // 忙碌/未配目录/启动失败 → 原路 get_direct；popup 开 302 去工作台下载页，关 204 静默。
+    if req.method() == Method::GET && !req.headers().contains_key("range") && dl_takes(host, path) {
+        let url = format!(
+            "https://{}{}",
+            host,
+            req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or(path)
+        );
+        let save_dir = crate::settings::download_path();
+        if !save_dir.is_empty()
+            && crate::server::mitm::download::start(url.clone(), save_dir, log.clone()).is_ok()
+        {
+            (log)(&format!("[下载器] 浏览器下载转交: {url}"));
+            let resp = if crate::settings::download_popup() {
+                hyper::Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(
+                        "location",
+                        format!("http://127.0.0.1:{}/#download", config::webui_port()),
+                    )
+                    .body(full_body(Bytes::new()))
+                    .unwrap()
+            } else {
+                hyper::Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(empty_body())
+                    .unwrap()
+            };
+            return Ok((resp, "dlhandoff"));
+        }
+        // 下载器忙/未配目录：继续走下面的直连，浏览器照常下载。
     }
     // 分片：GET 且无 Range 且（资产三域 / 媒体后缀）→ 分片拉取器。
     if req.method() == Method::GET

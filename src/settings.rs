@@ -25,6 +25,8 @@ struct SettingsState {
     download_threads: std::sync::atomic::AtomicU32,
     /// 上次使用的下载保存目录，UI 回填用。
     download_path: Mutex<String>,
+    /// 浏览器下载转交后是否弹出进度页（关=静默，文件照落保存目录）。
+    download_popup: std::sync::atomic::AtomicBool,
     win_rect: Mutex<[i32; 4]>,
     proxy_backup: Mutex<String>,
     // 最后写入的 PAC URL，用于区分自身残留。
@@ -91,6 +93,7 @@ fn state() -> &'static SettingsState {
         github_pac: std::sync::atomic::AtomicBool::new(false),
         download_threads: std::sync::atomic::AtomicU32::new(0),
         download_path: Mutex::new(String::new()),
+        download_popup: std::sync::atomic::AtomicBool::new(true),
         win_rect: Mutex::new([0; 4]),
         proxy_backup: Mutex::new(String::new()),
         last_pac: Mutex::new(String::new()),
@@ -150,9 +153,19 @@ pub fn set_download_path(p: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 浏览器下载转交后是否弹出进度页（关=静默，文件照落保存目录）。
+pub fn download_popup() -> bool {
+    state()
+        .download_popup
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_download_popup(on: bool) -> Result<(), String> {
+    set_flag(&state().download_popup, on)
+}
+
 /// 线程数写入（0=自动），settings.json 持久化。
-pub fn set_download_threads(n: u32) -> Result<(), String> {
-    // 改内存与写盘须持同一把锁。
+pub fn set_download_threads(n: u32) -> Result<(), String> {    // 改内存与写盘须持同一把锁。
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let prev = state()
         .download_threads
@@ -655,6 +668,9 @@ struct SettingsFile {
     /// 上次使用的下载保存目录。
     #[serde(deserialize_with = "lenient")]
     download_path: String,
+    /// 浏览器下载转交后是否弹出进度页（camelCase 落盘为 downloadPopup）。
+    #[serde(deserialize_with = "lenient")]
+    download_popup: bool,
     #[serde(deserialize_with = "lenient")]
     proxy_backup: String,
     /// git 代理原值备份（http\u{1}https 两段），恢复后清空。
@@ -769,6 +785,9 @@ fn apply(v: SettingsFile) {
         .download_threads
         .store(v.download_threads, std::sync::atomic::Ordering::Relaxed);
     *crate::util::lock(&state().download_path) = v.download_path;
+    state()
+        .download_popup
+        .store(v.download_popup, std::sync::atomic::Ordering::Relaxed);
     *crate::util::lock(&state().worker_mirrors) = v.worker_mirrors;
 }
 
@@ -797,6 +816,7 @@ fn save_locked() -> Result<(), String> {
         github_pac: s.github_pac.load(std::sync::atomic::Ordering::Relaxed),
         download_threads: s.download_threads.load(std::sync::atomic::Ordering::Relaxed),
         download_path: crate::util::lock(&s.download_path).clone(),
+        download_popup: s.download_popup.load(std::sync::atomic::Ordering::Relaxed),
         proxy_backup: crate::util::lock(&s.proxy_backup).clone(),
         git_proxy_backup: crate::util::lock(&s.git_proxy_backup).clone(),
         last_pac: crate::util::lock(&s.last_pac).clone(),

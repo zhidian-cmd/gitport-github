@@ -262,6 +262,7 @@ function applySettings(s) {
   $('swAutostart').checked = s.autostart;
   $('swTray').checked = s.closeToTray;
   $('swGh').checked = s.githubPAC !== false; // 旧版无此键时维持缺省(开)
+  if ($('swDlPopup')) $('swDlPopup').checked = s.downloadPopup !== false; // 旧版无此键时维持缺省(开)
 }
 function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
@@ -285,6 +286,7 @@ async function setSetting(path, on, el) {
 $('swAutostart').onchange = e => setSetting('/api/settings/autostart', e.target.checked, e.target);
 $('swTray').onchange = e => setSetting('/api/settings/closeToTray', e.target.checked, e.target);
 $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked, e.target);
+if ($('swDlPopup')) $('swDlPopup').onchange = e => setSetting('/api/settings/downloadPopup', e.target.checked, e.target);
 
 /* ---------- 自定义镜像注册表 ----------
    settings.json 永久记录全部网址（点垃圾桶才彻底消失）；

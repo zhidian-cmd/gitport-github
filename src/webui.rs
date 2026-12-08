@@ -103,6 +103,10 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             axum::routing::post(api_close_to_tray),
         )
         .route(
+            "/api/settings/downloadPopup",
+            axum::routing::post(api_download_popup),
+        )
+        .route(
             "/api/settings/workerMirrors",
             axum::routing::post(api_worker_mirrors),
         )
@@ -471,6 +475,7 @@ struct SettingsResp {
     github_pac: bool,
     download_threads: u32,
     download_path: String,
+    download_popup: bool,
     worker_mirrors: Vec<crate::settings::WorkerMirror>,
 }
 
@@ -481,6 +486,7 @@ async fn api_settings() -> Response {
         github_pac: settings::github_pac(),
         download_threads: settings::download_threads(),
         download_path: settings::download_path(),
+        download_popup: settings::download_popup(),
         worker_mirrors: settings::worker_mirrors(),
     })
 }
@@ -555,6 +561,10 @@ async fn api_autostart(axum::Json(body): axum::Json<OnBody>) -> Response {
 
 async fn api_close_to_tray(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_close_to_tray(body.on))
+}
+
+async fn api_download_popup(axum::Json(body): axum::Json<OnBody>) -> Response {
+    on_flag_response(settings::set_download_popup(body.on))
 }
 
 async fn api_github_pac(
