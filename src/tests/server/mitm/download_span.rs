@@ -58,22 +58,27 @@ fn cuts_only_overloaded_channels() {
 }
 
 #[test]
-fn cuts_respect_hysteresis_and_min_keep() {
+fn cuts_respect_hysteresis() {
     // 恰好 1.3 倍：不切（严格大于才切）。速度相等、份额相等时同理。
     let at_line = vec![view(0, 1000.0, 0, 13 * MB), view(1, 1000.0, 13 * MB, 20 * MB)];
     assert!(plan_cuts(&at_line, 20 * MB).is_empty());
-    // 理想份额低于 MIN_KEEP：不切（碎片尾不值一个新请求）。
-    let tiny_ideal = vec![
-        view(0, 100.0, 0, 8 * MB),
-        view(1, 9900.0, 8 * MB, 8 * MB + MB),
-    ];
-    assert!(plan_cuts(&tiny_ideal, 9 * MB).is_empty(), "慢通道理想份额太小");
-    // 单通道在跑：理想份额=全部剩余，永不超 1.3 倍 → 不切。
+    // 单通道在跑：水位=全部剩余，ect=水位 → 永不超 1.3 倍 → 不切。
     let alone = vec![view(0, 1000.0, 0, 50 * MB)];
     assert!(plan_cuts(&alone, 50 * MB).is_empty());
     // 全零速度：无法判断，不切。
     let zero = vec![view(0, 0.0, 0, 10 * MB), view(1, 0.0, 10 * MB, 20 * MB)];
     assert!(plan_cuts(&zero, 20 * MB).is_empty());
+    // 慢通道持大段：必被切、只留水位份——没有字节下限，
+    // 涓流钉死大段是 97.2% 停滞的根因，水位模型从构造上消灭它。
+    let straggler = vec![
+        view(0, 100.0 * 1024.0, 0, 8 * MB),
+        view(1, 9900.0 * 1024.0, 8 * MB, 9 * MB),
+    ];
+    let cuts = plan_cuts(&straggler, 9 * MB);
+    assert_eq!(cuts.len(), 1, "慢通道被切，快通道不动: {cuts:?}");
+    assert!(cuts[0].0 == 0, "切的是慢通道");
+    assert!(cuts[0].1 > 0, "切点在慢通道已写位置之后");
+    assert!(cuts[0].1 < 256 * 1024, "只留水位份(≈92KB)，大段交出去: {cuts:?}");
 }
 
 #[test]
@@ -93,20 +98,20 @@ fn dispatch_prefers_fastest_idle_over_building() {
     // 未建立更快 → 建新。
     let idle = vec![(0u32, 5.0 * MB as f64, 0)];
     let build = vec![(0usize, 10.0 * MB as f64, 0, 500)];
-    assert_eq!(plan_dispatch(10 * MB, &idle, &build), Some(Assignee::Build(0)));
+    assert_eq!(plan_dispatch(10 * MB, &idle, &build, &[]), Some(Assignee::Build(0)));
     // 空闲通道 20MB/s → ect 0.5s，快过建新 → 接力不建。
     let idle = vec![(0u32, 20.0 * MB as f64, 0)];
-    assert_eq!(plan_dispatch(10 * MB, &idle, &build), Some(Assignee::Chan(0)));
+    assert_eq!(plan_dispatch(10 * MB, &idle, &build, &[]), Some(Assignee::Chan(0)));
 }
 
 #[test]
 fn dispatch_picks_fastest_idle() {
     // 两条空闲：3MB/s 和 5MB/s → 5MB/s 的 ect 小，给快的。
     let idle = vec![(0u32, 3.0 * MB as f64, 0), (1u32, 5.0 * MB as f64, 0)];
-    assert_eq!(plan_dispatch(10 * MB, &idle, &[]), Some(Assignee::Chan(1)));
+    assert_eq!(plan_dispatch(10 * MB, &idle, &[], &[]), Some(Assignee::Chan(1)));
     // 同速比爬坡：带 500ms 爬坡的 ect 高，输给无爬坡的。
     let idle = vec![(0u32, 5.0 * MB as f64, 500), (1u32, 5.0 * MB as f64, 0)];
-    assert_eq!(plan_dispatch(10 * MB, &idle, &[]), Some(Assignee::Chan(1)));
+    assert_eq!(plan_dispatch(10 * MB, &idle, &[], &[]), Some(Assignee::Chan(1)));
 }
 
 #[test]
@@ -114,11 +119,12 @@ fn dispatch_skips_unsampled_candidates() {
     // 无样本（速度 0）的候选不参选——不用假速度。
     let idle = vec![(0u32, 0.0, 0)];
     let build = vec![(0usize, 0.0, 0, 0)];
-    assert_eq!(plan_dispatch(10 * MB, &idle, &build), None, "全无样本 → 等下轮");
+    let busy = vec![(2u32, 0.0, 0)];
+    assert_eq!(plan_dispatch(10 * MB, &idle, &build, &busy), None, "全无样本 → 等下轮");
     // 有样本的照常参选。
     let idle = vec![(0u32, 0.0, 0)];
     let build = vec![(0usize, 5.0 * MB as f64, 0, 0)];
-    assert_eq!(plan_dispatch(10 * MB, &idle, &build), Some(Assignee::Build(0)));
+    assert_eq!(plan_dispatch(10 * MB, &idle, &build, &[]), Some(Assignee::Build(0)));
 }
 
 #[test]
@@ -126,10 +132,49 @@ fn dispatch_small_piece_prefers_idle_over_dial() {
     // 碎尾 100KB：新建要付建连 1s（ect ≈ 1.02s），空闲 5MB/s 接力只要 0.02s → 空闲。
     let idle = vec![(0u32, 5.0 * MB as f64, 0)];
     let build = vec![(0usize, 10.0 * MB as f64, 0, 1000)];
-    assert_eq!(plan_dispatch(100 * 1024, &idle, &build), Some(Assignee::Chan(0)));
+    assert_eq!(
+        plan_dispatch(100 * 1024, &idle, &build, &[]),
+        Some(Assignee::Chan(0))
+    );
     // 没有空闲时：即使碎尾，未建立也是唯一候选（建了连接还能继续吃后续块）。
     let build = vec![(0usize, 10.0 * MB as f64, 0, 1000)];
-    assert_eq!(plan_dispatch(100 * 1024, &[], &build), Some(Assignee::Build(0)));
+    assert_eq!(
+        plan_dispatch(100 * 1024, &[], &build, &[]),
+        Some(Assignee::Build(0))
+    );
+}
+
+#[test]
+fn dispatch_busy_queue_beats_build_for_small_piece() {
+    // 极小片 + 无空闲：排队在忙碌快通道身上（在途小）远胜建连——
+    // 忙碌 ect = (块+在途)÷速度，爬坡已在途记 0。
+    let build = vec![(0usize, 10.0 * MB as f64, 0, 900)];
+    let busy = vec![(7u32, 4.0 * MB as f64, 256 * 1024)];
+    assert_eq!(
+        plan_dispatch(100 * 1024, &[], &build, &busy),
+        Some(Assignee::Queue)
+    );
+    // 忙碌通道在途大时排队不值，建连胜。
+    let busy = vec![(7u32, 4.0 * MB as f64, 8 * MB)];
+    assert_eq!(
+        plan_dispatch(100 * 1024, &[], &build, &busy),
+        Some(Assignee::Build(0))
+    );
+    // 空闲通道永远先于排队（同速下排队 ect 恒多一个在途）。
+    let idle = vec![(1u32, 4.0 * MB as f64, 0)];
+    let busy = vec![(7u32, 4.0 * MB as f64, 256 * 1024)];
+    assert_eq!(
+        plan_dispatch(100 * 1024, &idle, &[], &busy),
+        Some(Assignee::Chan(1))
+    );
+}
+
+#[test]
+fn expand_floor_is_startup_cost_times_speed() {
+    // 地板 = (拨号+爬坡)×速度：500ms+500ms 启动、1MB/s → 1 秒的活，
+    // 尾巴低于 1MB 不值一次握手；无启动成本时地板为 0。
+    assert_eq!(expand_min_remain(500, 500, MB as f64), MB);
+    assert_eq!(expand_min_remain(0, 0, MB as f64), 0);
 }
 
 #[test]

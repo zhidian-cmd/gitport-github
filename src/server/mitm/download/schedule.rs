@@ -5,10 +5,8 @@
 //! 原子量下调，通道每帧自查、流到新 end 自停（多写的帧尾截掉），尾巴
 //! `[新end, 旧end)` 入队归别的通道——从构造上不存在并发写，也不需要认领协议。
 
-/// 修正滞回：剩余量超过理想份额这么多倍才切（防均衡点附近抖动）。
+/// 修正滞回：通道 ect 超过水位这么多倍才切（防均衡点附近抖动）。
 pub const HYSTERESIS: f64 = 1.3;
-/// 最小保留：理想份额低于此不切（切出的尾巴不值一个新请求+RTT）。
-pub const MIN_KEEP: u64 = 256 * 1024;
 
 /// 一段连续区间 [start, end)，队列交接单位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,22 +47,24 @@ pub struct ChanView {
     pub pos: u64,
 }
 
-/// 修正切尾：理想剩余 Rᵢ* = R·vᵢ/Σv（快通道多拿慢通道少拿，全场 ect 同时归一），
-/// 剩余超 Rᵢ*×滞回 且 Rᵢ* ≥ MIN_KEEP 的通道切尾，切点 = pos + Rᵢ*。
-/// 返回 (通道 id, 新 end)。total_remaining = 队列剩余 + Σ(各通道 end−pos)。
+/// 修正切尾（水位模型）：全体通道 ect = 在途÷速度，归一到同一完工时刻
+/// `水位 = 总剩余 ÷ 总速度`。某通道 ect > 水位×滞回 → 切到 `pos + 水位×速度`，
+/// 只留自己水位那一份，尾巴交出去。慢通道按速度占比自然缩到极小份——
+/// 任何大小照切，不存在字节下限：字节数全部由 (启动延迟)×速度 推导。
+/// 返回 (通道 id, 新 end)。total_remaining = 无主尾巴 + Σ(各通道 end−pos)。
 pub fn plan_cuts(cands: &[ChanView], total_remaining: u64) -> Vec<(u32, u64)> {
     let sum_v: f64 = cands.iter().map(|c| c.speed).filter(|v| *v > 0.0).sum();
     if sum_v <= 0.0 {
         return Vec::new();
     }
-    let r = total_remaining as f64;
+    let waterline = total_remaining as f64 / sum_v;
     cands
         .iter()
         .filter(|c| c.speed > 0.0)
         .filter_map(|c| {
-            let ideal = r * c.speed / sum_v;
-            if (c.remain as f64) > ideal * HYSTERESIS && ideal >= MIN_KEEP as f64 {
-                Some((c.id, c.pos + ideal as u64))
+            let ect = c.remain as f64 / c.speed;
+            if ect > waterline * HYSTERESIS {
+                Some((c.id, c.pos + (waterline * c.speed) as u64))
             } else {
                 None
             }
@@ -79,18 +79,24 @@ pub enum Assignee {
     Chan(u32),
     /// 在这个源上新建通道来接。
     Build(usize),
+    /// 没有值得动手的候选：留给忙碌通道跑完自然接（隐式排队）。
+    Queue,
 }
 
-/// 派发公式：所有空闲通道 + 所有有实测速度的源（建连候选）一起比 ect，最小者胜；
-/// 建连候选赢了就当场建新通道。ect = piece ÷ 速度 + 爬坡（+ 建连时间，仅建连候选）。
-/// 无速度样本的候选不参与（不用假速度）；全无样本返回 None（等下一轮有样本再派）。
+/// 派发公式：空闲通道、建连候选、忙碌通道（排队）三方比 ect，最小者胜；
+/// 空闲/建连赢了就当场指派/建新通道；忙碌赢了不产生动作——尾巴留在账本，
+/// 等它跑完的同一唤醒里自然接走（隐式排队），期间有更优候选出现可改派。
+/// ect = 块÷速度 + 爬坡；建连候选再加拨号；忙碌通道已在途、爬坡记 0，
+/// ect = (块+在途)÷速度。无速度样本的候选不参与（不用假速度）；全无样本返回 None。
 ///
 /// `idle`: (通道 id, 该通道 ewma 速度, 其源 ramp_ms)
 /// `build`: (源下标, 该源估速, 其源 ramp_ms, 其源 dial_ms)
+/// `busy`: (通道 id, 该通道 ewma 速度, 其在途剩余)
 pub fn plan_dispatch(
     piece: u64,
     idle: &[(u32, f64, u64)],
     build: &[(usize, f64, u64, u64)],
+    busy: &[(u32, f64, u64)],
 ) -> Option<Assignee> {
     let p = piece as f64;
     let mut best: Option<(Assignee, f64)> = None;
@@ -112,7 +118,22 @@ pub fn plan_dispatch(
             best = Some((Assignee::Build(si), ect));
         }
     }
+    for &(_id, v, remain) in busy {
+        if v <= 0.0 {
+            continue;
+        }
+        let ect = (p + remain as f64) / v;
+        if best.as_ref().is_none_or(|(_, b)| ect < *b) {
+            best = Some((Assignee::Queue, ect));
+        }
+    }
     best.map(|(a, _)| a)
+}
+
+/// 扩容地板：尾巴至少要值一个新连接的启动成本——(拨号+爬坡)×速度。
+/// 低于这个数的活，新连接还没产出就吃完了，不值一次握手。
+pub fn expand_min_remain(dial_ms: u64, ramp_ms: u64, speed: f64) -> u64 {
+    ((dial_ms + ramp_ms) as f64 * speed) as u64
 }
 
 #[cfg(test)]

@@ -2,12 +2,13 @@
 //! ① 探路：每源并发建两条连接（一条探测、一条留给起步通道），并发发 8KB Range
 //!    抢首字节——这一步只拿总大小，不评源快慢，真实快慢由起步后实测速度说话；
 //!    起步要用的连接在探路期就备好，拿到总大小即刻零等待零重拨发车。
-//! ② 三步模型：起步按来源数均分大段（测速可靠）→ 修正每 tick 跑（水位填充切尾，
-//!    快源多拿慢源少拿）→ 扩容按 UI 线程数 K 补满（忙通道切半产活，没空闲通道接
-//!    就按 ect 建新通道）。
-//! ③ 派发公式（用户 ect）：所有空闲通道 + 所有有实测速度的源一起比
-//!    ect = piece ÷ 速度 + 爬坡（+ 建连时间，仅建连候选），最小者胜。
-//!    无速度样本的候选不参选，不用假速度。
+//! ② 三步模型：起步按来源数均分大段（测速可靠）→ 修正每 tick 跑（水位模型：
+//!    全体 ect 归一到 总剩余÷总速度，超水位×1.3 的通道切到水位份，慢通道按速度
+//!    占比自然缩到极小份，无字节下限）→ 扩容按 UI 线程数 K 补满（忙通道切半产活，
+//!    尾巴 ≥ (拨号+爬坡)×速度 才值得开新连接；没空闲接就按 ect 建新）。
+//! ③ 派发公式（用户 ect）三方比：空闲 = 块÷速度+爬坡；建连候选再加拨号；
+//!    忙碌通道（排队）= (块+在途)÷速度，赢了不动作、尾巴留账本等它跑完自然接
+//!    （隐式排队）。最小者胜；无实测速度的候选不参选，不用假速度。
 //! ④ 事件溯源账本（ledger）：唯一的调度真值，段的起点/终点/游标全项目只此一份。
 //!    通道不存段状态——每帧问账本要边界，写多少账本进多少；切尾/扩容只是账本里
 //!    改一个数，不碰文件、不碰通道，重叠/零洞无从产生。
@@ -32,11 +33,14 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use ledger::{Ledger, Tail};
 use schedule::{plan_cuts, plan_dispatch, deal_spans, Assignee};
 use serde::Serialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 巡检周期，也是速度采样周期。
 const TICK: Duration = Duration::from_millis(500);
+/// 显示采样周期：独立于调度 tick，速度与进度按这个节奏刷新。
+const UI_TICK: Duration = Duration::from_millis(250);
 /// 单请求响应头预算。
 pub(crate) const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// K 缺省自动时的硬上限（settings.downloadThreads 可压到 ≤32）。
@@ -90,6 +94,17 @@ impl Default for DownloadStatus {
 static STATUS: OnceLock<Mutex<DownloadStatus>> = OnceLock::new();
 fn status_slot() -> &'static Mutex<DownloadStatus> {
     STATUS.get_or_init(|| Mutex::new(DownloadStatus::default()))
+}
+
+/// 总落盘字节（含首片）——恒等于账本 done，独立采样任务读它算速度与进度。
+pub(crate) static TOTAL_DONE: AtomicU64 = AtomicU64::new(0);
+
+/// run() 存活期间挂着显示采样任务，任何 return 都随 Drop 掐掉，跨任务不残留。
+struct UiSampler(tokio::task::JoinHandle<()>);
+impl Drop for UiSampler {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// 查当前下载进度。
@@ -375,6 +390,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     cache::reset()?;
     (log)(&format!("[下载器] 落盘: {}", full_path.display()));
     std::fs::write(cache::part_path(0), &head).map_err(|e| format!("写首片失败: {e}"))?;
+    TOTAL_DONE.store(head.len() as u64, Ordering::Relaxed);
     let mut ledger = Ledger::new(head.len() as u64, total);
 
     // ③ K 与起步均分：账本注入分段，每源通道直接指派（起步不派发，均分即可）。
@@ -451,6 +467,26 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             })
             .collect();
     });
+
+    // 独立显示采样：250ms 一拍，速度 = 增量 ÷ 0.25，进度 = 总落盘 ÷ 总大小。
+    // 跟调度 tick 解耦，显示不跟着调度一顿一顿；run() 任何 return 随 Drop 掐掉。
+    let _ui = UiSampler(tokio::spawn({
+        let total = total;
+        async move {
+            let mut last = TOTAL_DONE.load(Ordering::Relaxed);
+            loop {
+                tokio::time::sleep(UI_TICK).await;
+                let now = TOTAL_DONE.load(Ordering::Relaxed);
+                let speed = (now.saturating_sub(last) as f64 / UI_TICK.as_secs_f64()) as u64;
+                last = now;
+                set_status(|s| {
+                    s.speed = speed;
+                    s.done = now;
+                    s.percent = if total > 0 { now as f64 / total as f64 * 100.0 } else { 0.0 };
+                });
+            }
+        }
+    }));
 
     // ⑤ 主循环：读帧 → 写盘 + 记账（同步）；tick → 调度 + 算速。
     let mut ticker = tokio::time::interval(TICK);
@@ -553,12 +589,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             }
             _ = ticker.tick() => {
                 let done = ledger.done();
-                // 速度/TTFB/零速：主循环按 TICK 间的写盘位置差算，不再有测速任务。
-                let total_speed = sample_all(&mut reg, &mut ledger, &log);
+                // TTFB/零速：主循环按 TICK 间的账本游标差算；速度显示走 250ms 独立采样。
+                sample_all(&mut reg, &mut ledger, &log);
                 set_status(|s| {
                     s.done = done;
                     s.percent = if s.total > 0 { done as f64 / s.total as f64 * 100.0 } else { 0.0 };
-                    s.speed = total_speed;
                     s.channels = reg.all().iter().map(|arc| {
                         let g = arc.lock().unwrap();
                         ChannelInfo { label: g.label.clone(), done: g.written, alive: true }
@@ -672,10 +707,20 @@ fn expand(
     }
     let mut produced: Vec<Tail> = Vec::new();
     for arc in reg.all() {
-        let id = arc.lock().unwrap().id;
+        let (id, rate, src) = {
+            let g = arc.lock().unwrap();
+            (g.id, g.rate(), g.src)
+        };
+        if rate <= 0.0 {
+            continue; // 没速度样本不动——地板算不出来，也不用假速度
+        }
         let Some((_start, end, cursor)) = ledger.holder_span(id) else { continue };
         let remain = end - cursor;
-        if remain < schedule::MIN_KEEP * 2 {
+        // 切半后的尾巴要值一个新连接的启动成本：(拨号+爬坡)×速度。
+        if remain
+            < schedule::expand_min_remain(reg.sources[src].dial_ms, reg.sources[src].ramp_ms, rate)
+                * 2
+        {
             continue;
         }
         let mid = cursor + remain / 2;
@@ -716,10 +761,17 @@ fn dispatch_tail(
         .unwrap_or((tail.start, tail.end, tail.start));
     let piece = end - cursor;
     let mut idle: Vec<(u32, f64, u64)> = Vec::new();
+    let mut busy: Vec<(u32, f64, u64)> = Vec::new();
     for arc in reg.all() {
         let g = arc.lock().unwrap();
-        if g.is_idle(ledger) && g.rate() > 0.0 {
-            idle.push((g.id, g.rate(), reg.sources[g.src].ramp_ms));
+        let rate = g.rate();
+        if rate <= 0.0 {
+            continue;
+        }
+        match ledger.holder_span(g.id) {
+            // 忙碌通道作为排队候选：ect = (块+在途)÷速度，爬坡已在途记 0。
+            Some((_hs, he, hc)) => busy.push((g.id, rate, he - hc)),
+            None => idle.push((g.id, rate, reg.sources[g.src].ramp_ms)),
         }
     }
     // 建连候选：有实测速度的源（估速取该源通道最快值）；连续失败超限的源不参选。
@@ -741,7 +793,7 @@ fn dispatch_tail(
         })
         .filter(|(_, v, _, _)| *v > 0.0)
         .collect();
-    match plan_dispatch(piece, &idle, &build) {
+    match plan_dispatch(piece, &idle, &build, &busy) {
         Some(Assignee::Chan(id)) if ledger.assign(start, id) => {
             start_span(ledger, reg, id, start, log);
             if let Some(arc) = reg.find(id) {
@@ -762,6 +814,7 @@ fn dispatch_tail(
                 false
             }
         }
+        // Queue 或指派失败：尾巴留账本不动——忙碌通道跑完的同一唤醒里自然接走。
         _ => false,
     }
 }
@@ -793,10 +846,9 @@ fn start_span(ledger: &mut Ledger, reg: &Registry, id: u32, start: u64, log: &Lo
     (log)(&format!("[下载器] {label} 领段 [{start}, {end})"));
 }
 
-/// 主循环每拍：按账本游标差采样速度，返回总速度。
-fn sample_all(reg: &Registry, ledger: &mut Ledger, log: &LogFn) -> u64 {
+/// 主循环每拍：按账本游标差采样各通道速度（供切尾/扩容/派发用）。
+fn sample_all(reg: &Registry, ledger: &mut Ledger, log: &LogFn) {
     let now = Instant::now();
-    let mut total = 0u64;
     for arc in reg.all() {
         let id = arc.lock().unwrap().id;
         // 无段在身（空闲/已冻结）不采样。
@@ -829,7 +881,6 @@ fn sample_all(reg: &Registry, ledger: &mut Ledger, log: &LogFn) -> u64 {
                 g.speeds.pop_front();
             }
             g.zero_streak = new_streak;
-            total += smooth as u64;
             if first_stall {
                 // 零速冻结：余量交回账本，文件句柄与连接一并弃
                 // （半截响应的连接 hyper 复用不了，留着只会白重连一次）。
@@ -847,7 +898,6 @@ fn sample_all(reg: &Registry, ledger: &mut Ledger, log: &LogFn) -> u64 {
             }
         }
     }
-    total
 }
 
 #[cfg(test)]

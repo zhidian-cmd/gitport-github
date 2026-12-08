@@ -242,7 +242,7 @@ $('dlStart').onclick = async () => {
   msg.textContent = '已启动';
   refreshDownload();
   clearInterval(dlTimer);
-  dlTimer = setInterval(refreshDownload, 500);
+  dlTimer = setInterval(refreshDownload, 250);
 };
 
 async function toggleMitm(on) {

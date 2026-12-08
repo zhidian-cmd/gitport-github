@@ -16,9 +16,20 @@ use crate::util::LogFn;
 use hyper::body::Incoming;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
+
+/// 解析缓存有效期：TTL 内同一 host 重复建连不再问系统 DNS。
+const DNS_TTL: Duration = Duration::from_secs(300);
+
+/// 系统 DNS 解析缓存：host → (解析时刻, 地址)。解析失败不缓存，下次照常重试。
+fn dns_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<std::net::SocketAddr>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<std::net::SocketAddr>)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// 一条 h1.1 通道：建连毫秒 + 实际 IP + 发送句柄。Drop 即通知驱动断 IO。
 pub struct H1Channel {
@@ -138,12 +149,27 @@ pub async fn open_at(ip: &str, log: &LogFn) -> Result<H1Channel, String> {
 
 /// 表外域名：系统 DNS 解析后真名建通道（需 SNI，CF 多租户靠它选站点）。
 pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H1Channel, String> {
-    let addrs = hands::resolve(host, 443)
-        .await
-        .map_err(|e| format!("{host} 系统 DNS 解析失败: {e}"))?;
-    if addrs.is_empty() {
-        return Err(format!("{host} 系统 DNS 解析为空"));
-    }
+    // 先查缓存：TTL 内同一 host 不再问系统 DNS（补拨/扩容建连不再刷屏询问）。
+    let cached = match dns_cache().lock().unwrap().get(host) {
+        Some((at, addrs)) if at.elapsed() < DNS_TTL => Some(addrs.clone()),
+        _ => None,
+    };
+    let addrs = match cached {
+        Some(a) => a,
+        None => {
+            let a = hands::resolve(host, 443)
+                .await
+                .map_err(|e| format!("{host} 系统 DNS 解析失败: {e}"))?;
+            if a.is_empty() {
+                return Err(format!("{host} 系统 DNS 解析为空"));
+            }
+            dns_cache()
+                .lock()
+                .unwrap()
+                .insert(host.to_string(), (Instant::now(), a.clone()));
+            a
+        }
+    };
     let t0 = Instant::now();
     let mut ssl = hands::client_ssl().map_err(|e| format!("TLS 上下文失败: {e}"))?;
     ssl.set_hostname(host)

@@ -2,6 +2,7 @@
 //! 帧到达 → 同步写盘 + 账本推进 + 记账，三者紧挨着，无消息、无 await 间隙。
 
 use super::HEAD_BUDGET;
+use super::TOTAL_DONE;
 use super::cache;
 use super::channel::{ChanRec, Registry};
 use super::ledger::Ledger;
@@ -15,6 +16,7 @@ use http_body_util::BodyExt;
 use std::future::Future;
 use std::io::Write;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 /// 僵尸判定：本段 0 字节且已重连 2 次仍无首字节、握段超此时限 → 弃段退出。
@@ -164,6 +166,7 @@ pub(crate) fn on_frame(
             drop(g);
             // 账本游标 = 磁盘真相（每帧同步推进，写多少进多少）。
             ledger.written(id, start, n as u64);
+            TOTAL_DONE.fetch_add(n as u64, Ordering::Relaxed);
             if cursor + n as u64 >= end {
                 ledger.complete_span(id);
                 arc.lock().unwrap().file = None;
