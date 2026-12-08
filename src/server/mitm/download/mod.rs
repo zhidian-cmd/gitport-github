@@ -9,38 +9,32 @@
 //!    三者紧挨着同步完成，不存在 worker 上报与磁盘真相之间的漂移。
 
 pub(crate) mod cache;
+pub(crate) mod channel;
+pub(crate) mod drive;
 pub(crate) mod ledger;
 pub(crate) mod merge;
 pub(crate) mod probe;
 pub(crate) mod schedule;
 
 use crate::robot::h1_channel::H1Channel;
-use crate::server::protocol::BoxBody;
 use crate::server::upstream::BROWSER_UA;
 use crate::util::LogFn;
-use bytes::Bytes;
+use channel::{Factory, Registry, SPEED_SERIES_LEN, first_byte_ttfb, sample_speed, spawn_chan};
+use drive::{
+    Wake, WakeFuture, fail_span, on_frame, pump_span, register_frame, retry_span, send_span,
+};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use http_body_util::BodyExt;
 use ledger::{Ledger, Tail};
 use schedule::{plan_cuts, plan_dispatch, deal_spans, Assignee};
 use serde::Serialize;
-use std::collections::VecDeque;
-use std::future::Future;
-use std::io::{Seek, SeekFrom, Write};
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::io::{Seek, SeekFrom};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 巡检周期，也是速度采样周期。
 const TICK: Duration = Duration::from_millis(500);
-/// 速度序列长度（每 500ms 一个平滑值，超长淘汰最旧）。
-const SPEED_SERIES_LEN: usize = 16;
 /// 单请求响应头预算。
-const HEAD_BUDGET: Duration = Duration::from_secs(20);
-/// 僵尸判定：本段 0 字节且已重连 2 次仍无首字节、握段超此时限 → 弃段退出。
-const ZOMBIE_SECS: u64 = 4;
-/// 一条通道连续失败（建连/断流）这么多次就永久退出；有进展即清零。
-const MAX_FAILURES: u32 = 5;
+pub(crate) const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// K 缺省自动时的硬上限（settings.downloadThreads 可压到 ≤32）。
 pub(crate) const MAX_K: usize = 32;
 /// 自动 K 的最小摊粒：每 64KB 最多一条通道（小文件不多开）。
@@ -238,156 +232,6 @@ fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
         }
     }
     Err("同名文件过多(999 个)，请换保存目录".to_string())
-}
-
-/// 一条通道的全部状态：主循环独占读帧、写盘、记账、算速，无任何子任务。
-/// 连接、文件、响应体都在这里；切尾直接改 end，下一帧就按新终点钳制。
-struct ChanRec {
-    /// 全局 id（= 账本持有者 id），单调递增，删除后不复用。
-    id: u32,
-    /// 所属工厂下标。
-    src: usize,
-    label: String,
-    /// h1 连接（可重复发 Range 请求）；None = 待建/已废。
-    conn: Option<H1Channel>,
-    /// 当前正在读的响应体；None = 空闲/重连中。
-    body: Option<hyper::body::Incoming>,
-    /// 请求代次：每次发新请求 +1；在途结果代次不符即丢弃，防旧段数据写进新段。
-    gen: u64,
-    /// 当前段的绝对区间与写盘游标。
-    start: u64,
-    end: u64,
-    pos: u64,
-    /// 当前段对应的分片文件。
-    file: Option<std::fs::File>,
-    /// 当前段的请求 URL 与 host（跟跳后可能变）。
-    url: String,
-    dial_host: String,
-    /// 首字节到达（相对被给出时刻，毫秒）。
-    ttfb_ms: Option<u64>,
-    /// 首片 n0（仅赢家首条通道）。
-    head_bytes: Option<u64>,
-    /// 每时刻平滑速度，最新在尾，外部一律取最新。
-    speeds: VecDeque<f64>,
-    /// 被给出时刻（TTFB 基准）。
-    given_at: Option<Instant>,
-    /// 累计写入（UI 用）。
-    written: u64,
-    /// 本期已有产出（首字节等待期不计）。
-    ever_out: bool,
-    /// 连续零速采样数。
-    zero_streak: u32,
-    /// 上一拍的写盘位置（算速用）。
-    last_pos: u64,
-    /// 本段连续失败（建连/断流）；有进展即清零。
-    failures: u32,
-    /// 本段重连次数（僵尸判定用）。
-    reconnects: u32,
-    /// 收到首帧的时刻（滞空重连基准）。
-    last_byte: Option<Instant>,
-    /// 本段拿到时刻（僵尸判定基准）。
-    span_t0: Instant,
-}
-
-impl ChanRec {
-    /// 速度对外一律取序列最新值（无样本 = 0，不参与派发候选）。
-    fn rate(&self) -> f64 {
-        self.speeds.back().copied().unwrap_or(0.0)
-    }
-    /// 是否空手（账本里没有它持有的段）——可接新活。
-    fn is_idle(&self, ledger: &Ledger) -> bool {
-        ledger.holder_span(self.id).is_none()
-    }
-}
-
-/// 一个来源工厂（镜像/直连）：持有一组通道记录。
-struct Factory {
-    label: String,
-    dial_host: String,
-    url: String,
-    ip: String,
-    /// 探测实测：建连毫秒 / 首字节爬坡毫秒（派发公式的建连+爬坡项）。
-    dial_ms: u64,
-    ramp_ms: u64,
-    /// 连续失败次数（超过上限不再给它加通道）。
-    fail_count: u32,
-    /// 该源的通道字典：全局 id → 共享记录。
-    chans: Vec<Arc<Mutex<ChanRec>>>,
-}
-
-impl Factory {
-    /// 该源已有通道的首字节耗时均值（无样本返回 0）。
-    fn avg_ttfb(&self) -> u64 {
-        let mut sum = 0u64;
-        let mut n = 0u64;
-        for c in &self.chans {
-            let g = c.lock().unwrap();
-            if let Some(ms) = g.ttfb_ms {
-                sum += ms;
-                n += 1;
-            }
-        }
-        sum.checked_div(n).unwrap_or(0)
-    }
-}
-
-/// 大字典：来源工厂 + 嵌在其中的通道。只有主流程能创建/删除/掐断。
-struct Registry {
-    sources: Vec<Factory>,
-    /// 全局通道 id 分配器，单调递增不复用。
-    next_id: u32,
-}
-
-impl Registry {
-    fn new(sources: Vec<Factory>) -> Self {
-        Self { sources, next_id: 0 }
-    }
-    /// 在册通道数。
-    fn len(&self) -> usize {
-        self.sources.iter().map(|s| s.chans.len()).sum()
-    }
-    /// 按全局 id 找通道记录。
-    fn find(&self, id: u32) -> Option<Arc<Mutex<ChanRec>>> {
-        self.sources
-            .iter()
-            .flat_map(|s| s.chans.iter())
-            .find(|c| c.lock().unwrap().id == id)
-            .cloned()
-    }
-    /// 按 id 找，同时给出所属工厂下标。
-    fn find_src(&self, id: u32) -> Option<(usize, Arc<Mutex<ChanRec>>)> {
-        for (si, s) in self.sources.iter().enumerate() {
-            for c in &s.chans {
-                if c.lock().unwrap().id == id {
-                    return Some((si, c.clone()));
-                }
-            }
-        }
-        None
-    }
-    /// 全部在册通道的共享记录快照。
-    fn all(&self) -> Vec<Arc<Mutex<ChanRec>>> {
-        self.sources
-            .iter()
-            .flat_map(|s| s.chans.iter())
-            .cloned()
-            .collect()
-    }
-    /// 分配一个全局 id。
-    fn alloc_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-    /// 彻底删除一条通道记录（连接随 drop 关闭）。
-    fn kill(&mut self, id: u32) {
-        for s in &mut self.sources {
-            if let Some(pos) = s.chans.iter().position(|c| c.lock().unwrap().id == id) {
-                s.chans.remove(pos);
-                return;
-            }
-        }
-    }
 }
 
 /// 启动一次下载（后台任务，不阻塞 webui）。
@@ -758,221 +602,6 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     Ok(())
 }
 
-/// 主循环的异步唤醒：建连、发请求、读帧三件事都是 future，全部塞同一个池。
-enum Wake {
-    /// 建连结果（通道 id, 代次, 连接）。
-    Conn(u32, u64, Result<H1Channel, String>),
-    /// 发请求结果（通道 id, 代次, 响应头；响应体随带回）。
-    Sent(u32, u64, Result<(H1Channel, hyper::Response<hyper::body::Incoming>), String>),
-    /// 一帧（通道 id, 代次, 响应体, 帧结果）；响应体带回以便再次注册。
-    Frame(u32, u64, hyper::body::Incoming, Option<Result<Bytes, hyper::Error>>),
-}
-type WakeFuture = Pin<Box<dyn Future<Output = Wake> + Send>>;
-
-/// 确保通道有段可跑：需要连接就建连，有连接就发 Range 请求。
-fn pump_span(
-    arc: &Arc<Mutex<ChanRec>>,
-    wakes: &mut FuturesUnordered<WakeFuture>,
-    log: &LogFn,
-) {
-    let (id, gen, has_conn, dial_host) = {
-        let g = arc.lock().unwrap();
-        (g.id, g.gen, g.conn.is_some(), g.dial_host.clone())
-    };
-    if !has_conn {
-        let log2 = log.clone();
-        wakes.push(Box::pin(async move {
-            let r = probe::open_source(&dial_host, &log2).await;
-            Wake::Conn(id, gen, r)
-        }));
-    } else {
-        send_span(arc, wakes);
-    }
-}
-
-/// 用现有连接发本段的 Range 请求。
-fn send_span(arc: &Arc<Mutex<ChanRec>>, wakes: &mut FuturesUnordered<WakeFuture>) {
-    let (id, gen, conn, req) = {
-        let mut g = arc.lock().unwrap();
-        let Some(conn) = g.conn.take() else { return }; // 连接被别的 future 占用时跳过
-        let req = match range_req(&g.dial_host, &g.url, g.pos, g.end) {
-            Ok(r) => r,
-            Err(_) => {
-                g.conn = Some(conn);
-                return;
-            }
-        };
-        (g.id, g.gen, conn, req)
-    };
-    wakes.push(Box::pin(async move {
-        // send 借走 &mut conn；返回后把 conn 与响应体一起带回。
-        let mut conn = conn;
-        let result = conn.send(req, HEAD_BUDGET).await.map(|resp| (conn, resp));
-        Wake::Sent(id, gen, result)
-    }));
-}
-
-/// 给一条通道注册读帧 future：响应体从 ChanRec 取出，读完带回。
-fn register_frame(
-    arc: &Arc<Mutex<ChanRec>>,
-    wakes: &mut FuturesUnordered<WakeFuture>,
-) {
-    let (id, gen, body) = {
-        let mut g = arc.lock().unwrap();
-        (g.id, g.gen, g.body.take())
-    };
-    let Some(body) = body else { return };
-    wakes.push(Box::pin(async move {
-        let mut b = body;
-        // 只取数据帧；尾帧/ trailer 视作体结束。
-        let r = match b.frame().await {
-            Some(Ok(f)) => match f.into_data() {
-                Ok(d) => Some(Ok(d)),
-                Err(_) => None, // 尾帧：体结束
-            },
-            Some(Err(e)) => Some(Err(e)),
-            None => None,
-        };
-        Wake::Frame(id, gen, b, r)
-    }));
-}
-
-/// 一帧到达：同步写盘 + 账本推进 + 记账，三者紧挨着，无消息、无 await 间隙。
-fn on_frame(
-    ledger: &mut Ledger,
-    reg: &mut Registry,
-    wakes: &mut FuturesUnordered<WakeFuture>,
-    id: u32,
-    gen: u64,
-    body: hyper::body::Incoming,
-    frame: Option<Result<Bytes, hyper::Error>>,
-    log: &LogFn,
-) {
-    let Some(arc) = reg.find(id) else { return };
-    // 代次不符 = 旧段的在途帧：直接丢弃，绝不写进新段的文件。
-    if arc.lock().unwrap().gen != gen {
-        return;
-    }
-    match frame {
-        Some(Ok(data)) => {
-            let mut g = arc.lock().unwrap();
-            g.body = Some(body);
-            if g.file.is_none() || g.pos >= g.end {
-                return;
-            }
-            // 硬终点：切尾后超出的字节不写盘也不记账。
-            let n = (data.len() as u64).min(g.end - g.pos) as usize;
-            if n > 0 && g.file.as_mut().unwrap().write_all(&data[..n]).is_err() {
-                let (start, pos) = (g.start, g.pos);
-                drop(g);
-                fail_span(ledger, reg, id, start, pos, "写盘失败", log);
-                return;
-            }
-            g.pos += n as u64;
-            g.written += n as u64;
-            g.last_byte = Some(Instant::now());
-            g.failures = 0;
-            if g.ttfb_ms.is_none() {
-                if let Some(given) = g.given_at {
-                    g.ttfb_ms = Some(given.elapsed().as_millis() as u64);
-                    g.ever_out = true;
-                }
-            }
-            let done = g.pos >= g.end;
-            let (start, pos, end) = (g.start, g.pos, g.end);
-            drop(g);
-            // 账本游标 = 磁盘真相（每帧同步推进）。
-            ledger.resume(id, start, pos.saturating_sub(start));
-            if done {
-                ledger.complete_span(id);
-                arc.lock().unwrap().file = None;
-                let g = arc.lock().unwrap();
-                (log)(&format!("[下载器] {} 段完成 [{start}, {end})", g.label));
-            } else {
-                register_frame(&arc, wakes);
-            }
-        }
-        Some(Err(e)) => {
-            let (start, pos, label) = {
-                let mut g = arc.lock().unwrap();
-                g.conn = None;
-                (g.start, g.pos, g.label.clone())
-            };
-            (log)(&format!("[下载器] {label} 流错误: {e}"));
-            retry_span(ledger, reg, &arc, wakes, id, start, pos, log);
-        }
-        None => {
-            let (start, pos) = {
-                let g = arc.lock().unwrap();
-                (g.start, g.pos)
-            };
-            if pos >= arc.lock().unwrap().end {
-                ledger.resume(id, start, pos.saturating_sub(start));
-                ledger.complete_span(id);
-                arc.lock().unwrap().file = None;
-            } else {
-                retry_span(ledger, reg, &arc, wakes, id, start, pos, log);
-            }
-        }
-    }
-}
-
-/// 流断：账本以磁盘为准，重连续传；超限时弃段。
-fn retry_span(
-    ledger: &mut Ledger,
-    reg: &mut Registry,
-    arc: &Arc<Mutex<ChanRec>>,
-    wakes: &mut FuturesUnordered<WakeFuture>,
-    id: u32,
-    start: u64,
-    pos: u64,
-    log: &LogFn,
-) {
-    ledger.resume(id, start, pos.saturating_sub(start));
-    let (failures, _reconnects, end, zombie) = {
-        let mut g = arc.lock().unwrap();
-        g.failures += 1;
-        g.reconnects += 1;
-        (
-            g.failures,
-            g.reconnects,
-            g.end,
-            g.reconnects >= 2 && g.ttfb_ms.is_none()
-                && g.span_t0.elapsed().as_secs() >= ZOMBIE_SECS,
-        )
-    };
-    if failures > MAX_FAILURES || zombie {
-        fail_span(ledger, reg, id, start, pos, if zombie { "零字节判僵尸" } else { "连续失败" }, log);
-        return;
-    }
-    if pos >= end {
-        ledger.complete_span(id);
-        arc.lock().unwrap().file = None;
-        return;
-    }
-    arc.lock().unwrap().body = None;
-    pump_span(arc, wakes, log);
-}
-
-/// 段失败：分片截到账本游标，余量交回账本，通道移除。
-fn fail_span(
-    ledger: &mut Ledger,
-    reg: &mut Registry,
-    id: u32,
-    start: u64,
-    cur: u64,
-    why: &str,
-    log: &LogFn,
-) {
-    let _ = cache::truncate_part(start, cur.saturating_sub(start));
-    ledger.release(id);
-    if let Some((si, arc)) = reg.find_src(id) {
-        reg.sources[si].fail_count += 1;
-        (log)(&format!("[下载器] {} 弃段: {why}", arc.lock().unwrap().label));
-    }
-    reg.kill(id);
-}
-
 /// 有空闲通道 + 无主块 → 按 ect 公式派。
 fn dispatch_idle(
     ledger: &mut Ledger,
@@ -1120,43 +749,6 @@ fn dispatch_tail(
     }
 }
 
-/// 新建通道记录（无子任务）：连接由 pump_span 异步建。
-fn spawn_chan(reg: &mut Registry, src: usize, seed_conn: Option<H1Channel>, log: &LogFn) -> u32 {
-    let (label, dial_host, url, ip, conn) = {
-        let s = &reg.sources[src];
-        (s.label.clone(), s.dial_host.clone(), s.url.clone(), s.ip.clone(), seed_conn)
-    };
-    let id = reg.alloc_id();
-    reg.sources[src].chans.push(Arc::new(Mutex::new(ChanRec {
-        id,
-        src,
-        label: label.clone(),
-        conn,
-        body: None,
-        gen: 0,
-        start: 0,
-        end: 0,
-        pos: 0,
-        file: None,
-        url,
-        dial_host,
-        ttfb_ms: None,
-        head_bytes: None,
-        speeds: VecDeque::new(),
-        given_at: None,
-        written: 0,
-        ever_out: false,
-        zero_streak: 0,
-        last_pos: 0,
-        failures: 0,
-        reconnects: 0,
-        last_byte: None,
-        span_t0: Instant::now(),
-    })));
-    (log)(&format!("[下载器] 新建通道 {} (ip {})", label, ip));
-    id
-}
-
 /// 给通道指派一段：打开文件、重置状态。
 fn start_span(reg: &Registry, id: u32, start: u64, end: u64, log: &LogFn) {
     let Some(arc) = reg.find(id) else { return };
@@ -1173,7 +765,6 @@ fn start_span(reg: &Registry, id: u32, start: u64, end: u64, log: &LogFn) {
     g.last_pos = start;
     g.failures = 0;
     g.reconnects = 0;
-    g.last_byte = None;
     g.body = None;
     let (f, have) = match cache::open_part_append(start) {
         Ok(v) => v,
@@ -1184,36 +775,6 @@ fn start_span(reg: &Registry, id: u32, start: u64, end: u64, log: &LogFn) {
     let label = g.label.clone();
     drop(g);
     (log)(&format!("[下载器] {label} 领段 [{start}, {end})"));
-}
-
-/// 首字节判定（可单测）。
-fn first_byte_ttfb(
-    ttfb_ms: Option<u64>,
-    delta: u64,
-    given: Option<Instant>,
-    now: Instant,
-) -> (Option<u64>, bool) {
-    if ttfb_ms.is_none() && delta > 0 {
-        if let Some(g) = given {
-            return (Some(now.saturating_duration_since(g).as_millis() as u64), true);
-        }
-    }
-    (ttfb_ms, false)
-}
-
-/// 速度采样（可单测）。
-fn sample_speed(
-    speeds: &VecDeque<f64>,
-    delta: u64,
-    ever_out: bool,
-    zero_streak: u32,
-) -> (f64, bool, u32) {
-    let inst = delta as f64 * 2.0;
-    let prev = speeds.back().copied().unwrap_or(0.0);
-    let smooth = prev * 0.6 + inst * 0.4;
-    let stall = ever_out && delta == 0;
-    let new_streak = if stall { zero_streak + 1 } else { 0 };
-    (smooth, stall && zero_streak == 0, new_streak)
 }
 
 /// 主循环每拍：按写盘位置差采样速度，返回总速度。
@@ -1277,25 +838,6 @@ fn sample_all(reg: &Registry, ledger: &mut Ledger, log: &LogFn) -> u64 {
     }
     total
 }
-
-/// 连接不可用时的兜底建连（由 pump_span 异步调用）。
-/// 构造一个 Range 请求（origin-form + Host + UA + Range）。
-fn range_req(dial_host: &str, url: &str, from: u64, to: u64) -> Result<hyper::Request<BoxBody>, String> {
-    let uri: http::Uri = url.parse().map_err(|e| format!("URL 解析失败: {e}"))?;
-    let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-    hyper::Request::builder()
-        .method(http::Method::GET)
-        .uri(pq)
-        .header(http::header::HOST, dial_host)
-        .header(http::header::USER_AGENT, BROWSER_UA)
-        .header(http::header::RANGE, format!("bytes={from}-{}", to.saturating_sub(1)))
-        .body(crate::server::protocol::empty_body())
-        .map_err(|e| e.to_string())
-}
-
-#[cfg(test)]
-#[path = "../../../tests/server/mitm/download_meter.rs"]
-mod meter_tests;
 
 #[cfg(test)]
 #[path = "../../../tests/server/mitm/download_new.rs"]

@@ -2,6 +2,7 @@
 //! 全部走 mod.rs 里抽出的纯函数，不依赖真实网络与 500ms 时钟。
 
 use super::*;
+use std::time::Duration;
 
 #[test]
 fn ttfb_recorded_on_first_output_only() {
@@ -106,7 +107,6 @@ fn rate_reads_series_newest_only() {
         last_pos: 0,
         failures: 0,
         reconnects: 0,
-        last_byte: None,
         span_t0: Instant::now(),
     };
     assert_eq!(rec.rate(), 500.0, "只取最新值，不取均值/窗口");
