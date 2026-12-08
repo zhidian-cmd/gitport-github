@@ -26,14 +26,14 @@ flowchart LR
         UP[server/upstream.rs]
         ST[server/status.rs]
     end
-    subgraph 解密与纠错
+    subgraph 解密与分流
         MITM[server/mitm/mod.rs]
         SWB[server/mitm/switchboard.rs]
-        MIR[server/mitm/mirror.rs]
-        DSP[server/mitm/direct_split.rs]
-        MRG[server/mitm/merge.rs]
+        SHARD[server/mitm/shard_fetch.rs]
+        DL[server/mitm/download/ 孤岛下载器]
+        MIR[server/mitm/mirror_discover.rs]
         PC[server/mitm/page_cache.rs]
-        AST[server/mitm/asset_store.rs]
+        ENTRY[server/mitm/entry.rs]
         DEF[server/mitm/defuse.rs]
         QUIET[server/mitm/quiet.rs]
         RM[server/mitm/redirect_memo.rs]
@@ -41,10 +41,9 @@ flowchart LR
     subgraph 选路与通道
         ROUTE[pool/route.rs]
         EDGES[pool/edges.rs]
+        LEDGER[pool/ledger.rs]
         POOL[pool/mod.rs]
-        DIAL[pool/dial.rs]
-        LAT[route.rs 内拨号延迟(节点字段)]
-        SPD[pool/speed.rs]
+        SEEDS[pool/seeds.json]
     end
     subgraph 其他
         CA[certgen.rs]
@@ -63,18 +62,18 @@ flowchart LR
     SRV --> MITM
     MITM --> SWB
     MITM --> PC
-    PC --> AST
+    MITM --> DEF
+    MITM --> QUIET
+    MITM --> RM
+    SWB --> SHARD
+    SWB --> DL
     SWB --> MIR
-    SWB --> DSP
-    SWB --> DEF
-    MIR --> MRG
-    DSP --> MRG
+    PC --> ENTRY
     UP --> POOL
-    POOL --> DIAL
     POOL --> EDGES
+    POOL --> LEDGER
     POOL --> ROUTE
-    POOL --> LAT
-    POOL --> SPD
+    POOL --> SEEDS
     SET --> WIN
     CA --> WIN
     WEB --> SET
@@ -109,7 +108,7 @@ sequenceDiagram
     alt -headless
         M->>M: park 住，不起窗口
     else 正常
-        M->>D: run() 起 tao 窗口 + wry WebView2 + 托盘
+        M->>D: run() 起 tao 窗口 + wry(WebView2) + 托盘
     end
     Note over M: 退出时：save_routes_now() → remove_system_proxy() → stop_proxy()
 ```
@@ -126,17 +125,17 @@ flowchart TB
     D -- 关 --> E[CONNECT 隧道<br/>按路由表选 IP<br/>会话域串发 / 内容域 TCP 竞速]
     D -- 开 --> F[本地终结 TLS<br/>CA 签发叶子证书]
     F --> G[switchboard 按 URL 分诊]
-    G -- big / 附件 --> H[mirror_or_direct<br/>直连腿 + 镜像腿 ECT 竞速]
-    G -- 静态资源白名单 --> I[direct_split<br/>多段 Range 并发]
-    G -- 其余 --> J[get_direct<br/>通道池 + 建连]
-    H --> K[merge 按偏移合成单条流]
-    I --> K
-    J --> K
-    K --> L[回写客户端]
-    L --> M[page_cache 落盘<br/>仅 github.com HTML 列表页]
+    G -- 遥测埋点 --> G1[本地 204，零字节出网]
+    G -- 页面/XHR 近路 --> H[page_cache 秒答]
+    G -- 头像 302 记忆 --> H1[本地 302 秒答]
+    G -- 发布资产/仓库zip<br/>GET 无 Range --> I1[转交孤岛下载器<br/>文件落保存目录<br/>忙/败回落直连]
+    G -- 资产三域/媒体后缀<br/>GET 无 Range --> I[shard_fetch 分片拉取<br/>128KB 段并发·内存合并]
+    G -- 其余 --> J[get_direct 直连<br/>风控页 gh_defuse 重试]
 ```
 
 分诊的"谁去哪个科室"只写在 `server/mitm/switchboard.rs`；`mitm/mod.rs` 只管缓冲与响应善后（缓存失效、写路由）。这是刻意的分层。
+
+**带 Range 的请求不进下载器、不进分片**——断点续传/分段拉取由请求方自己负责，总机原样直连。
 
 ## 4. 路由表是一张二部图
 
@@ -212,35 +211,54 @@ stateDiagram-v2
 
 关键约束：**每 IP 恒 1 条通道**（会话域与内容域都是 1）；候选 IP 全占时不开溢出通道，骑在满载通道上排队，由 h2 服务端配额兜。
 
-## 6. 镜像 + 切片 + 合并
+## 6. 孤岛下载器：多镜像多线程落盘
+
+不挂代理总机、不转发浏览器连接的独立下载器。三个入口汇到同一台机器：**UI 手输**（webui 表单）、**浏览器点击**（总机把无 Range 的发布资产转交）、**重试**。同一时刻全局只有一个下载任务在跑。
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C as 客户端
-    participant SW as switchboard
-    participant M as mirror_or_direct
-    participant D as 直连腿（通道池）
-    participant X as 镜像腿（1..5 家）
-    participant G as merge
+    participant U as 触发（UI/浏览器转交）
+    participant D as 下载器主循环
+    participant M as 镜像+直连（每源 2 连接）
 
-    C->>SW: GET 大文件/Release（可带 Range）
-    SW->>M: 交给镜像科室
-    M->>M: 按候选数等分区间（零重叠）
-    M->>D: 段 1 直连
-    M->>X: 段 2..n 各家并发（剥 Cookie/Auth/Referer/UA）
-    D-->>G: 段数据 + 206 起点
-    X-->>G: 段数据 + 206 起点
-    G->>G: 校验 206 起点 == 请求起点、终点不越界
-    G->>G: 慢段缩边界让位、断点续拉（连续 6 次无进展才判死）
-    G-->>C: 按偏移拼成单条流
+    U->>D: start(url, 保存目录)
+    D->>M: 每源并发建 2 条连接（1 参赛 1 备用），仅参赛连接发 128KB Range 抢首帧
+    M-->>D: 首响应源供出总大小（响应头里早已带着）
+    Note over M: 首片=第一帧整帧记下即掐连接，探测连接用完即弃
+    D->>D: 总大小−首包 的剩余字节按来源数均分，直接指派（起跑，盲派）
+    D->>M: 每源 1 条起步通道发车（探测期已备好连接，零重拨）
+    loop 每 500ms 调度拍
+        D->>D: 采样速度（账本游标差）
+        D->>D: 修正：水位=总剩余÷总速度，超水位×滞回即切到 pos+水位×速度
+        D->>D: 扩容：循环切 ect 最大的通道对半，建连候选赢就建新通道，补满 K
+        D->>D: 静默回收：领段超宽限无首字节 → 段交回、通道移除
+    end
+    D->>D: 分片自检（首尾相接+总长吻合）→ 合并落盘
 ```
 
-三条要说清的边界：
+四条承重设计，改代码前先读：
 
-1. 合并层**只按偏移校验**，不比内容。
-2. `split_even` 是等分零重叠，段可缩不可重叠。
-3. 镜像链上限 5 家，硬错误降权 45 秒、超时降权 15 秒；全败才回落直连。
+1. **账本唯一真值**（download/ledger.rs）：段表按起点有序、首尾相接覆盖整个文件，每段记 `{起点, 终点, 游标, 持有者}`。段的区间与游标**全项目只此一份**——通道字典不存段状态，每帧向账本要边界、写多少进多少；切尾/扩容只是账本里改一个数，不碰文件、不碰通道，重叠/零洞无从产生。
+2. **逐帧落盘三合一**（download/drive.rs）：帧到达 → 同步写分片 + 推账本游标 + 计数，中间无 await 间隙。**磁盘长度 == 账本游标恒成立**，这是全部断点续传与调度的地基。
+3. **调度纯函数**（download/schedule.rs）：`plan_cuts`（水位切尾）、`plan_dispatch`（三方派发）、`deal_spans`（起步均分）、`expand_min_remain`（扩容地板）不碰网不碰盘，全部单测钉死。
+4. **三套停滞回收**，各管一段：**涓流**（有速度但极慢）→ 水位削到极小份，尾交快通道；**吐过后卡死**（整拍 0 字节）→ 零速冻结，段交回、连接弃用；**从头沉默**（首字节迟迟不来）→ 静默回收，弃段+记失败，反复沉默的源自动封印。
+
+派发是三方竞价，尾巴给谁由 ect（期望完成时间）决定：
+
+| 候选 | ect 公式 | 赢了之后 |
+| --- | --- | --- |
+| 空闲通道 | 块÷速度 + 爬坡 | 直接指派 |
+| 建连候选（源） | 块÷人均产出 + 爬坡 + 拨号 | 当场建新通道 |
+| 忙碌通道（排队） | (块+在途)÷速度，爬坡记 0 | 不动作，尾巴留账本隐式排队 |
+
+建连候选的源估速用**人均产出**（合计速度÷通道数）而非单通道最快——被服务端节流的源人均塌陷自动失宠，连接按边际收益自然摊开，无硬上限。扩容切尾的闸门是 `剩余 > 全场最小可接受×2.4`，最小可接受 = `(拨号+爬坡)×速度`——新连接没产出先吃启动成本，尾巴不够付就不开。
+
+修正不是每拍都瞎跑：**起跑闸门**（1.5s + min(全场最长实测首字节, 3s)）之内不修——爬坡期的速度是慢启动假象；滞回按进度放宽（1.0→1.5），起跑狠修盲派账，收尾放过贴水位的。没吐过首字节的通道没有速度样本，天然不参选——闸门靠静默回收兜底，僵尸通道活不过宽限期。
+
+落盘与断点：每段一个 `{起点}.part` 追加写，断点=文件长度；**单任务内**通道死/切尾/冻结后新持有者从磁盘长度续传，一个字节不浪费；**跨任务不续**（新任务清空缓存目录，设计如此）。合并前先自检（首尾相接+总长吻合），不写半个坏文件。
+
+浏览器侧交互由 `downloadPopup` 设置（默认开）决定：开=唤起托盘里的 GitPort 窗口切到下载页看实时进度；关=204 纯静默。下载器忙/启动失败时总机原路直连，浏览器下载照常。
 
 ## 7. 失败分级
 
@@ -309,14 +327,16 @@ gitport-github/
 │   └─ icon.ico            托盘与窗口图标
 ├─ tools/                  排障脚本（缓存检查、托盘标签修复），非基准测试
 ├─ docs/
-│   └─ architecture.md     本文件
+│   ├─ ARCHITECTURE.md     本文件
+│   ├─ GLOSSARY.md         术语速查（机制词大白话 + 边界数字对齐代码常量）
+│   └─ CACHE.md            页面缓存的键/目录与历史教训
 └─ src/
    ├─ main.rs              启动顺序、命令行参数、退出钩子
    ├─ config.rs            端口与全部超时/阈值常量、内容域域名表
    ├─ certgen.rs           本地 CA：生成/加载、叶子签发、装当前用户根
-   ├─ settings.rs          开关持久化、PAC 接管/还原、git 接管/还原、自启、镜像注册表
-   ├─ webui.rs             工作台：静态页、状态/日志接口、PAC 生成、开关接口
-   ├─ desktop.rs           tao 窗口 + wry(WebView2) + 托盘、单实例 mutex
+   ├─ settings.rs          开关持久化、PAC 接管/还原、git 接管/还原、自启、镜像注册表、下载偏好
+   ├─ webui.rs             工作台：静态页、状态/日志接口、PAC 生成、开关接口、下载接口
+   ├─ desktop.rs           tao 窗口 + wry(WebView2) + 托盘、单实例 mutex、下载弹窗事件
    ├─ logger.rs            环形日志（2000 条）+ crash.log / tray.log
    ├─ fsx.rs               原子写盘（临时文件 + rename）
    ├─ winsec.rs            ca.key / settings.json 的 DACL 收紧
@@ -324,10 +344,8 @@ gitport-github/
    ├─ pool/
    │   ├─ route.rs         二部图装载与键匹配、PAC 名单、master_route 分诊
    │   ├─ edges.rs         边状态机：(ip,键) 冷却
-   │   ├─ mod.rs           取通道入口 get_or_build、串发/竞速、死亡退避、种子表
-   │   ├─ dial.rs          TCP/TLS 握手执行器（boring：Chrome 指纹、SNI 与校验名解耦）
-
-   │   ├─ speed.rs         通道暂缓与换血账本（60s 复验、60s 重建冷却）
+   │   ├─ ledger.rs        h2 通道账本：池按 IP 记账、门房挑最闲、闲置焚毁
+   │   ├─ mod.rs           取通道入口 get_or_build、串发/竞速、死亡退避
    │   └─ seeds.json       内嵌最小路由表（只做首启引导与补边）
    ├─ server/
    │   ├─ mod.rs           监听、CONNECT 分流、明文 HTTP、bogon 过滤、隧道
@@ -335,16 +353,24 @@ gitport-github/
    │   ├─ upstream.rs      h2 通道：池、配额、选路、请求/响应
    │   ├─ status.rs        30s 通道账本（在途/上限、暂缓剩余）
    │   └─ mitm/
-   │       ├─ mod.rs       MITM 主流程：缓冲、善后、缓存失效、写路由
-   │       ├─ switchboard.rs  URL 级分诊（唯一政策点）
-   │       ├─ mirror.rs    镜像链、ECT 竞速、身份头剥除、失败降权
-   │       ├─ direct_split.rs 直连多段（媒体白名单）
-   │       ├─ merge.rs     段合并、让位、补发、偏移校验
-   │       ├─ page_cache.rs 页面缓存（列表页/首页骨架 + 白名单 XHR；仓库页零转换直出，html 永不缓存）
-   │       ├─ asset_store.rs githubassets 资产库（immutable 资产一存永逸，本地透明回放，时代中立）
-   │       ├─ defuse.rs    风控页识别（403 restricted / 400 Whoa）与换 IP
+   │       ├─ mod.rs           MITM 主流程：缓冲、善后、缓存失效、写路由
+   │       ├─ switchboard.rs   URL 级分诊（唯一政策点）：近路/分片/转交/直连
+   │       ├─ shard_fetch.rs   通用分片拉取器：128KB 段并发拉资产/媒体，内存合并
+   │       ├─ mirror_discover.rs 镜像用法模板探测 + fill_template（下载器共用）
+   │       ├─ entry.rs         页面缓存磁盘条目编解码（4B 头长 + json 头 + 体）
+   │       ├─ page_cache.rs    页面缓存：骨架落盘 7 天 + 数据内存 15 分钟
+   │       ├─ defuse.rs        风控页识别（403 restricted / 400 Whoa）与换 IP
    │       ├─ redirect_memo.rs 头像 302 记忆（6 小时 TTL）
-   │       └─ quiet.rs     日志降噪（同 host 只留首条 / 按分钟聚合）
+   │       ├─ quiet.rs         日志降噪（同 host 只留首条 / 按分钟聚合）
+   │       └─ download/        孤岛下载器（见第 6 节）
+   │           ├─ mod.rs       任务生命周期 + 主循环 + tick 编排 + 面板状态
+   │           ├─ channel.rs   通道字典：连接、代次、速度采样、失败计数
+   │           ├─ drive.rs     唤醒泵：建连/发请求/读帧 + 帧落地（写盘+推账本）
+   │           ├─ ledger.rs    段账本：唯一调度真值（起点/终点/游标/持有者）
+   │           ├─ schedule.rs  调度纯函数：水位切尾/三方派发/起步均分/扩容地板
+   │           ├─ probe.rs     并发探测：抢首帧拿总大小，连接用完即弃
+   │           ├─ cache.rs     分片文件：{起点}.part 追加写/截断/自检/合并
+   │           └─ merge.rs     分片拼装纯工具（校验无缺口无重叠）
    └─ tests/               对齐各模块的单元与集成测试
 ```
 
@@ -354,7 +380,7 @@ gitport-github/
 2. `pool/route.rs` → `pool/mod.rs` → `server/upstream.rs`：路由图怎么变成一条连接。
 3. `server/mod.rs`：CONNECT 的四条出口。
 4. `server/mitm/mod.rs` → `switchboard.rs`：解密后按 URL 分诊。
-5. `mirror.rs` → `direct_split.rs` → `merge.rs`：内容域的三件套。镜像与切片统合加速全解（ECT 派发、切片、让位、凭据防护）见 [MIRROR.md](MIRROR.md)。
+5. `shard_fetch.rs`（浏览器侧资产加速）→ `download/mod.rs`（孤岛下载器）：两条加速管线的主入口。
 6. `settings.rs`：系统写入与还原的判定（这里出错最容易被用户察觉）。
 7. `certgen.rs` + `winsec.rs`：安全边界。
 
@@ -363,20 +389,24 @@ gitport-github/
 1. 每 IP 恒 1 条通道；会话域固定同一 IP、不开第二条。
 2. 通道闲置 10 秒焚毁——这是替代探活的机制，不要加回探活。
 3. 段合并只按偏移校验，不按内容；任何"镜像内容可信"的假设都不成立。
-4. 镜像请求必须剥身份头（Cookie/Authorization/Referer/UA）。
+4. 下载器对镜像的请求必须现造新头（Host+UA），不带 Cookie/Authorization——账号凭据不外流。
 5. 系统写入必须能认出"是不是自己写的"，否则还原会改坏用户配置。
 6. CA 只为受管域名签发；ACL 收紧失败必须禁用 MITM。
 7. 代理只绑 `127.0.0.1`；非受管域名只放行 443。
 8. 风控冷却只能到期自愈，不能 `clear()`。
-9. 仓库页 html 永不缓存且零转换直出；资产库逐 URL 回放、时代中立（URL 即内容指纹）——跨发版冻结/换装资产引用会让旧 JS 配新数据白屏（实测），禁止回加。
+9. 页面缓存键含会话身份，跨账号串页是硬伤；仓库页 html 永不缓存且零转换直出（三次白屏教训，见 CACHE.md）。
+10. 下载器的段状态只存账本一份：通道不存区间与游标，磁盘长度==账本游标恒成立——切尾/扩容只改账本，碰文件即回归重叠/零洞。
+11. 下载器修正不读爬坡期的速度：起跑闸门期内不修；无实测速度的通道不参选、不被切——用假速度调度等于瞎修。
+12. 浏览器转交只认无 Range 的发布资产；下载器忙/启动失败必须回落直连，不能让浏览器下载失败。
 
 ## 13. 改动影响面
 
 | 想改 | 牵动 | 容易漏 |
 | --- | --- | --- |
 | 路由语义 | `pool/route.rs`、`routes.json` 兼容、PAC 名单 | `HostMeta`/`IpNode` 回写格式 |
-| 通道策略 | `config.rs` 常量、`get_or_build`、`status.rs` | 常量是架构不是旋钮 |
-| 镜像 | `mirror.rs` 校验与降权、`merge.rs` 段边界 | 新增信任假设必须同时给校验手段 |
-| 缓存 | `page_cache.rs` 键与目录、清盘阈值；`asset_store.rs` 收录门 | 键含会话身份，跨账号串页是硬伤；禁止回加"html 缓存/引用冻结"（白屏教训，见 CACHE.md） |
+| 通道池 | `config.rs` 常量、`pool/mod.rs`、`status.rs` | 常量是架构不是旋钮 |
+| 下载器调度 | `download/schedule.rs`、`mod.rs`（切尾/扩容/回收） | 账本不变量破坏=重叠/零洞；面板生命周期规则 B |
+| 总机转交 | `switchboard.rs` 的 `dl_takes` 名单 | 下载器忙必须回落直连；带 Range 不得误入 |
+| 缓存 | `page_cache.rs` 键与目录、清盘阈值 | 键含会话身份，跨账号串页是硬伤；禁止回加"html 缓存/引用冻结"（白屏教训，见 CACHE.md） |
 | 系统写入 | `settings.rs` 备份/还原判定 | "只还原自己写的"不能松 |
 | CA | `certgen.rs` 签发范围、`winsec.rs` ACL | ACL 失败必须禁用 MITM |
