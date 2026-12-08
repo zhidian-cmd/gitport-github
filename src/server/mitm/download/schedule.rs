@@ -131,9 +131,10 @@ pub fn plan_dispatch(
 }
 
 /// 扩容地板：尾巴至少要值一个新连接的启动成本——(拨号+爬坡)×速度。
-/// 低于这个数的活，新连接还没产出就吃完了，不值一次握手。
+/// 拨号/爬坡是毫秒，先折成秒再乘速度。低于这个数的活，
+/// 新连接还没产出就吃完了，不值一次握手。
 pub fn expand_min_remain(dial_ms: u64, ramp_ms: u64, speed: f64) -> u64 {
-    ((dial_ms + ramp_ms) as f64 * speed) as u64
+    ((dial_ms + ramp_ms) as f64 / 1000.0 * speed) as u64
 }
 
 #[cfg(test)]

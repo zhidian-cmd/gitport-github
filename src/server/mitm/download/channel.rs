@@ -2,7 +2,6 @@
 //! 这里只管连接与测速记账（连接、代次、速度序列、失败计数）；
 //! 段区间与写盘游标的唯一真值在 ledger.rs，本地不存第二份。
 
-use super::ledger::Ledger;
 use crate::robot::h1_channel::H1Channel;
 use crate::util::LogFn;
 use std::collections::VecDeque;
@@ -62,10 +61,6 @@ impl ChanRec {
     /// 速度对外一律取序列最新值（无样本 = 0，不参与派发候选）。
     pub(crate) fn rate(&self) -> f64 {
         self.speeds.back().copied().unwrap_or(0.0)
-    }
-    /// 是否空手（账本里没有它持有的段）——可接新活。
-    pub(crate) fn is_idle(&self, ledger: &Ledger) -> bool {
-        ledger.holder_span(self.id).is_none()
     }
 }
 
