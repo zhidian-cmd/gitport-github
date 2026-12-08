@@ -89,6 +89,7 @@ fn rate_reads_series_newest_only() {
         label: String::new(),
         conn: None,
         body: None,
+        gen: 0,
         start: 0,
         end: 0,
         pos: 0,

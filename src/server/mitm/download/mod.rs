@@ -252,6 +252,8 @@ struct ChanRec {
     conn: Option<H1Channel>,
     /// 当前正在读的响应体；None = 空闲/重连中。
     body: Option<hyper::body::Incoming>,
+    /// 请求代次：每次发新请求 +1；在途结果代次不符即丢弃，防旧段数据写进新段。
+    gen: u64,
     /// 当前段的绝对区间与写盘游标。
     start: u64,
     end: u64,
@@ -596,7 +598,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         tokio::select! {
             Some(wake) = wakes.next() => {
                 match wake {
-                    Wake::Conn(id, result) => {
+                    Wake::Conn(id, gen, result) => {
+                        if reg.find(id).map(|a| a.lock().unwrap().gen != gen).unwrap_or(true) {
+                            let _ = result;
+                            continue;
+                        }
                         match result {
                             Ok(conn) => {
                                 if let Some(arc) = reg.find(id) {
@@ -617,7 +623,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                             }
                         }
                     }
-                    Wake::Sent(id, result) => {
+                    Wake::Sent(id, gen, result) => {
+                        if reg.find(id).map(|a| a.lock().unwrap().gen != gen).unwrap_or(true) {
+                            if let Ok((conn, _)) = result { let _ = conn; }
+                            continue;
+                        }
                         match result {
                             Ok((conn, resp)) => {
                                 let status = resp.status();
@@ -681,9 +691,9 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                             }
                         }
                     }
-                    Wake::Frame(id, body, frame) => {
+                    Wake::Frame(id, gen, body, frame) => {
                         // 一帧到达：同步写盘 + 账本推进 + 记账，无消息、无 await 间隙。
-                        on_frame(&mut ledger, &mut reg, &mut wakes, id, body, frame, &log);
+                        on_frame(&mut ledger, &mut reg, &mut wakes, id, gen, body, frame, &log);
                     }
                 }
                 if ledger.is_complete() {
@@ -750,12 +760,12 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
 
 /// 主循环的异步唤醒：建连、发请求、读帧三件事都是 future，全部塞同一个池。
 enum Wake {
-    /// 建连结果（通道 id, 连接）。
-    Conn(u32, Result<H1Channel, String>),
-    /// 发请求结果（通道 id, 响应头；响应体随带回）。
-    Sent(u32, Result<(H1Channel, hyper::Response<hyper::body::Incoming>), String>),
-    /// 一帧（通道 id, 响应体, 帧结果）；响应体带回以便再次注册。
-    Frame(u32, hyper::body::Incoming, Option<Result<Bytes, hyper::Error>>),
+    /// 建连结果（通道 id, 代次, 连接）。
+    Conn(u32, u64, Result<H1Channel, String>),
+    /// 发请求结果（通道 id, 代次, 响应头；响应体随带回）。
+    Sent(u32, u64, Result<(H1Channel, hyper::Response<hyper::body::Incoming>), String>),
+    /// 一帧（通道 id, 代次, 响应体, 帧结果）；响应体带回以便再次注册。
+    Frame(u32, u64, hyper::body::Incoming, Option<Result<Bytes, hyper::Error>>),
 }
 type WakeFuture = Pin<Box<dyn Future<Output = Wake> + Send>>;
 
@@ -765,15 +775,15 @@ fn pump_span(
     wakes: &mut FuturesUnordered<WakeFuture>,
     log: &LogFn,
 ) {
-    let (id, has_conn, dial_host) = {
+    let (id, gen, has_conn, dial_host) = {
         let g = arc.lock().unwrap();
-        (g.id, g.conn.is_some(), g.dial_host.clone())
+        (g.id, g.gen, g.conn.is_some(), g.dial_host.clone())
     };
     if !has_conn {
         let log2 = log.clone();
         wakes.push(Box::pin(async move {
             let r = probe::open_source(&dial_host, &log2).await;
-            Wake::Conn(id, r)
+            Wake::Conn(id, gen, r)
         }));
     } else {
         send_span(arc, wakes);
@@ -782,7 +792,7 @@ fn pump_span(
 
 /// 用现有连接发本段的 Range 请求。
 fn send_span(arc: &Arc<Mutex<ChanRec>>, wakes: &mut FuturesUnordered<WakeFuture>) {
-    let (id, conn, req) = {
+    let (id, gen, conn, req) = {
         let mut g = arc.lock().unwrap();
         let Some(conn) = g.conn.take() else { return }; // 连接被别的 future 占用时跳过
         let req = match range_req(&g.dial_host, &g.url, g.pos, g.end) {
@@ -792,13 +802,13 @@ fn send_span(arc: &Arc<Mutex<ChanRec>>, wakes: &mut FuturesUnordered<WakeFuture>
                 return;
             }
         };
-        (g.id, conn, req)
+        (g.id, g.gen, conn, req)
     };
     wakes.push(Box::pin(async move {
         // send 借走 &mut conn；返回后把 conn 与响应体一起带回。
         let mut conn = conn;
         let result = conn.send(req, HEAD_BUDGET).await.map(|resp| (conn, resp));
-        Wake::Sent(id, result)
+        Wake::Sent(id, gen, result)
     }));
 }
 
@@ -807,9 +817,11 @@ fn register_frame(
     arc: &Arc<Mutex<ChanRec>>,
     wakes: &mut FuturesUnordered<WakeFuture>,
 ) {
-    let body = arc.lock().unwrap().body.take();
+    let (id, gen, body) = {
+        let mut g = arc.lock().unwrap();
+        (g.id, g.gen, g.body.take())
+    };
     let Some(body) = body else { return };
-    let id = arc.lock().unwrap().id;
     wakes.push(Box::pin(async move {
         let mut b = body;
         // 只取数据帧；尾帧/ trailer 视作体结束。
@@ -821,7 +833,7 @@ fn register_frame(
             Some(Err(e)) => Some(Err(e)),
             None => None,
         };
-        Wake::Frame(id, b, r)
+        Wake::Frame(id, gen, b, r)
     }));
 }
 
@@ -831,11 +843,16 @@ fn on_frame(
     reg: &mut Registry,
     wakes: &mut FuturesUnordered<WakeFuture>,
     id: u32,
+    gen: u64,
     body: hyper::body::Incoming,
     frame: Option<Result<Bytes, hyper::Error>>,
     log: &LogFn,
 ) {
     let Some(arc) = reg.find(id) else { return };
+    // 代次不符 = 旧段的在途帧：直接丢弃，绝不写进新段的文件。
+    if arc.lock().unwrap().gen != gen {
+        return;
+    }
     match frame {
         Some(Ok(data)) => {
             let mut g = arc.lock().unwrap();
@@ -1116,6 +1133,7 @@ fn spawn_chan(reg: &mut Registry, src: usize, seed_conn: Option<H1Channel>, log:
         label: label.clone(),
         conn,
         body: None,
+        gen: 0,
         start: 0,
         end: 0,
         pos: 0,
@@ -1143,6 +1161,7 @@ fn spawn_chan(reg: &mut Registry, src: usize, seed_conn: Option<H1Channel>, log:
 fn start_span(reg: &Registry, id: u32, start: u64, end: u64, log: &LogFn) {
     let Some(arc) = reg.find(id) else { return };
     let mut g = arc.lock().unwrap();
+    g.gen += 1;
     g.start = start;
     g.end = end;
     g.pos = start;
