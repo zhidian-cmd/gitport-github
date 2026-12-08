@@ -769,9 +769,11 @@ pub fn run(args: DesktopArgs) -> ! {
                 if !show_window(&slot) {
                     show_or_open(&slot, elwt, &url, &log);
                 }
-                // 页面切到下载页；hashchange 触发 route()，正在跑的转交任务随即显示。
+                // 页面切到下载页并启动 250ms 轮询——面板从此活刷新，不再是冻结快照。
                 if let Some(wv) = slot.lock().unwrap().wv.as_ref() {
-                    let _ = wv.evaluate_script("location.hash='#download';");
+                    let _ = wv.evaluate_script(
+                        "location.hash='#download'; if(!dlTimer) dlTimer=setInterval(refreshDownload,250);",
+                    );
                 }
             }
             Event::UserEvent(AppEvent::RequestQuit) => do_quit(control_flow),
