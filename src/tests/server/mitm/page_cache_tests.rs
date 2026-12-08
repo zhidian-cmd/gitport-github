@@ -42,6 +42,34 @@ fn search_skeleton_gate_gzip() {
 
 use super::*;
 
+#[test]
+fn sweep_expired_keep_deletes_old_only() {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("gitport_keep_{uniq}"));
+    let keep = dir.join("keep");
+    std::fs::create_dir_all(&keep).expect("建 keep 目录");
+    let old = keep.join("old-page");
+    let fresh = keep.join("fresh-page");
+    std::fs::write(&old, b"x").expect("写旧条目");
+    std::fs::write(&fresh, b"x").expect("写新条目");
+    let past = std::time::SystemTime::now()
+        - std::time::Duration::from_millis(KEEP_MAX_AGE_MS + 60_000);
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&old)
+        .expect("打开旧条目");
+    f.set_times(std::fs::FileTimes::new().set_modified(past))
+        .expect("拨旧 mtime");
+
+    sweep_expired_keep(&dir);
+    assert!(!old.exists(), "过期 keep 应被删");
+    assert!(fresh.exists(), "未过期 keep 必须保留");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 带 no-cache 直通回源；max-age=0 不算；github.com GET 全候选准入。
 #[test]
 fn no_cache_header_bypasses_cache() {

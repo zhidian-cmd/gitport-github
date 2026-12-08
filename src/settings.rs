@@ -311,9 +311,9 @@ pub fn ensure_system_proxy() -> Result<String, String> {
     let pac = pac_url();
     if github_pac() {
         // 备份判定以 last_pac 认自己的残留，不用 is_our_pac。
-        let last = state().last_pac.lock().unwrap().clone();
+        let last = crate::util::lock(&state().last_pac).clone();
         if should_backup_foreign(&cur, &pac, &last) {
-            *state().proxy_backup.lock().unwrap() = cur.clone(); // 备份用户自己的设置
+            *crate::util::lock(&state().proxy_backup) = cur.clone(); // 备份用户自己的设置
         }
         // 不走 cur == pac 早退：重复设置无副作用。
         let note =
@@ -331,7 +331,7 @@ pub fn ensure_system_proxy() -> Result<String, String> {
         mirror_auto_config_url(Some(&pac));
         // 回读确认镜像值写入；未写入时连接级仍生效，需在返回值说明。
         let mirrored = get_auto_config_url(&key).trim() == pac.trim();
-        *state().last_pac.lock().unwrap() = pac.clone(); // 记下我们写的
+        *crate::util::lock(&state().last_pac) = pac.clone(); // 记下我们写的
         refresh_wininet();
         let git_note = ensure_git_proxy();
         save_logged();
@@ -388,8 +388,8 @@ fn force_conn_flags(want: u32) -> Result<(), String> {
 
 /// 还原只动 last_pac 精确匹配的 PAC；失败保留备份并报错，WinINET 失败时补注册表兜底。
 fn restore_or_clear(key: &RegKey) -> Result<(), String> {
-    let backup = state().proxy_backup.lock().unwrap().clone();
-    let last = state().last_pac.lock().unwrap().clone();
+    let backup = crate::util::lock(&state().proxy_backup).clone();
+    let last = crate::util::lock(&state().last_pac).clone();
     let keep_manual = manual_proxy_active(key);
     // 只排除 last_pac，其余备份一律还原。
     if !backup.is_empty() && !pac_is_ours(&backup, &last) {
@@ -427,8 +427,8 @@ fn restore_or_clear(key: &RegKey) -> Result<(), String> {
             ));
         }
     }
-    *state().proxy_backup.lock().unwrap() = String::new();
-    *state().last_pac.lock().unwrap() = String::new();
+    *crate::util::lock(&state().proxy_backup) = String::new();
+    *crate::util::lock(&state().last_pac) = String::new();
     refresh_wininet();
     save_logged();
     Ok(())
@@ -445,7 +445,7 @@ fn manual_proxy_active(key: &RegKey) -> bool {
 
 /// 仅还原上次写入的 PAC，别家不碰。
 fn clear_if_ours(key: &RegKey, cur: &str) -> Result<(), String> {
-    let last = state().last_pac.lock().unwrap().clone();
+    let last = crate::util::lock(&state().last_pac).clone();
     // last_pac 非空即曾接管，镜像被拦也要还原，否则留死 PAC。
     if !pac_is_ours(cur, &last) && !is_our_pac(&last) {
         return Ok(());
@@ -464,7 +464,7 @@ pub fn mitm() -> bool {
 }
 
 pub fn window_rect() -> Option<(i32, i32, i32, i32)> {
-    let v = *state().win_rect.lock().unwrap();
+    let v = *crate::util::lock(&state().win_rect);
     if v[2] < 400 || v[3] < 300 {
         return None;
     }
@@ -472,7 +472,7 @@ pub fn window_rect() -> Option<(i32, i32, i32, i32)> {
 }
 
 pub fn set_window_rect(l: i32, t: i32, w: i32, h: i32) -> Result<(), String> {
-    *state().win_rect.lock().unwrap() = [l, t, w, h];
+    *crate::util::lock(&state().win_rect) = [l, t, w, h];
     save()
 }
 
@@ -735,18 +735,18 @@ fn apply(v: SettingsFile) {
     state()
         .mitm
         .store(v.mitm, std::sync::atomic::Ordering::Relaxed);
-    *state().win_rect.lock().unwrap() = v.win_rect;
-    *state().proxy_backup.lock().unwrap() = v.proxy_backup;
-    *state().git_proxy_backup.lock().unwrap() = v.git_proxy_backup;
-    *state().last_pac.lock().unwrap() = v.last_pac;
-    *state().last_ip.lock().unwrap() = v.last_ip;
+    *crate::util::lock(&state().win_rect) = v.win_rect;
+    *crate::util::lock(&state().proxy_backup) = v.proxy_backup;
+    *crate::util::lock(&state().git_proxy_backup) = v.git_proxy_backup;
+    *crate::util::lock(&state().last_pac) = v.last_pac;
+    *crate::util::lock(&state().last_ip) = v.last_ip;
     state()
         .github_pac
         .store(v.github_pac, std::sync::atomic::Ordering::Relaxed);
     state()
         .download_threads
         .store(v.download_threads, std::sync::atomic::Ordering::Relaxed);
-    *state().worker_mirrors.lock().unwrap() = v.worker_mirrors;
+    *crate::util::lock(&state().worker_mirrors) = v.worker_mirrors;
 }
 
 /// 保存互斥：快照与写盘全程持锁，防旧快照覆写。
@@ -770,14 +770,14 @@ fn save_locked() -> Result<(), String> {
     let data = SettingsFile {
         close_to_tray: s.close_to_tray.load(std::sync::atomic::Ordering::Relaxed),
         mitm: s.mitm.load(std::sync::atomic::Ordering::Relaxed),
-        win_rect: *s.win_rect.lock().unwrap(),
+        win_rect: *crate::util::lock(&s.win_rect),
         github_pac: s.github_pac.load(std::sync::atomic::Ordering::Relaxed),
         download_threads: s.download_threads.load(std::sync::atomic::Ordering::Relaxed),
-        proxy_backup: s.proxy_backup.lock().unwrap().clone(),
-        git_proxy_backup: s.git_proxy_backup.lock().unwrap().clone(),
-        last_pac: s.last_pac.lock().unwrap().clone(),
-        last_ip: s.last_ip.lock().unwrap().clone(),
-        worker_mirrors: s.worker_mirrors.lock().unwrap().clone(),
+        proxy_backup: crate::util::lock(&s.proxy_backup).clone(),
+        git_proxy_backup: crate::util::lock(&s.git_proxy_backup).clone(),
+        last_pac: crate::util::lock(&s.last_pac).clone(),
+        last_ip: crate::util::lock(&s.last_ip).clone(),
+        worker_mirrors: crate::util::lock(&s.worker_mirrors).clone(),
     };
     let json = serde_json::to_string_pretty(&data).map_err(|e| e.to_string())?;
     let p = settings_path();
@@ -793,14 +793,14 @@ fn heal_should_touch(managed: bool, backup: &str) -> bool {
 }
 
 fn heal_stale_proxy() {
-    if !heal_should_touch(github_pac(), &state().proxy_backup.lock().unwrap()) {
+    if !heal_should_touch(github_pac(), &crate::util::lock(&state().proxy_backup)) {
         return;
     }
     let Ok(key) = internet_settings_key() else {
         return;
     };
     let cur = get_auto_config_url(&key);
-    let last = state().last_pac.lock().unwrap().clone();
+    let last = crate::util::lock(&state().last_pac).clone();
     if cur.is_empty() || !pac_is_ours(&cur, &last) {
         // 干净或别家的 PAC 不碰，留给 ensure_system_proxy。
         return;
@@ -1322,7 +1322,7 @@ fn ensure_git_proxy() -> String {
         backups.push(if cur == ours { String::new() } else { cur });
     }
     if backups.iter().any(|b| !b.is_empty()) {
-        *state().git_proxy_backup.lock().unwrap() = backups.join(&GIT_BACKUP_SEP.to_string());
+        *crate::util::lock(&state().git_proxy_backup) = backups.join(&GIT_BACKUP_SEP.to_string());
     }
     for key in GIT_PROXY_KEYS {
         let _ = git_set_key(key, &ours);
@@ -1392,7 +1392,7 @@ fn remove_git_proxy() -> String {
             touched = true;
         }
     }
-    *state().git_proxy_backup.lock().unwrap() = String::new();
+    *crate::util::lock(&state().git_proxy_backup) = String::new();
     save_logged();
     if touched {
         "git 代理已还原".to_string()
@@ -1402,14 +1402,14 @@ fn remove_git_proxy() -> String {
 }
 
 pub fn last_ips() -> Vec<(String, String)> {
-    state().last_ip.lock().unwrap().marks().to_vec()
+    crate::util::lock(&state().last_ip).marks().to_vec()
 }
 
 /// 记录驻留 IP 并同步落盘。
 pub fn set_last_ips(marks: Vec<(String, String)>) {
     let next = LastIpTable::from_marks(marks);
     {
-        let mut st = state().last_ip.lock().unwrap();
+        let mut st = crate::util::lock(&state().last_ip);
         if *st == next {
             return;
         }
@@ -1472,13 +1472,13 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
 
 /// 镜像注册表（settings.json 永久记录）。
 pub fn worker_mirrors() -> Vec<WorkerMirror> {
-    state().worker_mirrors.lock().unwrap().clone()
+    crate::util::lock(&state().worker_mirrors).clone()
 }
 
 /// 测试专用整表覆盖（隔离用）：生产走 set_worker_mirrors（校验+差集+探测）。
 #[cfg(test)]
 pub fn save_worker_mirrors(list: Vec<WorkerMirror>) {
-    *state().worker_mirrors.lock().unwrap() = list;
+    *crate::util::lock(&state().worker_mirrors) = list;
     save_logged();
 }
 
@@ -1487,7 +1487,7 @@ pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<String>, String
     // 读旧表/写新表须同一把锁；写完先放锁再 save()，避免自锁。
     let mut norm: Vec<WorkerMirror> = Vec::new();
     let (result, old_snapshot) = {
-        let mut guard = state().worker_mirrors.lock().unwrap();
+        let mut guard = crate::util::lock(&state().worker_mirrors);
         let old_snapshot = guard.clone();
         for w in list {
             let u = w.url.trim().trim_end_matches('/').to_string();
@@ -1523,7 +1523,7 @@ pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<String>, String
     };
     if let Err(e) = save() {
         // 落盘失败回滚内存，与 set_flag 同语义。
-        *state().worker_mirrors.lock().unwrap() = old_snapshot;
+        *crate::util::lock(&state().worker_mirrors) = old_snapshot;
         return Err(e);
     }
     Ok(result)

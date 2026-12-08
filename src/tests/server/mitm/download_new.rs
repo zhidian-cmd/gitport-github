@@ -62,3 +62,28 @@ fn single_source_takes_all_remaining() {
     assert_eq!(chunk, remaining);
     assert_eq!(probe::PROBE_LEN + chunk, total);
 }
+
+#[test]
+fn target_path_never_overwrites_existing_file() {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("gitport_tp_{uniq}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    let url = "https://github.com/a/b/releases/download/v1/app.exe";
+    std::fs::write(dir.join("app.exe"), b"old").expect("写原文件");
+
+    let p = target_path(dir.to_str().expect("utf8 路径"), url).expect("取保存路径");
+    assert_eq!(
+        p.file_name().and_then(|s| s.to_str()),
+        Some("app (1).exe"),
+        "同名文件必须改名，不能覆盖"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("app.exe")).expect("原文件还在"),
+        b"old"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

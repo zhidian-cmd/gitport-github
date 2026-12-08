@@ -15,7 +15,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 const CACHE_HOST: &str = "github.com";
 
 /// 骨架缓存上限 5MB，满则整盘重来。
-const PAGE_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024;
+const PAGE_CACHE_MAX_BYTES: u64 = 1 * 1024 * 1024;
 const PAGE_CACHE_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const WORKER_CHANNEL_CAP: usize = 64; // 任务筐上限，满则丢弃
 
@@ -951,8 +951,31 @@ fn page_cache_get(key: &str) -> Option<axum::response::Response<BoxBody>> {
 
 // ---------- 内部：容量管理 ----------
 
-/// 攒够 5MB 整盘重来。
+/// 攒够 1MB 整盘重来（首页骨架量很小，1MB 足够，也顺带清掉旧残留）。
 static BYTES_SINCE_WIPE: AtomicU64 = AtomicU64::new(0);
+
+/// 清掉过期 keep（mtime 超过 7 天）；未过期的不动。写 keep 时顺带跑，免旧文件长期堆积。
+fn sweep_expired_keep(dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(entry_dir(dir)) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for e in rd.flatten() {
+        let meta = match e.metadata() {
+            Ok(m) if m.is_file() => m,
+            _ => continue,
+        };
+        let expired = meta
+            .modified()
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_millis() as u64 > KEEP_MAX_AGE_MS)
+            .unwrap_or(false);
+        if expired {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
 
 fn maybe_wipe_on_growth(dir: &std::path::Path, written: usize) {
     let pending = BYTES_SINCE_WIPE.fetch_add(written as u64, Ordering::Relaxed) + written as u64;
@@ -976,7 +999,8 @@ fn write_entry_file(
     hdrs: &[Vec<String>],
 ) -> Result<(), String> {
     let buf = super::entry::encode(key, status, hdrs, body);
-    // 记账口径 = 实际写入量。
+    // 记账口径 = 实际写入量；写前顺带清过期 keep。
+    sweep_expired_keep(dir);
     maybe_wipe_on_growth(dir, buf.len());
     let pages = entry_dir(dir);
     let tmp = dir.join("tmp");

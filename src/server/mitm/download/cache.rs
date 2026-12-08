@@ -1,6 +1,7 @@
 //! 下载缓存：exe 同目录 `.cache/tmp`，每片一个 `{起点}.part`，边下边追加。
 //! 断点 = 该文件当前长度；掐通道后文件留着，续传从「起点 + 长度」接着要。
-//! 全部片到齐后按起点排序拼成目标文件。
+//! 注意：续传只在**单次任务内**成立；`reset()` 会在新任务开始时清空整个 tmp 目录，
+//! 跨任务不接着上次的进度。全部片到齐后按起点排序拼成目标文件。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -78,29 +79,35 @@ pub fn existing_parts() -> Vec<(u64, u64)> {
     out
 }
 
-/// 合并前自检：分片必须从 0 起首尾相接、且总长恰为 total。
-/// 在动目标文件之前把缺口/重叠精确报出来，不写半个坏文件。
-pub fn verify_parts(total: u64) -> Result<(), String> {
-    let parts = existing_parts();
-    if parts.is_empty() {
-        return Err("没有可合并的分片".to_string());
-    }
+/// 连续性检查（预检与合并共用）：分片必须从 0 起首尾相接；返回拼接总长。
+fn contiguous_len(parts: &[(u64, u64)]) -> Result<u64, String> {
     let mut expect = 0u64;
-    for (start, len) in &parts {
+    for (start, len) in parts {
         if *start != expect {
             let detail = if *start > expect {
                 format!("缺失 [{expect}, {start}) 共 {}B", start - expect)
             } else {
                 format!("重叠 [{start}, {expect}) 共 {}B", expect - start)
             };
-            return Err(format!("分片自检失败: 期望起点 {expect}, 实得 {start} ({detail})"));
+            return Err(format!("期望起点 {expect}, 实得 {start} ({detail})"));
         }
         expect += len;
     }
-    if expect != total {
+    Ok(expect)
+}
+
+/// 合并前自检：分片首尾相接、且总长恰为 total。
+/// 在动目标文件之前把缺口/重叠精确报出来，不写半个坏文件。
+pub fn verify_parts(total: u64) -> Result<(), String> {
+    let parts = existing_parts();
+    if parts.is_empty() {
+        return Err("没有可合并的分片".to_string());
+    }
+    let got = contiguous_len(&parts).map_err(|e| format!("分片自检失败: {e}"))?;
+    if got != total {
         return Err(format!(
-            "分片自检失败: 拼接总长 {expect}B != 文件总长 {total}B (差 {}B)",
-            total.abs_diff(expect)
+            "分片自检失败: 拼接总长 {got}B != 文件总长 {total}B (差 {}B)",
+            total.abs_diff(got)
         ));
     }
     Ok(())
@@ -113,22 +120,7 @@ pub fn merge(target: &Path) -> Result<u64, String> {
     if parts.is_empty() {
         return Err("没有可合并的分片".to_string());
     }
-    let mut expect = 0u64;
-    for (start, len) in &parts {
-        if *start != expect {
-            // 精确报出断裂区间：缺失 [expect, start) 或重叠（start < expect）。
-            let detail = if *start > expect {
-                format!("缺失 [{expect}, {start}) 共 {}B", start - expect)
-            } else {
-                format!("重叠 [{start}, {expect}) 共 {}B", expect - start)
-            };
-            let prev = if expect > 0 { format!(", 上一片止于 {expect}") } else { String::new() };
-            return Err(format!(
-                "分片不连续: 期望起点 {expect}, 实得 {start} ({detail}{prev})"
-            ));
-        }
-        expect += len;
-    }
+    contiguous_len(&parts).map_err(|e| format!("分片不连续: {e}"))?;
     let mut out = File::create(target).map_err(|e| format!("创建目标文件失败: {e}"))?;
     let mut written = 0u64;
     for (start, _len) in parts {

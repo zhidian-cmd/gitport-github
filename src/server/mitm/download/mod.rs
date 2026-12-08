@@ -151,17 +151,20 @@ fn resolve_location(base: &str, loc: &str) -> String {
 /// 通道若死守 github.com 只会拿到 302）。镜像若也 3xx 则视为该来源不可用，不在这里处理。
 async fn resolve_final(url: &str, log: &LogFn) -> String {
     let mut cur = url.to_string();
+    // 同 host 跳转复用同一条连接；换 host 或首次才建连。
+    // open_source 会遍历全部候选 IP，不再只押第一个。
+    let mut conn: Option<(String, H1Channel)> = None;
     for _ in 0..6 {
         let host = host_of(&cur);
-        let opened = if let Some(ips) = h1_channel::candidate_ips(&host) {
-            match ips.first() {
-                Some(ip) => h1_channel::open_at(ip, log).await,
-                None => return cur,
+        if conn.as_ref().map(|(h, _)| h != &host).unwrap_or(true) {
+            // 换 host：先放掉旧连接，再按新 host 重开。
+            drop(conn.take());
+            match probe::open_source(&host, log).await {
+                Ok(ch) => conn = Some((host.clone(), ch)),
+                Err(_) => return cur,
             }
-        } else {
-            h1_channel::open_by_name(&host, log).await
-        };
-        let Ok(mut ch) = opened else { return cur };
+        }
+        let ch = &mut conn.as_mut().unwrap().1;
         let Ok(uri) = cur.parse::<http::Uri>() else {
             return cur;
         };
@@ -215,11 +218,27 @@ fn file_name_of(url: &str) -> String {
         .to_string()
 }
 
-/// 保存路径按文件夹处理：建好文件夹，拼上 URL 里自带的文件名，返回完整路径。
+/// 保存路径按文件夹处理：建好文件夹，拼上 URL 里自带的文件名。
+/// 同名已存在时自动加 ` (n)` 后缀，绝不静默覆盖用户已有文件。
 fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
     let folder = std::path::Path::new(dir);
     std::fs::create_dir_all(folder).map_err(|e| format!("创建保存文件夹失败: {e}"))?;
-    Ok(folder.join(file_name_of(url)))
+    let name = file_name_of(url);
+    let first = folder.join(&name);
+    if !first.exists() {
+        return Ok(first);
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, format!(".{e}")),
+        _ => (name.as_str(), String::new()),
+    };
+    for n in 1..=999 {
+        let candidate = folder.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err("同名文件过多(999 个)，请换保存目录".to_string())
 }
 
 /// 一条通道的共享记录。主流程独占结构性写（建/删/掐/状态翻转），
@@ -459,20 +478,30 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         dial_ms: u64,
         ch: H1Channel,
     }
+    // 各家并发建连：10 家里有几家超时时，不再串行叠加等待。
+    let connects = futures_util::future::join_all(mirrors.iter().map(|(host, murl)| {
+        let host = host.clone();
+        let murl = murl.clone();
+        let dial_host = host_of(&murl);
+        let log = log.clone();
+        async move {
+            let result = probe::open_source(&dial_host, &log).await;
+            (host, murl, dial_host, result)
+        }
+    }));
     let mut built: Vec<Built> = Vec::new();
-    for (host, murl) in &mirrors {
-        let dial_host = host_of(murl);
-        match probe::open_source(&dial_host, log).await {
+    for (host, murl, dial_host, result) in connects.await {
+        match result {
             Ok(ch) => {
                 let label = if host == "直连" {
                     format!("直连 {}", ch.ip)
                 } else {
-                    host.clone()
+                    host
                 };
                 built.push(Built {
                     label,
                     dial_host,
-                    url: murl.clone(),
+                    url: murl,
                     ip: ch.ip.clone(),
                     dial_ms: ch.dial_ms,
                     ch,
@@ -1434,3 +1463,7 @@ async fn worker(
 #[cfg(test)]
 #[path = "../../../tests/server/mitm/download_meter.rs"]
 mod meter_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/server/mitm/download_new.rs"]
+mod tests_new;
