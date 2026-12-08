@@ -5,9 +5,6 @@
 //! 原子量下调，通道每帧自查、流到新 end 自停（多写的帧尾截掉），尾巴
 //! `[新end, 旧end)` 入队归别的通道——从构造上不存在并发写，也不需要认领协议。
 
-/// 修正滞回：1.0 = 超水位即切（严格大于），收敛极限。
-pub const HYSTERESIS: f64 = 1.0;
-
 /// 一段连续区间 [start, end)，队列交接单位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -51,8 +48,9 @@ pub struct ChanView {
 /// `水位 = 总剩余 ÷ 总速度`。某通道 ect > 水位×滞回 → 切到 `pos + 水位×速度`，
 /// 只留自己水位那一份，尾巴交出去。慢通道按速度占比自然缩到极小份——
 /// 任何大小照切，不存在字节下限：字节数全部由 (启动延迟)×速度 推导。
+/// 滞回由调用方按进度给：起跑 1.0 狠修盲派账，收尾 1.5 放过贴水位的。
 /// 返回 (通道 id, 新 end)。total_remaining = 无主尾巴 + Σ(各通道 end−pos)。
-pub fn plan_cuts(cands: &[ChanView], total_remaining: u64) -> Vec<(u32, u64)> {
+pub fn plan_cuts(cands: &[ChanView], total_remaining: u64, hysteresis: f64) -> Vec<(u32, u64)> {
     let sum_v: f64 = cands.iter().map(|c| c.speed).filter(|v| *v > 0.0).sum();
     if sum_v <= 0.0 {
         return Vec::new();
@@ -63,7 +61,7 @@ pub fn plan_cuts(cands: &[ChanView], total_remaining: u64) -> Vec<(u32, u64)> {
         .filter(|c| c.speed > 0.0)
         .filter_map(|c| {
             let ect = c.remain as f64 / c.speed;
-            if ect > waterline * HYSTERESIS {
+            if ect > waterline * hysteresis {
                 Some((c.id, c.pos + (waterline * c.speed) as u64))
             } else {
                 None

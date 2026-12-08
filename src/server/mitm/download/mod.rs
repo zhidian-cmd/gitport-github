@@ -489,6 +489,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     }));
 
     // ⑤ 主循环：读帧 → 写盘 + 记账（同步）；tick → 调度 + 算速。
+    let t0_run = Instant::now();
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut no_progress_rounds = 0u32;
@@ -591,6 +592,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                 let done = ledger.done();
                 // TTFB/零速：主循环按 TICK 间的账本游标差算；速度显示走 250ms 独立采样。
                 sample_all(&mut reg, &mut ledger, &log);
+                // 首字节静默回收：不受起跑闸门限制——它是闸门的兜底回收者。
+                reclaim_silent(&mut ledger, &mut reg, &log);
                 set_status(|s| {
                     s.done = done;
                     s.percent = if s.total > 0 { done as f64 / s.total as f64 * 100.0 } else { 0.0 };
@@ -610,14 +613,25 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     if no_progress_rounds >= NO_PROGRESS_ROUNDS {
                         return Err(format!(
                             "长时间无进展（{} 轮约 {} 秒落盘停在 {}B）",
-                            no_progress_rounds, no_progress_rounds * 3 / 2, done
+                            no_progress_rounds, no_progress_rounds / 2, done
                         ));
                     }
                 }
                 let r = ledger.remaining();
-                // 规则① 修正：切尾（账本缩段即全部，不碰文件）。
-                rebalance(&mut ledger, &mut reg, &mut wakes, r, max_chans, log);
-                // 规则② 扩容：切半产活；没空闲通道接就按 ect 建新。
+                // 起跑闸门：爬坡期的速度是慢启动假象，不修；过线后每拍永久修正。
+                // 上限 3s：拖过 3s 还没首字节的按僵尸论处，静默回收会收走它。
+                let max_ttfb = reg
+                    .all()
+                    .iter()
+                    .filter_map(|a| a.lock().unwrap().ttfb_ms)
+                    .max()
+                    .unwrap_or(0);
+                let gate_ms = 1500u64 + max_ttfb.min(3000);
+                if t0_run.elapsed().as_millis() as u64 >= gate_ms {
+                    // 规则① 修正：切尾（账本缩段即全部，不碰文件）。
+                    rebalance(&mut ledger, &mut reg, &mut wakes, r, max_chans, log);
+                }
+                // 规则② 扩容：循环切最臃肿补满 K；不受闸门限制（等样本本来就是它的前置）。
                 expand(&mut ledger, &mut reg, &mut wakes, max_chans, log);
             }
         }
@@ -658,6 +672,29 @@ fn dispatch_idle(
     }
 }
 
+/// 首字节静默回收：持段但迟迟不吐首字节的通道，段交回账本、通道移除。
+/// 零速冻结管"吐过之后"，僵尸判定管"断流之后"，这里管"从头到尾没吭声"。
+/// 宽限 = max(2s, 2×(拨号+爬坡))——覆盖慢拨号+慢首包；反复沉默的源由
+/// fail_count 封印线自然淘汰。不受起跑闸门限制——它是闸门的兜底回收者。
+fn reclaim_silent(ledger: &mut Ledger, reg: &mut Registry, log: &LogFn) {
+    for arc in reg.all() {
+        let g = arc.lock().unwrap();
+        if g.ttfb_ms.is_some() || ledger.holder_span(g.id).is_none() {
+            continue; // 吐过首字节的归零速冻结管；没持段的不归它管
+        }
+        let Some(given) = g.given_at else { continue };
+        let src = g.src;
+        let grace_ms = ((reg.sources[src].dial_ms + reg.sources[src].ramp_ms) * 2).max(2000);
+        if given.elapsed().as_millis() as u64 <= grace_ms {
+            continue;
+        }
+        let id = g.id;
+        drop(g);
+        (log)(&format!("[下载器] 首字节迟迟未到（宽限 {}ms），回收段", grace_ms));
+        fail_span(ledger, reg, id, "首字节超时", log);
+    }
+}
+
 /// 规则① 切尾：账本缩段即全部——文件不动（帧按新终点自停），
 /// 通道无段状态可改，磁盘长度 == 账本游标不被破坏。
 fn rebalance(
@@ -682,7 +719,10 @@ fn rebalance(
             }
         }
     }
-    for (id, cut) in plan_cuts(&cands, total_remaining) {
+    // 滞回斜坡：起跑 1.0 狠修盲派账，收尾 1.5 放过贴水位的（少搅动）。
+    let total = ledger.done() + ledger.remaining();
+    let hyst = 1.0 + 0.5 * (1.0 - total_remaining as f64 / total as f64).max(0.0);
+    for (id, cut) in plan_cuts(&cands, total_remaining, hyst) {
         let Some(arc) = reg.find(id) else { continue };
         let tail = ledger.shrink(id, cut);
         if tail.len() == 0 {
@@ -802,24 +842,26 @@ fn dispatch_tail(
             None => idle.push((g.id, rate, reg.sources[g.src].ramp_ms)),
         }
     }
-    // 建连候选：有实测速度的源（估速取该源通道最快值）；连续失败超限的源不参选。
+    // 建连候选：估速 = 该源人均产出（有样本通道的合计速度÷通道数）——
+    // 被节流的源人均塌陷自动失宠，连接按边际收益摊开，无需硬上限；
+    // 连续失败超限的源不参选。
     let build: Vec<(usize, f64, u64, u64)> = reg
         .sources
         .iter()
         .enumerate()
         .filter(|(_si, s)| s.fail_count < drive::MAX_FAILURES)
-        .map(|(si, s)| {
-            let v = s
-                .chans
-                .iter()
-                .filter_map(|c| {
-                    let r = c.lock().unwrap().rate();
-                    (r > 0.0).then_some(r)
-                })
-                .fold(0.0f64, f64::max);
-            (si, v, s.ramp_ms, s.dial_ms)
+        .filter_map(|(si, s)| {
+            let mut sum = 0.0f64;
+            let mut n = 0u64;
+            for c in &s.chans {
+                let r = c.lock().unwrap().rate();
+                if r > 0.0 {
+                    sum += r;
+                    n += 1;
+                }
+            }
+            (n > 0).then(|| (si, sum / n as f64, s.ramp_ms, s.dial_ms))
         })
-        .filter(|(_, v, _, _)| *v > 0.0)
         .collect();
     match plan_dispatch(piece, &idle, &build, &busy) {
         Some(Assignee::Chan(id)) if ledger.assign(start, id) => {
