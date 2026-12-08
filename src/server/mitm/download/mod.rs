@@ -147,6 +147,11 @@ fn resolve_location(base: &str, loc: &str) -> String {
     loc.to_string()
 }
 
+/// 跟跳只许同 host 或它的子域，防镜像把请求带到任意域。
+fn follow_allowed(base: &str, new: &str) -> bool {
+    new == base || new.ends_with(&format!(".{base}"))
+}
+
 /// 直连地址先跟跳一次到最终地址（github.com release 会 302 到 release-assets，
 /// 通道若死守 github.com 只会拿到 302）。镜像若也 3xx 则视为该来源不可用，不在这里处理。
 async fn resolve_final(url: &str, log: &LogFn) -> String {
@@ -1238,7 +1243,7 @@ fn range_req(
 async fn worker(
     id: u32,
     dial_host: String,
-    url: String,
+    mut url: String,
     ip: String,
     grace_ms: Arc<AtomicU64>,
     mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
@@ -1251,6 +1256,9 @@ async fn worker(
     // 探路赢家交还的连接直接作为第一条连接复用，省一次建连。
     let mut conn: Option<H1Channel> = seed_conn;
     let mut failures = 0u32;
+    // 镜像跟跳：当前 host 与已跳次数（同域最多 3 跳）。
+    let mut current_host = dial_host.clone();
+    let mut hops = 0u32;
     // 已处理的最大代次：队列里残留的旧 Download（段已被切走/重派）一律跳过，不写盘。
     let mut last_gen = 0u64;
     'outer: loop {
@@ -1295,7 +1303,13 @@ async fn worker(
                 continue 'outer;
             }
             if conn.is_none() {
-                match open_chan(&dial_host, &ip, &log).await {
+                // 同 host 复用原 IP 建连；跟跳到子域则按新 host 重新选 IP。
+                let opened = if current_host == dial_host {
+                    open_chan(&current_host, &ip, &log).await
+                } else {
+                    probe::open_source(&current_host, &log).await
+                };
+                match opened {
                     Ok(c) => conn = Some(c),
                     Err(e) => {
                         failures += 1;
@@ -1309,7 +1323,7 @@ async fn worker(
                 }
             }
             let ch = conn.as_mut().unwrap();
-            let Ok(req) = range_req(&dial_host, &url, pos, to) else {
+            let Ok(req) = range_req(&current_host, &url, pos, to) else {
                 let _ = ev.send(Ev::ChanGone(id, "请求构造失败".to_string())).await;
                 return;
             };
@@ -1325,6 +1339,31 @@ async fn worker(
                     continue 'span;
                 }
             };
+            if resp.status().is_redirection() && hops < 3 {
+                let loc = resp
+                    .headers()
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                if let Some(loc) = loc {
+                    let new_url = resolve_location(&url, &loc);
+                    let new_host = host_of(&new_url);
+                    if follow_allowed(&current_host, &new_host) {
+                        drop(resp); // 3xx 体不读，连接作废重开，避免 h1 流错位。
+                        conn = None;
+                        url = new_url;
+                        if new_host != current_host {
+                            current_host = new_host;
+                        }
+                        hops += 1;
+                        (log)(&format!(
+                            "[下载器] {id} 跟跳到 {} (第 {hops} 跳)",
+                            host_of(&url)
+                        ));
+                        continue 'span;
+                    }
+                }
+            }
             if resp.status() != http::StatusCode::PARTIAL_CONTENT {
                 let status = resp.status();
                 let _ = ev.send(Ev::SpanGone(id, format!("期望 206, 实得 {status}"))).await;

@@ -215,6 +215,18 @@ async function refreshDownload() {
   ).join('');
   if (!s.running && clearInterval(dlTimer)) { dlTimer = null; }
 }
+// 选择保存文件夹：后端弹系统目录选择框，回填绝对路径。
+$('dlPick').onclick = async () => {
+  const msg = $('dlMsg');
+  msg.textContent = '选择中…';
+  try {
+    const r = await postJSON('/api/download/pick-folder', {});
+    if (r.ok && r.path) { $('dlPath').value = r.path; msg.textContent = ''; }
+    else if (r.canceled) msg.textContent = '';
+    else msg.textContent = '选择失败';
+  } catch (e) { msg.textContent = '选择失败: ' + e; }
+};
+
 $('dlStart').onclick = async () => {
   const url = $('dlUrl').value.trim();
   const path = $('dlPath').value.trim();
@@ -251,6 +263,9 @@ function applySettings(s) {
 }
 function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
+  // 下载区回填上次的保存目录与线程数。
+  if ($('dlPath') && s.downloadPath) $('dlPath').value = s.downloadPath;
+  if ($('dlThreads') && s.downloadThreads > 0) $('dlThreads').value = s.downloadThreads;
   renderMirrors();
 }
 /* 一次 /api/settings 喂两边：开关回显 + 镜像列表（启动与切页都不再拉两次） */

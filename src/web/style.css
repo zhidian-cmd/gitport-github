@@ -220,6 +220,11 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
            transition:border-color .15s}
 .dl-select:focus{border-color:var(--green-line)}
 .dl-dir{flex:1;min-width:220px;margin-top:0;max-width:none}
+/* 保存路径 + 选择 + 线程数同一行；线程数窄输入，不再独占一行 */
+.dl-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:9px}
+.dl-label{font-size:13px;color:var(--sub);flex-shrink:0}
+.dl-threads{width:72px;max-width:72px;flex-shrink:0;margin-top:0;padding-left:9px;padding-right:6px}
+#dlPick{flex-shrink:0}
 
 /* ---------- IDM 进度对话框复刻 ----------
    一比一 IDM Download progress：亮灰窗体 + 蓝色渐变标题条 + 绿格纹总进度条

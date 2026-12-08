@@ -64,6 +64,15 @@ fn single_source_takes_all_remaining() {
 }
 
 #[test]
+fn follow_allowed_only_same_or_subdomain() {
+    assert!(follow_allowed("gh-proxy.org", "gh-proxy.org"));
+    assert!(follow_allowed("gh-proxy.org", "cdn.gh-proxy.org"));
+    assert!(!follow_allowed("gh-proxy.org", "evil.com"));
+    assert!(!follow_allowed("gh-proxy.org", "gh-proxy.org.evil.com"));
+    assert!(!follow_allowed("gh-proxy.org", "evilgh-proxy.org"));
+}
+
+#[test]
 fn target_path_never_overwrites_existing_file() {
     let uniq = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

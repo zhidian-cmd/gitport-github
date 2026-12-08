@@ -23,6 +23,8 @@ struct SettingsState {
     github_pac: std::sync::atomic::AtomicBool,
     /// 下载器通道数上限（0=自动按文件大小，封顶 16）；settings.json 手改生效。
     download_threads: std::sync::atomic::AtomicU32,
+    /// 上次使用的下载保存目录，UI 回填用。
+    download_path: Mutex<String>,
     win_rect: Mutex<[i32; 4]>,
     proxy_backup: Mutex<String>,
     // 最后写入的 PAC URL，用于区分自身残留。
@@ -88,6 +90,7 @@ fn state() -> &'static SettingsState {
         mitm: std::sync::atomic::AtomicBool::new(false),
         github_pac: std::sync::atomic::AtomicBool::new(false),
         download_threads: std::sync::atomic::AtomicU32::new(0),
+        download_path: Mutex::new(String::new()),
         win_rect: Mutex::new([0; 4]),
         proxy_backup: Mutex::new(String::new()),
         last_pac: Mutex::new(String::new()),
@@ -129,6 +132,22 @@ pub fn download_threads() -> u32 {
     state()
         .download_threads
         .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 上次使用的下载保存目录。
+pub fn download_path() -> String {
+    crate::util::lock(&state().download_path).clone()
+}
+
+/// 保存下载目录（UI 选择或手填后调用）。
+pub fn set_download_path(p: String) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let prev = std::mem::replace(&mut *crate::util::lock(&state().download_path), p);
+    if let Err(e) = save_locked() {
+        *crate::util::lock(&state().download_path) = prev;
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// 线程数写入（0=自动），settings.json 持久化。
@@ -633,6 +652,9 @@ struct SettingsFile {
     github_pac: bool,
     #[serde(deserialize_with = "lenient")]
     download_threads: u32,
+    /// 上次使用的下载保存目录。
+    #[serde(deserialize_with = "lenient")]
+    download_path: String,
     #[serde(deserialize_with = "lenient")]
     proxy_backup: String,
     /// git 代理原值备份（http\u{1}https 两段），恢复后清空。
@@ -746,6 +768,7 @@ fn apply(v: SettingsFile) {
     state()
         .download_threads
         .store(v.download_threads, std::sync::atomic::Ordering::Relaxed);
+    *crate::util::lock(&state().download_path) = v.download_path;
     *crate::util::lock(&state().worker_mirrors) = v.worker_mirrors;
 }
 
@@ -773,6 +796,7 @@ fn save_locked() -> Result<(), String> {
         win_rect: *crate::util::lock(&s.win_rect),
         github_pac: s.github_pac.load(std::sync::atomic::Ordering::Relaxed),
         download_threads: s.download_threads.load(std::sync::atomic::Ordering::Relaxed),
+        download_path: crate::util::lock(&s.download_path).clone(),
         proxy_backup: crate::util::lock(&s.proxy_backup).clone(),
         git_proxy_backup: crate::util::lock(&s.git_proxy_backup).clone(),
         last_pac: crate::util::lock(&s.last_pac).clone(),

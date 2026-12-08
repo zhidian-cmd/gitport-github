@@ -111,6 +111,10 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             axum::routing::post(api_github_pac),
         )
         .route("/api/show", axum::routing::post(api_show))
+        .route(
+            "/api/download/pick-folder",
+            axum::routing::post(api_pick_folder),
+        )
         .route("/api/download", axum::routing::post(api_download).get(api_download_status))
         .route(
             "/api/probe",
@@ -374,6 +378,10 @@ async fn api_download(
             return write_json(&serde_json::json!({"ok": false, "error": format!("线程数保存失败: {e}")}));
         }
     }
+    // 路径记忆：下次打开页面回填。
+    if let Err(e) = settings::set_download_path(path.clone()) {
+        return write_json(&serde_json::json!({"ok": false, "error": format!("保存路径记忆失败: {e}")}));
+    }
     match crate::server::mitm::download::start(url, path, st.log_fn()) {
         Ok(()) => write_json(&serde_json::json!({"ok": true})),
         Err(e) => write_json(&serde_json::json!({"ok": false, "error": e})),
@@ -461,6 +469,8 @@ struct SettingsResp {
     close_to_tray: bool,
     #[serde(rename = "githubPAC")]
     github_pac: bool,
+    download_threads: u32,
+    download_path: String,
     worker_mirrors: Vec<crate::settings::WorkerMirror>,
 }
 
@@ -469,8 +479,55 @@ async fn api_settings() -> Response {
         autostart: settings::autostart_enabled(),
         close_to_tray: settings::close_to_tray(),
         github_pac: settings::github_pac(),
+        download_threads: settings::download_threads(),
+        download_path: settings::download_path(),
         worker_mirrors: settings::worker_mirrors(),
     })
+}
+
+/// 弹系统目录选择框（阻塞调用放 spawn_blocking，别卡 axum 线程）。
+async fn api_pick_folder() -> Response {
+    let picked = tokio::task::spawn_blocking(pick_folder_blocking)
+        .await
+        .ok()
+        .flatten();
+    match picked {
+        Some(path) => write_json(&serde_json::json!({"ok": true, "path": path})),
+        None => write_json(&serde_json::json!({"ok": false, "canceled": true})),
+    }
+}
+
+/// Windows 原生“选择文件夹”对话框；取消返回 None。
+fn pick_folder_blocking() -> Option<String> {
+    use windows::core::{w, PWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+        BROWSEINFOW,
+    };
+    unsafe {
+        let mut display = [0u16; 260];
+        let bi = BROWSEINFOW {
+            hwndOwner: HWND::default(),
+            pszDisplayName: PWSTR(display.as_mut_ptr()),
+            lpszTitle: w!("选择下载保存文件夹"),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            ..Default::default()
+        };
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut path = [0u16; 260];
+        let ok = SHGetPathFromIDListW(pidl, &mut path);
+        CoTaskMemFree(Some(pidl as *const _));
+        if !ok.as_bool() {
+            return None;
+        }
+        let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+        Some(String::from_utf16_lossy(&path[..len]))
+    }
 }
 
 async fn api_show() -> Response {
