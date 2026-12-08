@@ -82,30 +82,35 @@ fn speed_series_caps_at_sixteen_newest() {
 
 #[test]
 fn rate_reads_series_newest_only() {
-    // 构造一条只有序列的记录（其余字段占位），验证 rate() = 序列最新值。
-    let (tx, _rx) = mpsc::unbounded_channel::<Cmd>();
-    let rec = ChanRec {
+    // 速度序列只取最新值：用一个最简 ChanRec（连接占位由 helper 造）。
+    let mut rec = ChanRec {
         id: 0,
         src: 0,
         label: String::new(),
-        busy: true,
+        conn: None,
+        body: None,
+        start: 0,
+        end: 0,
+        pos: 0,
+        file: None,
+        url: String::new(),
+        dial_host: String::new(),
         ttfb_ms: Some(1),
         head_bytes: None,
         speeds: VecDeque::from(vec![100.0, 250.0, 500.0]),
-        produced: Arc::new(AtomicU64::new(0)),
         given_at: None,
-        cmd_tx: tx,
-        handle: None,
         written: 0,
         ever_out: true,
         zero_streak: 0,
-        killed: Arc::new(AtomicBool::new(false)),
-        grace_ms: Arc::new(AtomicU64::new(2000)),
-        cut_off: Arc::new(AtomicU64::new(u64::MAX)),
-        meter_gen: 0,
-        meter_handle: None,
+        last_pos: 0,
+        failures: 0,
+        reconnects: 0,
+        last_byte: None,
+        span_t0: Instant::now(),
     };
     assert_eq!(rec.rate(), 500.0, "只取最新值，不取均值/窗口");
+    rec.speeds.clear();
+    assert_eq!(rec.rate(), 0.0, "无样本不参与派发");
 }
 
 // ---- 端到端：账本游标 == 分片文件长度，release 重派不重叠不遗漏 ------------------------------
