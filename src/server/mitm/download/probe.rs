@@ -1,6 +1,7 @@
 //! 探路：工厂把第一批连接建好后外包竞速——每条发 Range 0-8191，
 //! 谁的第一个数据帧先到谁赢；读赢家 content-range 得总大小，首片按实际到货记
-//! （可能小于 8192，甚至 0）。输家连接就地断，赢家连接连同首片交还复用。
+//! （可能小于 8192，甚至 0）。探测连接使命到此为止就地断——起步通道的连接
+//! 在探路期已各自备好，首字节一到零等待发车。
 //! 职责到「total + 赢家首片」为止，之后归主流程。
 
 use crate::robot::h1_channel::{self, H1Channel};
@@ -17,8 +18,6 @@ pub const PROBE_LEN: u64 = 8 * 1024;
 const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// 收体整体预算（超时用已到部分）。
 const BODY_BUDGET: Duration = Duration::from_secs(30);
-/// 赢家定后等输家收尾的宽限：8KB 读净只要毫秒级，超时才弃连接。
-const LOSE_DRAIN: Duration = Duration::from_secs(2);
 
 /// 探路产出：总大小、赢家来源下标、首字节毫秒、实际首片。
 pub struct ProbeOut {
@@ -79,12 +78,9 @@ pub async fn open_source(host: &str, log: &LogFn) -> Result<H1Channel, String> {
 }
 
 /// 在一批已建好的连接上并发竞速。
-/// `chans`: (来源下标, 连接, 该源 url)。返回赢家产出 + 全部竞速完的连接（按来源下标），
-/// 起步通道全量复用，不再重拨。
-pub async fn race(
-    chans: Vec<(u32, H1Channel, String)>,
-    log: &LogFn,
-) -> Result<(ProbeOut, Vec<(u32, H1Channel)>), String> {
+/// `chans`: (来源下标, 连接, 该源 url)。返回赢家产出（总大小 + 首片）；
+/// 探测连接使命完成即弃——起步通道的连接探路期已各自备好。
+pub async fn race(chans: Vec<(u32, H1Channel, String)>, log: &LogFn) -> Result<ProbeOut, String> {
     if chans.is_empty() {
         return Err("探路没有可用连接".to_string());
     }
@@ -127,7 +123,7 @@ pub async fn race(
                             first = false;
                         }
                         // 首片只留前 PROBE_LEN 字节，但继续读到流尽——
-                        // 这条连接要交还复用，H1.1 下一条请求前必须把响应体读干净。
+                        // 赢家首片入账用；这条连接探测完即弃。
                         let take = (PROBE_LEN as usize).saturating_sub(buf.len()).min(d.len());
                         buf.extend_from_slice(&d[..take]);
                     }
@@ -141,48 +137,32 @@ pub async fn race(
     }
     drop(tx);
 
-    let mut conns: Vec<(u32, H1Channel)> = Vec::new();
-    // 第一个首帧到达者赢；路上到的 Done 连接顺手收下。
+    // 第一个首帧到达者赢。
     let (winner, ttfb_ms, total) = loop {
         match rx.recv().await {
             Some(PEvent::First(idx, t, tot)) => break (idx, t, tot),
-            Some(PEvent::Done(idx, _tot, _head, ch)) => conns.push((idx, ch)),
+            Some(PEvent::Done(..)) => continue,
             None => return Err("所有来源都没拿到首帧".to_string()),
         }
     };
-    // 等赢家收体结束（用已到部分），它的连接随 Done 交还。
-    let head = loop {
+    // 等赢家收体结束（用已到部分）拿首片；其余探测连接就地掐。
+    loop {
         match rx.recv().await {
-            Some(PEvent::Done(idx, _tot, head, ch)) => {
-                let is_winner = idx == winner;
-                conns.push((idx, ch));
-                if is_winner {
-                    break head;
+            Some(PEvent::Done(idx, _tot, head, ch)) if idx == winner => {
+                for (i, h) in &handles {
+                    if *i != winner {
+                        h.abort();
+                    }
                 }
+                let _ = ch; // 赢家探测连接：探测流已读净，起步通道用自己备好的连接
+                (log)(&format!(
+                    "[探路] 首帧赢家源 {winner} (首字节 {ttfb_ms}ms, 首片 {}B, 总 {total}B)",
+                    head.len()
+                ));
+                return Ok(ProbeOut { total, winner, ttfb_ms, head });
             }
             Some(_) => continue,
             None => return Err("赢家收体未完成".to_string()),
         }
-    };
-    // 宽限：等其余家把 8KB 读净（毫秒级），连接全量交还；超时才就地掐。
-    let deadline = Instant::now() + LOSE_DRAIN;
-    while conns.len() < n {
-        let remain = deadline.saturating_duration_since(Instant::now());
-        match tokio::time::timeout(remain, rx.recv()).await {
-            Ok(Some(PEvent::Done(idx, _tot, _head, ch))) => conns.push((idx, ch)),
-            Ok(Some(_)) | Ok(None) | Err(_) => break,
-        }
     }
-    for (i, h) in &handles {
-        if !conns.iter().any(|(idx, _)| idx == i) {
-            h.abort();
-        }
-    }
-    (log)(&format!(
-        "[探路] 首帧赢家源 {winner} (首字节 {ttfb_ms}ms, 首片 {}B, 总 {total}B), 连接复用 {}/{}",
-        head.len(),
-        conns.len(),
-        n
-    ));
-    Ok((ProbeOut { total, winner, ttfb_ms, head }, conns))
 }

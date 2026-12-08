@@ -1,5 +1,6 @@
 //! 孤岛下载器：不挂代理总机、不转发浏览器 Range。
-//! ① 探路：8KB 并发竞速，首字节赢；全部竞速完的连接交回复用（输家不再重拨）。
+//! ① 探路：每源并发建两条连接（一条参赛、一条留给起步通道），8KB 并发竞速首字节赢；
+//!    起步要用的连接在探路期就备好，首字节一到零等待零重拨发车。
 //! ② 三步模型：起步按来源数均分大段（测速可靠）→ 修正每 tick 跑（水位填充切尾，
 //!    快源多拿慢源少拿）→ 扩容按 UI 线程数 K 补满（忙通道切半产活，没空闲通道接
 //!    就按 ect 建新通道）。
@@ -282,14 +283,18 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     }
     mirrors.push(("直连".to_string(), direct_url));
 
-    // ① 工厂先建第一批连接（每源一条），建连失败的来源当场淘汰。
+    // ① 工厂先建第一批连接（每源两条并发：一条参赛探测，一条留给起步通道）。
+    // 这批起步通道是确定性要的，建连全部压在探路期并行备好——首字节一到零等待发车。
     struct Built {
         label: String,
         dial_host: String,
         url: String,
         ip: String,
         dial_ms: u64,
+        /// 参赛探测连接。
         ch: H1Channel,
+        /// 起步通道的现成连接（拨失败则 None，起步时兜底补拨）。
+        chan_ch: Option<H1Channel>,
     }
     // 各家并发建连：10 家里有几家超时时，不再串行叠加等待。
     let connects = futures_util::future::join_all(mirrors.iter().map(|(host, murl)| {
@@ -298,19 +303,26 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         let dial_host = host_of(&murl);
         let log = log.clone();
         async move {
-            let result = probe::open_source(&dial_host, &log).await;
-            (host, murl, dial_host, result)
+            let probe = probe::open_source(&dial_host, &log);
+            let chan = probe::open_source(&dial_host, &log);
+            // 两个连接先各自 poll 完（借用结束），再搬运归集。
+            let probe = probe.await;
+            let chan = chan.await;
+            (host, murl, dial_host, probe, chan)
         }
     }));
     let mut built: Vec<Built> = Vec::new();
-    for (host, murl, dial_host, result) in connects.await {
-        match result {
+    for (host, murl, dial_host, probe, chan) in connects.await {
+        match probe {
             Ok(ch) => {
                 let label = if host == "直连" {
                     format!("直连 {}", ch.ip)
                 } else {
-                    host
+                    host.clone()
                 };
+                if let Err(e) = &chan {
+                    (log)(&format!("[探路] {host} 起步通道连接失败（起步时补拨）: {e}"));
+                }
                 built.push(Built {
                     label,
                     dial_host,
@@ -318,6 +330,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     ip: ch.ip.clone(),
                     dial_ms: ch.dial_ms,
                     ch,
+                    chan_ch: chan.ok(),
                 });
             }
             Err(e) => (log)(&format!("[探路] {host} 建连失败: {e}")),
@@ -326,21 +339,25 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     if built.is_empty() {
         return Err("没有来源建连成功".to_string());
     }
-    // 元信息与连接分家：连接交给 race 竞速，元信息留着建工厂。
+    // 元信息与连接分家：探测连接交给 race 竞速，起步通道的连接留着发车，元信息建工厂。
     let built_meta: Vec<(String, String, String, String, u64)> = built
         .iter()
         .map(|b| {
             (b.label.clone(), b.dial_host.clone(), b.url.clone(), b.ip.clone(), b.dial_ms)
         })
         .collect();
+    let mut chan_conns: Vec<Option<H1Channel>> = Vec::new();
+    for b in &mut built {
+        chan_conns.push(b.chan_ch.take());
+    }
     let race_chans: Vec<(u32, H1Channel, String)> = built
         .into_iter()
         .enumerate()
         .map(|(i, b)| (i as u32, b.ch, b.url))
         .collect();
 
-    // 外包竞速：首帧先到者赢；全部竞速完的连接交回，起步通道全量复用。
-    let (probe_out, race_conns) = probe::race(race_chans, log).await?;
+    // 外包竞速：首帧先到者赢；起步通道的连接探路期已备好，赢家一出即刻发车。
+    let probe_out = probe::race(race_chans, log).await?;
     let total = probe_out.total;
     let head = probe_out.head;
     let winner = probe_out.winner as usize;
@@ -401,13 +418,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         .take(n0)
         .map(|s| (s.start, s.end))
         .collect();
-    let mut conns_by_src: std::collections::HashMap<u32, H1Channel> =
-        race_conns.into_iter().collect();
     let mut wakes: FuturesUnordered<WakeFuture> = FuturesUnordered::new();
     for (j, (start, _end)) in initial.iter().enumerate() {
         let si = order[j];
-        // 竞速完的连接按来源对号入座：不再掐掉重拨，起步零额外握手。
-        let seed_conn = conns_by_src.remove(&(si as u32));
+        // 探路期备好的连接对号入座：起步零等待零重拨。
+        let seed_conn = chan_conns[si].take();
         let id = spawn_chan(&mut reg, si, seed_conn, log);
         if si == winner {
             reg.find(id).unwrap().lock().unwrap().head_bytes = Some(head.len() as u64);
