@@ -199,8 +199,11 @@ async function refreshDownload() {
   let s;
   try { s = await (await fetch('/api/download')).json(); } catch (e) { return; }
   const box = $('dlProgress');
-  if (!s || !s.running && (!s.stage || s.stage === '空闲')) {
+  if (!s || !s.running) {
+    // 面板只在下载进行中显示：完成/失败/空闲一律隐藏并停轮询。
     if (box) box.style.display = 'none';
+    clearInterval(dlTimer);
+    dlTimer = null;
     return;
   }
   if (box) box.style.display = 'block';
@@ -213,7 +216,6 @@ async function refreshDownload() {
   $('dlChannels').innerHTML = chans.map(c =>
     '<div class="meta">' + esc(c.label) + ' — ' + fmtBytes(c.done || 0) + (c.alive ? ' · 进行中' : ' · 已停') + '</div>'
   ).join('');
-  if (!s.running && clearInterval(dlTimer)) { dlTimer = null; }
 }
 // 选择保存文件夹：后端弹系统目录选择框，回填绝对路径。
 $('dlPick').onclick = async () => {
@@ -400,7 +402,7 @@ async function runProbe(btn) {
 $('probeBtn').onclick = () => runProbe($('probeBtn'));
 
 /* ---------- 启动 ---------- */
-route(); refreshStatus(); refreshLogs(); refreshSettings();
+route(); refreshStatus(); refreshLogs(); refreshSettings(); refreshDownload();
 // 页面在后台(挂托盘/切走)时完全停轮询 —— 后台零请求
 setInterval(() => { if (!document.hidden) refreshStatus(); }, 2000);
 setInterval(() => { if (!document.hidden) refreshLogs(); }, 2000);
