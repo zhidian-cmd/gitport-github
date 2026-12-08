@@ -1,7 +1,6 @@
-/* GitPort GitHub 工作台 · 深色控制台主题
-   设计语言: 近黑的蓝灰底, 唯一信号色 GitHub 绿(连通/运行/主操作),
-   危险红/警示琥珀只做状态。IP·延迟·端口·日志·规则一律等宽字体,
-   卡片 12px 圆角 + 1px 细线分层, 无阴影堆叠。 */
+﻿/* GitPort GitHub 宸ヤ綔鍙?路 娣辫壊鎺у埗鍙颁富棰?   璁捐璇█: 杩戦粦鐨勮摑鐏板簳, 鍞竴淇″彿鑹?GitHub 缁?杩為€?杩愯/涓绘搷浣?,
+   鍗遍櫓绾?璀︾ず鐞ョ弨鍙仛鐘舵€併€侷P路寤惰繜路绔彛路鏃ュ織路瑙勫垯涓€寰嬬瓑瀹藉瓧浣?
+   鍗＄墖 12px 鍦嗚 + 1px 缁嗙嚎鍒嗗眰, 鏃犻槾褰卞爢鍙犮€?*/
 
 :root{
   --bg:#0b0e14;
@@ -26,10 +25,9 @@
 }
 
 *{box-sizing:border-box;margin:0}
-/* 根滚动器锁死: 本机 Edge WebView2 154 根滚动器滚动时底部 scrollY px 不重绘
-   (呈现 bug, CDP 实测 painted = viewport - scrollY)。滚动一律走 .views/.nav
-   内部滚动层(合成路径不同, 实测全帧正常)。html 溢出源于 body 内不可见溢出物,
-   锁死后滚轮链接再也不会把根滚动器滚出 0。 */
+/* 鏍规粴鍔ㄥ櫒閿佹: 鏈満 Edge WebView2 154 鏍规粴鍔ㄥ櫒婊氬姩鏃跺簳閮?scrollY px 涓嶉噸缁?   (鍛堢幇 bug, CDP 瀹炴祴 painted = viewport - scrollY)銆傛粴鍔ㄤ竴寰嬭蛋 .views/.nav
+   鍐呴儴婊氬姩灞?鍚堟垚璺緞涓嶅悓, 瀹炴祴鍏ㄥ抚姝ｅ父)銆俬tml 婧㈠嚭婧愪簬 body 鍐呬笉鍙婧㈠嚭鐗?
+   閿佹鍚庢粴杞摼鎺ュ啀涔熶笉浼氭妸鏍规粴鍔ㄥ櫒婊氬嚭 0銆?*/
 html{overflow:hidden}
 html,body{height:100%}
 body{
@@ -38,7 +36,7 @@ body{
   -webkit-font-smoothing:antialiased;
 }
 ::selection{background:rgba(63,185,80,.28)}
-/* 极淡噪点纹理：削弱大面积纯色面板的"反光感"（静态层，零 JS 开销） */
+/* 鏋佹贰鍣偣绾圭悊锛氬墛寮卞ぇ闈㈢Н绾壊闈㈡澘鐨?鍙嶅厜鎰?锛堥潤鎬佸眰锛岄浂 JS 寮€閿€锛?*/
 body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;opacity:.022;
   background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2'/></filter><rect width='160' height='160' filter='url(%23n)' opacity='0.6'/></svg>")}
 :focus-visible{outline:2px solid var(--green-line);outline-offset:2px;border-radius:6px}
@@ -48,7 +46,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 *::-webkit-scrollbar-thumb:hover{background:#2c3644}
 *::-webkit-scrollbar-track{background:transparent}
 
-/* ---------- 侧栏 ---------- */
+/* ---------- 渚ф爮 ---------- */
 .side{display:flex;flex-direction:column;background:var(--bg-side);border-right:1px solid var(--line);min-height:0}
 .brand{display:flex;flex-direction:column;align-items:center;gap:6px;padding:16px 8px 12px;text-align:center}
 .mark{width:24px;height:24px;color:var(--green);flex-shrink:0}
@@ -58,7 +56,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .nav{flex:1;padding:2px 8px;display:flex;flex-direction:column;gap:2px;overflow-y:auto;min-height:0}
 .nav-group{font-size:10px;color:var(--faint);letter-spacing:.08em;padding:14px 8px 6px}
 .nav-group:first-child{padding-top:4px}
-/* 两字分散到按钮两端：宽度随侧栏拉伸，间距不固定；分组标题不套此类，保持原样 */
+/* 涓ゅ瓧鍒嗘暎鍒版寜閽袱绔細瀹藉害闅忎晶鏍忔媺浼革紝闂磋窛涓嶅浐瀹氾紱鍒嗙粍鏍囬涓嶅姝ょ被锛屼繚鎸佸師鏍?*/
 .item{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:8px;
       font-size:15px;color:var(--mid);text-decoration:none;transition:background .15s,color .15s}
 .item:hover{background:var(--panel-2);color:var(--txt)}
@@ -71,7 +69,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
   70%{box-shadow:0 0 0 7px rgba(63,185,80,0)}
   100%{box-shadow:0 0 0 0 rgba(63,185,80,0)}
 }
-/* ---------- 主区 ---------- */
+/* ---------- 涓诲尯 ---------- */
 .main{display:flex;flex-direction:column;min-width:0;min-height:0;
       background:radial-gradient(1100px 280px at 72% -100px,rgba(63,185,80,.05),transparent 60%),var(--bg)}
 .topbar{min-height:44px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;
@@ -88,7 +86,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 }
 #view-logs.active{display:flex;flex-direction:column;height:100%}
 
-/* ---------- 通用件 ---------- */
+/* ---------- 閫氱敤浠?---------- */
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;
        padding:20px;margin-bottom:16px}
 .panel h2{font-size:13.5px;font-weight:600;color:var(--txt)}
@@ -98,7 +96,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px}
 .head-row{margin-top:0}
 .view-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
-#view-logs .view-toolbar{margin-bottom:4px} /* 日志页：工具栏贴紧日志框，多让出显示空间 */
+#view-logs .view-toolbar{margin-bottom:4px} /* 鏃ュ織椤碉細宸ュ叿鏍忚创绱ф棩蹇楁锛屽璁╁嚭鏄剧ず绌洪棿 */
 .view-toolbar .hint{margin:0}
 
 .btn{border:1px solid var(--line-strong);background:var(--panel-2);border-radius:8px;
@@ -112,8 +110,8 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .btn.danger:hover{background:var(--red-soft);border-color:var(--red)}
 .btn.sm{padding:4px 12px;font-size:12px}
 
-/* ---------- 概览 ---------- */
-/* 曾为两列 grid（1.25fr 1fr）但只剩一个子卡片 → 右侧永远空半页，改全宽单卡（2026-10-18） */
+/* ---------- 姒傝 ---------- */
+/* 鏇句负涓ゅ垪 grid锛?.25fr 1fr锛変絾鍙墿涓€涓瓙鍗＄墖 鈫?鍙充晶姘歌繙绌哄崐椤碉紝鏀瑰叏瀹藉崟鍗★紙2026-10-18锛?*/
 .hero-addr{display:flex;flex-direction:column}
 .addr-row{display:flex;align-items:center;gap:14px;margin-top:10px;flex-wrap:wrap;cursor:pointer}
 .addr{font-family:var(--mono);font-size:27px;font-weight:600;letter-spacing:-.01em;color:var(--txt);transition:color .15s}
@@ -134,7 +132,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
        background:var(--panel-2);border:1px solid var(--line-strong);color:var(--faint)}
 .badge.on{background:var(--green-soft);border-color:var(--green-line);color:var(--green)}
 
-/* ---------- 设置 ---------- */
+/* ---------- 璁剧疆 ---------- */
 .feature-card{display:flex;align-items:center;gap:20px;background:var(--panel);
               border:1px solid var(--line);border-radius:12px;padding:20px;margin-bottom:14px;
               transition:border-color .15s,transform .15s}
@@ -142,25 +140,25 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .feature-info{flex:1;min-width:0}
 .feature-info p{font-size:12.5px;color:var(--faint);line-height:1.75;margin-top:7px}
 .feature-card .btn{flex-shrink:0;min-width:96px}
-/* 自建镜像：地址输入框 + 行操作 */
+/* 鑷缓闀滃儚锛氬湴鍧€杈撳叆妗?+ 琛屾搷浣?*/
 .text-input{margin-top:9px;width:100%;max-width:460px;background:var(--panel-2);border:1px solid var(--line-strong);
             border-radius:8px;padding:8px 11px;font:12.5px var(--mono);color:var(--txt);outline:none;
             transition:border-color .15s}
 .text-input:focus{border-color:var(--green-line)}
-/* 孤岛下载器：字段 + 进度条 */
+/* 瀛ゅ矝涓嬭浇鍣細瀛楁 + 杩涘害鏉?*/
 .field{margin-top:14px}
 .field label{display:block;font-size:12.5px;color:var(--faint);margin-bottom:2px}
 .field .text-input{margin-top:4px;max-width:680px}
 .bar{height:8px;background:var(--panel-3);border-radius:999px;overflow:hidden;flex:1;min-width:120px}
-.bar-fill{height:100%;background:#238636;border-radius:999px;transition:width .25s}
-/* 用法试探没过：标红不进链，留着让用户改或删 */
+.bar-fill{height:100%;background:#238636;border-radius:999px;transition:width .25s linear}
+/* 鐢ㄦ硶璇曟帰娌¤繃锛氭爣绾笉杩涢摼锛岀暀鐫€璁╃敤鎴锋敼鎴栧垹 */
 .text-input.invalid{border-color:var(--red-line);color:var(--red)}
 .text-input::placeholder{color:var(--faint)}
-/* Worker 代码块：mono、可滚动、深一层底 */
+/* Worker 浠ｇ爜鍧楋細mono銆佸彲婊氬姩銆佹繁涓€灞傚簳 */
 .code{margin-top:9px;background:var(--panel-2);border:1px solid var(--line-strong);border-radius:9px;
       padding:12px 14px;font:12px var(--mono);color:var(--mid);line-height:1.7;white-space:pre-wrap;
       word-break:break-all;max-height:260px;overflow:auto}
-/* 自定义镜像行：地址 + 启停 + 垃圾桶 */
+/* 鑷畾涔夐暅鍍忚锛氬湴鍧€ + 鍚仠 + 鍨冨溇妗?*/
 .mirror-row{display:flex;gap:10px;align-items:center;margin-bottom:10px}
 .mirror-row .text-input{margin-top:0;flex:1;max-width:none}
 .mirror-row .btn:hover{transform:translateY(-1px)}
@@ -169,7 +167,7 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
           transition:color .15s,border-color .15s;flex-shrink:0}
 .icon-btn:hover{color:var(--red);border-color:var(--red-line)}
 .icon-btn svg{display:block}
-/* 部署教程步骤截图 */
+/* 閮ㄧ讲鏁欑▼姝ラ鎴浘 */
 .guide-step{margin-top:10px}
 .guide-step img{width:100%;max-width:640px;border:1px solid var(--line-strong);border-radius:10px;display:block}
 
@@ -188,20 +186,20 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .switch input:checked + .track::after{left:19px;background:var(--green)}
 .switch input:focus-visible + .track{outline:2px solid var(--green-line);outline-offset:2px}
 
-/* ---------- 日志 ---------- */
+/* ---------- 鏃ュ織 ---------- */
 #logsBox{background:#0a0d13;border:1px solid #171d27;color:#8fa3b8;border-radius:9px;
          padding:10px 12px;font:12px var(--mono);overflow-y:auto;overflow-x:hidden;
          min-height:140px;line-height:1.85;white-space:normal}
-/* 时间戳弱化 + 正文完整折行；不做色条（嫌丑），等级只体现在文字颜色 */
+/* 鏃堕棿鎴冲急鍖?+ 姝ｆ枃瀹屾暣鎶樿锛涗笉鍋氳壊鏉★紙瀚屼笐锛夛紝绛夌骇鍙綋鐜板湪鏂囧瓧棰滆壊 */
 #logsBox .lg{display:flex;gap:10px;align-items:flex-start;padding:0 2px}
 #logsBox .lg .lt{flex:none;width:70px;color:#4a5768;font-variant-numeric:tabular-nums}
 #logsBox .lg .lm{flex:1;min-width:0;white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere}
 #logsBox .lg .lg-more{flex:none;color:var(--sub);cursor:pointer;user-select:none;white-space:nowrap}
 #logsBox .lg .lg-more:hover{text-decoration:underline}
-#logsBox .lg.err{color:#c9837c}   /* 柔化红：低饱和，长行不刺眼 */
-#logsBox .lg.warn{color:#c2a35e}  /* 柔化黄：降级/冷却类 */
-#logsBox .lg.ok{color:#7fbf98}    /* 柔化绿：成功路径（主线：用通道） */
-#logsBox .lg.bg{color:#9f8dc2}    /* 柔化紫：后台建造/换 IP/通道生命周期，低饱和不刺眼 */
+#logsBox .lg.err{color:#c9837c}   /* 鏌斿寲绾細浣庨ケ鍜岋紝闀胯涓嶅埡鐪?*/
+#logsBox .lg.warn{color:#c2a35e}  /* 鏌斿寲榛勶細闄嶇骇/鍐峰嵈绫?*/
+#logsBox .lg.ok{color:#7fbf98}    /* 鏌斿寲缁匡細鎴愬姛璺緞锛堜富绾匡細鐢ㄩ€氶亾锛?*/
+#logsBox .lg.bg{color:#9f8dc2}    /* 鏌斿寲绱細鍚庡彴寤洪€?鎹?IP/閫氶亾鐢熷懡鍛ㄦ湡锛屼綆楗卞拰涓嶅埡鐪?*/
 #view-logs #logsBox{flex:1;min-height:0}
 .check{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--sub);cursor:pointer}
 .check input{accent-color:var(--green)}
@@ -213,19 +211,19 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
        pointer-events:none;z-index:60;box-shadow:0 8px 24px rgba(0,0,0,.35)}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 
-/* ---------- 多段下载表单 ---------- */
+/* ---------- 澶氭涓嬭浇琛ㄥ崟 ---------- */
 .dl-field{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--sub);flex-shrink:0}
 .dl-select{background:var(--panel-2);border:1px solid var(--line-strong);border-radius:8px;
            padding:7px 10px;color:var(--txt);font-size:13px;outline:none;cursor:pointer;
            transition:border-color .15s}
 .dl-select:focus{border-color:var(--green-line)}
 .dl-dir{flex:1;min-width:220px;margin-top:0;max-width:none}
-/* 保存路径 + 选择 + 线程数同一行；线程数窄输入，不再独占一行 */
+/* 淇濆瓨璺緞 + 閫夋嫨 + 绾跨▼鏁板悓涓€琛岋紱绾跨▼鏁扮獎杈撳叆锛屼笉鍐嶇嫭鍗犱竴琛?*/
 .dl-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:9px}
 .dl-label{font-size:13px;color:var(--sub);flex-shrink:0}
 .dl-threads{width:72px;max-width:72px;flex-shrink:0;margin-top:0;padding-left:9px;padding-right:6px}
 #dlPick{flex-shrink:0}
 
-/* ---------- IDM 进度对话框复刻 ----------
-   一比一 IDM Download progress：亮灰窗体 + 蓝色渐变标题条 + 绿格纹总进度条
-   + File segments 网格（蓝格纹流条，停滞变红）+ Transfer rate 状态行。 */
+/* ---------- IDM 杩涘害瀵硅瘽妗嗗鍒?----------
+   涓€姣斾竴 IDM Download progress锛氫寒鐏扮獥浣?+ 钃濊壊娓愬彉鏍囬鏉?+ 缁挎牸绾规€昏繘搴︽潯
+   + File segments 缃戞牸锛堣摑鏍肩汗娴佹潯锛屽仠婊炲彉绾級+ Transfer rate 鐘舵€佽銆?*/

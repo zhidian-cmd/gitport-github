@@ -204,7 +204,7 @@ async function refreshDownload() {
     return;
   }
   if (box) box.style.display = 'block';
-  $('dlBar').style.width = (s.percent || 0).toFixed(1) + '%';
+  $('dlBar').style.width = (s.percent || 0) + '%';
   $('dlPercent').textContent = (s.percent || 0).toFixed(1) + '%';
   $('dlStage').textContent = '状态: ' + (s.stage || '') + (s.error ? ' · ' + s.error : '');
   $('dlSize').textContent = fmtBytes(s.done || 0) + ' / ' + fmtBytes(s.total || 0)

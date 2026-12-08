@@ -5,8 +5,8 @@
 //! 原子量下调，通道每帧自查、流到新 end 自停（多写的帧尾截掉），尾巴
 //! `[新end, 旧end)` 入队归别的通道——从构造上不存在并发写，也不需要认领协议。
 
-/// 修正滞回：通道 ect 超过水位这么多倍才切（防均衡点附近抖动）。
-pub const HYSTERESIS: f64 = 1.3;
+/// 修正滞回：1.0 = 超水位即切（严格大于），收敛极限。
+pub const HYSTERESIS: f64 = 1.0;
 
 /// 一段连续区间 [start, end)，队列交接单位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

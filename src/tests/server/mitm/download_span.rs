@@ -58,11 +58,12 @@ fn cuts_only_overloaded_channels() {
 }
 
 #[test]
-fn cuts_respect_hysteresis() {
-    // 恰好 1.3 倍：不切（严格大于才切）。速度相等、份额相等时同理。
+fn cuts_at_hysteresis_one() {
+    // 滞回 1.0：超水位即切。两通道速度相等、各持 13MB/7MB：水位 10MB，
+    // 持 13MB 的 ect=13s > 10s → 切到 10MB；持 7MB 的 ect=7s < 10s → 不动。
     let at_line = vec![view(0, 1000.0, 0, 13 * MB), view(1, 1000.0, 13 * MB, 20 * MB)];
-    assert!(plan_cuts(&at_line, 20 * MB).is_empty());
-    // 单通道在跑：水位=全部剩余，ect=水位 → 永不超 1.3 倍 → 不切。
+    assert_eq!(plan_cuts(&at_line, 20 * MB), vec![(0, 10 * MB)]);
+    // 恰好等于水位：严格大于才切，不动。
     let alone = vec![view(0, 1000.0, 0, 50 * MB)];
     assert!(plan_cuts(&alone, 50 * MB).is_empty());
     // 全零速度：无法判断，不切。

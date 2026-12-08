@@ -3,9 +3,10 @@
 //!    抢首字节——这一步只拿总大小，不评源快慢，真实快慢由起步后实测速度说话；
 //!    起步要用的连接在探路期就备好，拿到总大小即刻零等待零重拨发车。
 //! ② 三步模型：起步按来源数均分大段（测速可靠）→ 修正每 tick 跑（水位模型：
-//!    全体 ect 归一到 总剩余÷总速度，超水位×1.3 的通道切到水位份，慢通道按速度
-//!    占比自然缩到极小份，无字节下限）→ 扩容按 UI 线程数 K 补满（忙通道切半产活，
-//!    尾巴 ≥ (拨号+爬坡)×速度 才值得开新连接；没空闲接就按 ect 建新）。
+//!    全体 ect 归一到 总剩余÷总速度，滞回 1.0 超水位即切到水位份，慢通道按速度
+//!    占比自然缩到极小份，无字节下限）→ 扩容按 UI 线程数 K 循环补满：每轮找
+//!    ect=在途÷速度 最大的通道对半切（剩余 > 全场最小可接受×2.4 才切），尾巴
+//!    三方派发，建连赢就建新通道拿尾巴。
 //! ③ 派发公式（用户 ect）三方比：空闲 = 块÷速度+爬坡；建连候选再加拨号；
 //!    忙碌通道（排队）= (块+在途)÷速度，赢了不动作、尾巴留账本等它跑完自然接
 //!    （隐式排队）。最小者胜；无实测速度的候选不参选，不用假速度。
@@ -468,17 +469,16 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             .collect();
     });
 
-    // 独立显示采样：250ms 一拍，速度 = 增量 ÷ 0.25，进度 = 总落盘 ÷ 总大小。
-    // 跟调度 tick 解耦，显示不跟着调度一顿一顿；run() 任何 return 随 Drop 掐掉。
+    // 独立显示采样：250ms 一拍，速度 = 全程平均（已落盘÷经过秒数，只涨不抖），
+    // 进度 = 总落盘 ÷ 总大小。跟调度 tick 解耦；run() 任何 return 随 Drop 掐掉。
     let _ui = UiSampler(tokio::spawn({
         let total = total;
         async move {
-            let mut last = TOTAL_DONE.load(Ordering::Relaxed);
+            let t0 = Instant::now();
             loop {
                 tokio::time::sleep(UI_TICK).await;
                 let now = TOTAL_DONE.load(Ordering::Relaxed);
-                let speed = (now.saturating_sub(last) as f64 / UI_TICK.as_secs_f64()) as u64;
-                last = now;
+                let speed = (now as f64 / t0.elapsed().as_secs_f64().max(0.25)) as u64;
                 set_status(|s| {
                     s.speed = speed;
                     s.done = now;
@@ -694,7 +694,12 @@ fn rebalance(
     }
 }
 
-/// 规则② 扩容：忙通道切半产活；派发时没空闲通道接，ect 会建新通道来接。
+/// 规则② 扩容：循环切最臃肿的通道补满到 K。
+/// 每轮找 ect = 在途÷速度 最大的持段通道；剩余 > 全场最小可接受字节×2.4 才对半切
+/// （最小可接受 = (拨号+爬坡)×速度，全场取最小——闸门故意放宽，防碎切即可）。
+/// 尾巴走三方派发：建连赢=新通道拿尾巴（继续循环），空闲赢=给空闲（继续循环），
+/// 忙碌排队赢=尾巴留账本、本轮收工（不再制造没人接的尾巴）。每轮重算最大者，
+/// 捐赠通道被切半后自动退位。
 fn expand(
     ledger: &mut Ledger,
     reg: &mut Registry,
@@ -705,33 +710,56 @@ fn expand(
     if reg.len() >= k {
         return;
     }
-    let mut produced: Vec<Tail> = Vec::new();
+    // 全场最小可接受字节：有速度且持段的通道里取最小地板（速度本拍内不变，算一次）。
+    let mut min_accept: Option<u64> = None;
     for arc in reg.all() {
         let (id, rate, src) = {
             let g = arc.lock().unwrap();
             (g.id, g.rate(), g.src)
         };
-        if rate <= 0.0 {
-            continue; // 没速度样本不动——地板算不出来，也不用假速度
-        }
-        let Some((_start, end, cursor)) = ledger.holder_span(id) else { continue };
-        let remain = end - cursor;
-        // 切半后的尾巴要值一个新连接的启动成本：(拨号+爬坡)×速度。
-        if remain
-            < schedule::expand_min_remain(reg.sources[src].dial_ms, reg.sources[src].ramp_ms, rate)
-                * 2
-        {
+        if rate <= 0.0 || ledger.holder_span(id).is_none() {
             continue;
+        }
+        let floor =
+            schedule::expand_min_remain(reg.sources[src].dial_ms, reg.sources[src].ramp_ms, rate);
+        min_accept = Some(min_accept.map_or(floor, |m: u64| m.min(floor)));
+    }
+    let Some(min_accept) = min_accept else { return };
+    while reg.len() < k {
+        // 每轮重新快照：捐赠通道被切半、空闲通道接了尾巴，最大者会变。
+        let mut holders: Vec<(u32, f64, u64)> = Vec::new();
+        for arc in reg.all() {
+            let g = arc.lock().unwrap();
+            let rate = g.rate();
+            if rate <= 0.0 {
+                continue; // 没速度样本不参选——不用假速度
+            }
+            if let Some((_start, end, cursor)) = ledger.holder_span(g.id) {
+                holders.push((g.id, rate, end - cursor));
+            }
+        }
+        // ect = 在途÷速度 最大者即为最臃肿，下一刀砍它。
+        let Some((id, _rate, _remain)) = holders
+            .into_iter()
+            .max_by(|a, b| (a.2 as f64 / a.1).total_cmp(&(b.2 as f64 / b.1)))
+        else {
+            break;
+        };
+        let Some((_start, end, cursor)) = ledger.holder_span(id) else { break };
+        let remain = end - cursor;
+        if (remain as f64) <= min_accept as f64 * 2.4 {
+            break; // 剩余不值一刀了
         }
         let mid = cursor + remain / 2;
         let tail = ledger.shrink(id, mid);
-        if tail.len() > 0 {
-            produced.push(tail);
+        if tail.len() == 0 {
+            break;
         }
-    }
-    produced.sort_by_key(|t| std::cmp::Reverse(t.len()));
-    for tail in produced {
-        dispatch_tail(ledger, reg, wakes, tail, k, log);
+        // 建连赢=新通道拿尾巴（继续切下一刀）；空闲赢=给空闲（继续）；
+        // 排队赢=尾巴留账本，停（本轮收工）。
+        if !dispatch_tail(ledger, reg, wakes, tail, k, log) {
+            break;
+        }
     }
 }
 
