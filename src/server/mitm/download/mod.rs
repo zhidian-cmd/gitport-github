@@ -1,6 +1,7 @@
 //! 孤岛下载器：不挂代理总机、不转发浏览器 Range。
-//! ① 探路：每源并发建两条连接（一条参赛、一条留给起步通道），8KB 并发竞速首字节赢；
-//!    起步要用的连接在探路期就备好，首字节一到零等待零重拨发车。
+//! ① 探路：每源并发建两条连接（一条探测、一条留给起步通道），并发发 8KB Range
+//!    抢首字节——这一步只拿总大小，不评源快慢，真实快慢由起步后实测速度说话；
+//!    起步要用的连接在探路期就备好，拿到总大小即刻零等待零重拨发车。
 //! ② 三步模型：起步按来源数均分大段（测速可靠）→ 修正每 tick 跑（水位填充切尾，
 //!    快源多拿慢源少拿）→ 扩容按 UI 线程数 K 补满（忙通道切半产活，没空闲通道接
 //!    就按 ect 建新通道）。
@@ -339,7 +340,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     if built.is_empty() {
         return Err("没有来源建连成功".to_string());
     }
-    // 元信息与连接分家：探测连接交给 race 竞速，起步通道的连接留着发车，元信息建工厂。
+    // 元信息与连接分家：探测连接去抢首字节，起步通道的连接留着发车，元信息建工厂。
     let built_meta: Vec<(String, String, String, String, u64)> = built
         .iter()
         .map(|b| {
@@ -350,17 +351,18 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     for b in &mut built {
         chan_conns.push(b.chan_ch.take());
     }
-    let race_chans: Vec<(u32, H1Channel, String)> = built
+    let probe_chans: Vec<(u32, H1Channel, String)> = built
         .into_iter()
         .enumerate()
         .map(|(i, b)| (i as u32, b.ch, b.url))
         .collect();
 
-    // 外包竞速：首帧先到者赢；起步通道的连接探路期已备好，赢家一出即刻发车。
-    let probe_out = probe::race(race_chans, log).await?;
+    // 并发探测：任一来源首帧先到，就用它的响应头拿总大小与首片；
+    // 起步通道的连接探路期已备好，拿到总大小即刻发车。
+    let probe_out = probe::first_head(probe_chans, log).await?;
     let total = probe_out.total;
     let head = probe_out.head;
-    let winner = probe_out.winner as usize;
+    let first_src = probe_out.first_src as usize;
     if total == 0 {
         return Err("探测没拿到文件总大小".to_string());
     }
@@ -379,10 +381,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     let by_size = (total / INITIAL_PIECE).max(1) as usize;
     let k = crate::settings::download_threads() as usize;
     let max_chans = if k > 0 { k.min(MAX_K) } else { by_size.min(MAX_K) };
-    // 赢家排到起步第一位，确保交还的连接被复用、且赢家一定起跑。
-    let mut order: Vec<usize> = (0..built_meta.len()).collect();
-    order.retain(|&x| x != winner);
-    order.insert(0, winner);
+    // 段与来源按天然顺序对齐，不额外重排——首响应者与源快慢无关。
+    let order: Vec<usize> = (0..built_meta.len()).collect();
     let n0 = order.len().min(max_chans);
     ledger.seed(
         deal_spans(head.len() as u64, total, n0 as u32)
@@ -406,7 +406,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             url: url.clone(),
             ip: ip.clone(),
             dial_ms: *dial_ms,
-            ramp_ms: if i == winner { probe_out.ttfb_ms } else { 0 },
+            ramp_ms: if i == first_src { probe_out.ttfb_ms } else { 0 },
             fail_count: 0,
             chans: Vec::new(),
         })
@@ -424,7 +424,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         // 探路期备好的连接对号入座：起步零等待零重拨。
         let seed_conn = chan_conns[si].take();
         let id = spawn_chan(&mut reg, si, seed_conn, log);
-        if si == winner {
+        if si == first_src {
             reg.find(id).unwrap().lock().unwrap().head_bytes = Some(head.len() as u64);
         }
         assert!(ledger.assign(*start, id), "起步指派失败");

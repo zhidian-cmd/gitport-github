@@ -1,8 +1,9 @@
-//! 探路：工厂把第一批连接建好后外包竞速——每条发 Range 0-8191，
-//! 谁的第一个数据帧先到谁赢；读赢家 content-range 得总大小，首片按实际到货记
-//! （可能小于 8192，甚至 0）。探测连接使命到此为止就地断——起步通道的连接
-//! 在探路期已各自备好，首字节一到零等待发车。
-//! 职责到「total + 赢家首片」为止，之后归主流程。
+//! 探路：工厂把第一批连接建好后并发探测——每条发 Range 0-8191，
+//! 任一来源的第一个数据帧先到，就用它的响应头拿总大小，首片按实际到货记
+//! （可能小于 8192，甚至 0）。这一步只图尽快拿到大小信息，不评快慢不排名——
+//! 源的真实快慢由起步后的实测速度说话。探测连接使命到此为止就地断——
+//! 起步通道的连接在探路期已各自备好，拿到总大小即刻零等待发车。
+//! 职责到「total + 首片」为止，之后归主流程。
 
 use crate::robot::h1_channel::{self, H1Channel};
 use crate::server::protocol::BoxBody;
@@ -19,15 +20,15 @@ const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// 收体整体预算（超时用已到部分）。
 const BODY_BUDGET: Duration = Duration::from_secs(30);
 
-/// 探路产出：总大小、赢家来源下标、首字节毫秒、实际首片。
+/// 探测产出：总大小、首响应来源下标、首字节毫秒、实际首片。
 pub struct ProbeOut {
     pub total: u64,
-    pub winner: u32,
+    pub first_src: u32,
     pub ttfb_ms: u64,
     pub head: Vec<u8>,
 }
 
-/// 竞速事件。
+/// 探测事件。
 enum PEvent {
     /// 首帧到达：(来源下标, 相对发出请求的毫秒, 总大小)。
     First(u32, u64, u64),
@@ -77,10 +78,13 @@ pub async fn open_source(host: &str, log: &LogFn) -> Result<H1Channel, String> {
     h1_channel::open_by_name(host, log).await
 }
 
-/// 在一批已建好的连接上并发竞速。
-/// `chans`: (来源下标, 连接, 该源 url)。返回赢家产出（总大小 + 首片）；
+/// 并发探测一批已建好的连接，从首个响应者拿总大小与首片。
+/// `chans`: (来源下标, 连接, 该源 url)。只取大小信息，不评源快慢；
 /// 探测连接使命完成即弃——起步通道的连接探路期已各自备好。
-pub async fn race(chans: Vec<(u32, H1Channel, String)>, log: &LogFn) -> Result<ProbeOut, String> {
+pub async fn first_head(
+    chans: Vec<(u32, H1Channel, String)>,
+    log: &LogFn,
+) -> Result<ProbeOut, String> {
     if chans.is_empty() {
         return Err("探路没有可用连接".to_string());
     }
@@ -137,32 +141,32 @@ pub async fn race(chans: Vec<(u32, H1Channel, String)>, log: &LogFn) -> Result<P
     }
     drop(tx);
 
-    // 第一个首帧到达者赢。
-    let (winner, ttfb_ms, total) = loop {
+    // 第一个首帧到达者供出总大小与首片。
+    let (first_src, ttfb_ms, total) = loop {
         match rx.recv().await {
             Some(PEvent::First(idx, t, tot)) => break (idx, t, tot),
             Some(PEvent::Done(..)) => continue,
             None => return Err("所有来源都没拿到首帧".to_string()),
         }
     };
-    // 等赢家收体结束（用已到部分）拿首片；其余探测连接就地掐。
+    // 等首响应源收体结束（用已到部分）拿首片；其余探测连接就地掐。
     loop {
         match rx.recv().await {
-            Some(PEvent::Done(idx, _tot, head, ch)) if idx == winner => {
+            Some(PEvent::Done(idx, _tot, head, ch)) if idx == first_src => {
                 for (i, h) in &handles {
-                    if *i != winner {
+                    if *i != first_src {
                         h.abort();
                     }
                 }
-                let _ = ch; // 赢家探测连接：探测流已读净，起步通道用自己备好的连接
+                let _ = ch; // 首响应源的探测连接：探测流已读净，起步通道用自己备好的连接
                 (log)(&format!(
-                    "[探路] 首帧赢家源 {winner} (首字节 {ttfb_ms}ms, 首片 {}B, 总 {total}B)",
+                    "[探路] 首响应源 {first_src} (首字节 {ttfb_ms}ms, 首片 {}B, 总 {total}B)",
                     head.len()
                 ));
-                return Ok(ProbeOut { total, winner, ttfb_ms, head });
+                return Ok(ProbeOut { total, first_src, ttfb_ms, head });
             }
             Some(_) => continue,
-            None => return Err("赢家收体未完成".to_string()),
+            None => return Err("首响应源收体未完成".to_string()),
         }
     }
 }
