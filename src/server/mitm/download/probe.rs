@@ -1,9 +1,9 @@
-//! 探路：工厂把第一批连接建好后并发探测——每条发 Range 0-8191，
-//! 任一来源的第一个数据帧先到，就用它的响应头拿总大小，首片按实际到货记
-//! （可能小于 8192，甚至 0）。这一步只图尽快拿到大小信息，不评快慢不排名——
-//! 源的真实快慢由起步后的实测速度说话。探测连接使命到此为止就地断——
-//! 起步通道的连接在探路期已各自备好，拿到总大小即刻零等待发车。
-//! 职责到「total + 首片」为止，之后归主流程。
+//! 探路：工厂把第一批连接建好后并发探测——每条发 Range 0-{首片目标-1}，
+//! 任一来源的第一个数据帧先到，就用它的响应头拿总大小；首片按整帧尽量多收
+//! （目标 128KB，收多少算多少，绝不等于收完——连接反正要弃，读净毫无意义）。
+//! 这一步只图尽快拿到大小信息，不评快慢不排名——源的真实快慢由起步后的实测
+//! 速度说话。探测连接使命到此为止就地断——起步通道的连接在探路期已各自备好，
+//! 拿到总大小即刻零等待发车。职责到「total + 首片」为止，之后归主流程。
 
 use crate::robot::h1_channel::{self, H1Channel};
 use crate::server::protocol::BoxBody;
@@ -13,12 +13,14 @@ use http_body_util::BodyExt;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// 探测请求字节数（首片上限，实际到货可能更少）。
-pub const PROBE_LEN: u64 = 8 * 1024;
+/// 首片目标字节数。按整帧收，可能略超一帧（宁多勿漏，账本按实收记账）。
+pub const PROBE_LEN: u64 = 128 * 1024;
 /// 响应头预算。
 const HEAD_BUDGET: Duration = Duration::from_secs(20);
-/// 收体整体预算（超时用已到部分）。
+/// 首帧等待预算（首帧迟迟不来的兜底，超时用已到部分）。
 const BODY_BUDGET: Duration = Duration::from_secs(30);
+/// 首帧到达后的收片时限：到点收多少算多少，绝不等收完——大部队在等总大小起步。
+const HEAD_FILL: Duration = Duration::from_secs(2);
 
 /// 探测产出：总大小、首响应来源下标、首字节毫秒、实际首片。
 pub struct ProbeOut {
@@ -32,11 +34,11 @@ pub struct ProbeOut {
 enum PEvent {
     /// 首帧到达：(来源下标, 相对发出请求的毫秒, 总大小)。
     First(u32, u64, u64),
-    /// 收体结束：(来源下标, 总大小, 实际首片, 连接交还)。
+    /// 收片结束：(来源下标, 总大小, 实际首片, 连接随行弃用)。
     Done(u32, u64, Vec<u8>, H1Channel),
 }
 
-/// 构造 0-8191 的 Range 请求（origin-form + Host + UA）。
+/// 构造 0-{首片目标-1} 的 Range 请求（origin-form + Host + UA）。
 fn probe_req(host: &str, url: &str) -> Result<hyper::Request<BoxBody>, String> {
     let uri: http::Uri = url.parse().map_err(|e| format!("URL 解析失败: {e}"))?;
     let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
@@ -109,9 +111,11 @@ pub async fn first_head(
             let mut body = resp.into_body();
             let mut buf: Vec<u8> = Vec::with_capacity(PROBE_LEN as usize);
             let deadline = Instant::now() + BODY_BUDGET;
+            let mut fill_at: Option<Instant> = None;
             let mut first = true;
             loop {
-                let remain = deadline.saturating_duration_since(Instant::now());
+                // 首帧前等 BODY_BUDGET；首帧到了只给 HEAD_FILL 收片——大部队在等。
+                let remain = fill_at.unwrap_or(deadline).saturating_duration_since(Instant::now());
                 if remain.is_zero() {
                     break;
                 }
@@ -125,11 +129,13 @@ pub async fn first_head(
                             let ttfb = t0.elapsed().as_millis() as u64;
                             let _ = tx.send(PEvent::First(idx, ttfb, total)).await;
                             first = false;
+                            fill_at = Some(Instant::now() + HEAD_FILL);
                         }
-                        // 首片只留前 PROBE_LEN 字节，但继续读到流尽——
-                        // 赢家首片入账用；这条连接探测完即弃。
-                        let take = (PROBE_LEN as usize).saturating_sub(buf.len()).min(d.len());
-                        buf.extend_from_slice(&d[..take]);
+                        // 整帧全收不截半帧：宁可比目标多收一帧，也不把已到的字节扔掉重下。
+                        buf.extend_from_slice(d);
+                        if buf.len() >= PROBE_LEN as usize {
+                            break; // 目标收够即停；连接随后就弃，不必读净
+                        }
                     }
                     // 报错、流尽、超时：都收手，用已到部分。
                     Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
