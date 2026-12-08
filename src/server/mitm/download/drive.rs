@@ -36,6 +36,7 @@ pub(crate) type WakeFuture = Pin<Box<dyn Future<Output = Wake> + Send>>;
 /// 确保通道有段可跑：需要连接就建连，有连接就发 Range 请求。
 pub(crate) fn pump_span(
     arc: &Arc<Mutex<ChanRec>>,
+    ledger: &Ledger,
     wakes: &mut FuturesUnordered<WakeFuture>,
     log: &LogFn,
 ) {
@@ -50,24 +51,41 @@ pub(crate) fn pump_span(
             Wake::Conn(id, gen, r)
         }));
     } else {
-        send_span(arc, wakes);
+        send_span(arc, ledger, wakes);
     }
 }
 
-/// 用现有连接发本段的 Range 请求。
-pub(crate) fn send_span(arc: &Arc<Mutex<ChanRec>>, wakes: &mut FuturesUnordered<WakeFuture>) {
-    let (id, gen, conn, req) = {
+/// 用现有连接发本段的 Range 请求。发送区间问账本要：从游标续传到段终点。
+pub(crate) fn send_span(
+    arc: &Arc<Mutex<ChanRec>>,
+    ledger: &Ledger,
+    wakes: &mut FuturesUnordered<WakeFuture>,
+) {
+    let (id, gen, conn, req);
+    {
         let mut g = arc.lock().unwrap();
-        let Some(conn) = g.conn.take() else { return }; // 连接被别的 future 占用时跳过
-        let req = match range_req(&g.dial_host, &g.url, g.pos, g.end) {
-            Ok(r) => r,
+        let Some(c) = g.conn.take() else { return }; // 连接被别的 future 占用时跳过
+        let Some((_start, end, cursor)) = ledger.holder_span(g.id) else {
+            g.conn = Some(c);
+            return;
+        };
+        if cursor >= end {
+            g.conn = Some(c);
+            return;
+        }
+        match range_req(&g.dial_host, &g.url, cursor, end) {
+            Ok(r) => {
+                id = g.id;
+                gen = g.gen;
+                conn = c;
+                req = r;
+            }
             Err(_) => {
-                g.conn = Some(conn);
+                g.conn = Some(c);
                 return;
             }
-        };
-        (g.id, g.gen, conn, req)
-    };
+        }
+    }
     wakes.push(Box::pin(async move {
         // send 借走 &mut conn；返回后把 conn 与响应体一起带回。
         let mut conn = conn;
@@ -119,20 +137,22 @@ pub(crate) fn on_frame(
     }
     match frame {
         Some(Ok(data)) => {
+            // 边界只问账本：段不在册（已冻结/已交接）→ 帧作废。
+            let Some((start, end, cursor)) = ledger.holder_span(id) else {
+                return;
+            };
             let mut g = arc.lock().unwrap();
             g.body = Some(body);
-            if g.file.is_none() || g.pos >= g.end {
+            if g.file.is_none() || cursor >= end {
                 return;
             }
             // 硬终点：切尾后超出的字节不写盘也不记账。
-            let n = (data.len() as u64).min(g.end - g.pos) as usize;
+            let n = (data.len() as u64).min(end - cursor) as usize;
             if n > 0 && g.file.as_mut().unwrap().write_all(&data[..n]).is_err() {
-                let (start, pos) = (g.start, g.pos);
                 drop(g);
-                fail_span(ledger, reg, id, start, pos, "写盘失败", log);
+                fail_span(ledger, reg, id, "写盘失败", log);
                 return;
             }
-            g.pos += n as u64;
             g.written += n as u64;
             g.failures = 0;
             if g.ttfb_ms.is_none() {
@@ -141,12 +161,10 @@ pub(crate) fn on_frame(
                     g.ever_out = true;
                 }
             }
-            let done = g.pos >= g.end;
-            let (start, pos, end) = (g.start, g.pos, g.end);
             drop(g);
-            // 账本游标 = 磁盘真相（每帧同步推进）。
-            ledger.resume(id, start, pos.saturating_sub(start));
-            if done {
+            // 账本游标 = 磁盘真相（每帧同步推进，写多少进多少）。
+            ledger.written(id, start, n as u64);
+            if cursor + n as u64 >= end {
                 ledger.complete_span(id);
                 arc.lock().unwrap().file = None;
                 let g = arc.lock().unwrap();
@@ -156,25 +174,21 @@ pub(crate) fn on_frame(
             }
         }
         Some(Err(e)) => {
-            let (start, pos, label) = {
+            let label = {
                 let mut g = arc.lock().unwrap();
                 g.conn = None;
-                (g.start, g.pos, g.label.clone())
+                g.label.clone()
             };
             (log)(&format!("[下载器] {label} 流错误: {e}"));
-            retry_span(ledger, reg, &arc, wakes, id, start, pos, log);
+            retry_span(ledger, reg, &arc, wakes, id, log);
         }
         None => {
-            let (start, pos) = {
-                let g = arc.lock().unwrap();
-                (g.start, g.pos)
-            };
-            if pos >= arc.lock().unwrap().end {
-                ledger.resume(id, start, pos.saturating_sub(start));
+            let Some((_start, end, cursor)) = ledger.holder_span(id) else { return };
+            if cursor >= end {
                 ledger.complete_span(id);
                 arc.lock().unwrap().file = None;
             } else {
-                retry_span(ledger, reg, &arc, wakes, id, start, pos, log);
+                retry_span(ledger, reg, &arc, wakes, id, log);
             }
         }
     }
@@ -187,48 +201,45 @@ pub(crate) fn retry_span(
     arc: &Arc<Mutex<ChanRec>>,
     wakes: &mut FuturesUnordered<WakeFuture>,
     id: u32,
-    start: u64,
-    pos: u64,
     log: &LogFn,
 ) {
-    ledger.resume(id, start, pos.saturating_sub(start));
-    let (failures, _reconnects, end, zombie) = {
+    // 段不在册（已冻结/已交接）→ 无活可续。
+    let Some((_start, end, cursor)) = ledger.holder_span(id) else { return };
+    let (failures, zombie) = {
         let mut g = arc.lock().unwrap();
         g.failures += 1;
         g.reconnects += 1;
         (
             g.failures,
-            g.reconnects,
-            g.end,
             g.reconnects >= 2 && g.ttfb_ms.is_none()
                 && g.span_t0.elapsed().as_secs() >= ZOMBIE_SECS,
         )
     };
     if failures > MAX_FAILURES || zombie {
-        fail_span(ledger, reg, id, start, pos, if zombie { "零字节判僵尸" } else { "连续失败" }, log);
+        fail_span(ledger, reg, id, if zombie { "零字节判僵尸" } else { "连续失败" }, log);
         return;
     }
-    if pos >= end {
+    if cursor >= end {
         ledger.complete_span(id);
         arc.lock().unwrap().file = None;
         return;
     }
     arc.lock().unwrap().body = None;
-    pump_span(arc, wakes, log);
+    pump_span(arc, ledger, wakes, log);
 }
 
-/// 段失败：分片截到账本游标，余量交回账本，通道移除。
+/// 段失败：分片兜底截到账本游标（正常时两者本就相等），余量交回账本，通道移除。
 pub(crate) fn fail_span(
     ledger: &mut Ledger,
     reg: &mut Registry,
     id: u32,
-    start: u64,
-    cur: u64,
     why: &str,
     log: &LogFn,
 ) {
-    let _ = cache::truncate_part(start, cur.saturating_sub(start));
-    ledger.release(id);
+    if let Some((start, _end, cursor)) = ledger.holder_span(id) {
+        let _ = cache::truncate_part(start, cursor.saturating_sub(start));
+        ledger.release(id);
+    }
     if let Some((si, arc)) = reg.find_src(id) {
         reg.sources[si].fail_count += 1;
         (log)(&format!("[下载器] {} 弃段: {why}", arc.lock().unwrap().label));

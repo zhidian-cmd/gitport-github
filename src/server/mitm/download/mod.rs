@@ -1,12 +1,15 @@
 //! 孤岛下载器：不挂代理总机、不转发浏览器 Range。
-//! ① 探路：8KB 并发，首字节赢，其余掐断；建连成功的来源（镜像+直连）全部留用。
+//! ① 探路：8KB 并发竞速，首字节赢；全部竞速完的连接交回复用（输家不再重拨）。
 //! ② 三步模型：起步按来源数均分大段（测速可靠）→ 修正每 tick 跑（水位填充切尾，
-//!    快源多拿慢源少拿）→ 扩容按 UI 线程数 K 补满（每忙通道切一半重派，直到分够）。
-//! ③ 派发公式（用户 ect）：所有空闲通道 + 所有未建立通道一起比
-//!    ect = piece ÷ 速度 + 爬坡（+ 建连时间，仅未建立），最小者胜；
-//!    未建立的赢了就当场建。无速度样本的候选不参选，不用假速度。
-//! ④ 事件溯源账本（ledger）：唯一的调度真值。主循环独占读帧、写盘、记账——
-//!    三者紧挨着同步完成，不存在 worker 上报与磁盘真相之间的漂移。
+//!    快源多拿慢源少拿）→ 扩容按 UI 线程数 K 补满（忙通道切半产活，没空闲通道接
+//!    就按 ect 建新通道）。
+//! ③ 派发公式（用户 ect）：所有空闲通道 + 所有有实测速度的源一起比
+//!    ect = piece ÷ 速度 + 爬坡（+ 建连时间，仅建连候选），最小者胜。
+//!    无速度样本的候选不参选，不用假速度。
+//! ④ 事件溯源账本（ledger）：唯一的调度真值，段的起点/终点/游标全项目只此一份。
+//!    通道不存段状态——每帧问账本要边界，写多少账本进多少；切尾/扩容只是账本里
+//!    改一个数，不碰文件、不碰通道，重叠/零洞无从产生。
+//! ⑤ 主循环独占读帧、写盘、记账——三者紧挨着同步完成，磁盘长度 == 账本游标恒成立。
 
 pub(crate) mod cache;
 pub(crate) mod channel;
@@ -27,7 +30,6 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use ledger::{Ledger, Tail};
 use schedule::{plan_cuts, plan_dispatch, deal_spans, Assignee};
 use serde::Serialize;
-use std::io::{Seek, SeekFrom};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -337,8 +339,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         .map(|(i, b)| (i as u32, b.ch, b.url))
         .collect();
 
-    // 外包竞速：首帧先到者赢，输家连接就地断，赢家连接交还复用。
-    let (probe_out, win_conn) = probe::race(race_chans, log).await?;
+    // 外包竞速：首帧先到者赢；全部竞速完的连接交回，起步通道全量复用。
+    let (probe_out, race_conns) = probe::race(race_chans, log).await?;
     let total = probe_out.total;
     let head = probe_out.head;
     let winner = probe_out.winner as usize;
@@ -399,24 +401,26 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         .take(n0)
         .map(|s| (s.start, s.end))
         .collect();
-    let mut win_conn = Some(win_conn);
+    let mut conns_by_src: std::collections::HashMap<u32, H1Channel> =
+        race_conns.into_iter().collect();
     let mut wakes: FuturesUnordered<WakeFuture> = FuturesUnordered::new();
-    for (j, (start, end)) in initial.iter().enumerate() {
+    for (j, (start, _end)) in initial.iter().enumerate() {
         let si = order[j];
-        let seed_conn = if si == winner { win_conn.take() } else { None };
+        // 竞速完的连接按来源对号入座：不再掐掉重拨，起步零额外握手。
+        let seed_conn = conns_by_src.remove(&(si as u32));
         let id = spawn_chan(&mut reg, si, seed_conn, log);
         if si == winner {
             reg.find(id).unwrap().lock().unwrap().head_bytes = Some(head.len() as u64);
         }
         assert!(ledger.assign(*start, id), "起步指派失败");
-        start_span(&mut reg, id, *start, *end, &log);
+        start_span(&mut ledger, &mut reg, id, *start, &log);
     }
     if let Some(n0) = reg.find(0).and_then(|a| a.lock().unwrap().head_bytes) {
         (log)(&format!("[下载器] 首片 {n0}B 已入账（不进速度采样）"));
     }
     // 给每条有段的通道发首个 Range 请求（赢家复用连接，其余异步建连）。
     for arc in reg.all() {
-        pump_span(&arc, &mut wakes, log);
+        pump_span(&arc, &ledger, &mut wakes, log);
     }
     set_status(|s| {
         s.stage = "下载中".to_string();
@@ -451,18 +455,14 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                             Ok(conn) => {
                                 if let Some(arc) = reg.find(id) {
                                     arc.lock().unwrap().conn = Some(conn);
-                                    send_span(&arc, &mut wakes);
+                                    send_span(&arc, &ledger, &mut wakes);
                                 }
                             }
                             Err(e) => {
                                 if let Some(arc) = reg.find(id) {
-                                    let (start, pos) = {
-                                        let g = arc.lock().unwrap();
-                                        (g.start, g.pos)
-                                    };
                                     (log)(&format!("[下载器] 建连失败: {e}"));
                                     retry_span(&mut ledger, &mut reg, &arc, &mut wakes,
-                                        id, start, pos, &log);
+                                        id, &log);
                                 }
                             }
                         }
@@ -505,14 +505,9 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                                     } else { false };
                                     if jumped {
                                         arc.lock().unwrap().conn = Some(conn);
-                                        send_span(&arc, &mut wakes);
+                                        send_span(&arc, &ledger, &mut wakes);
                                     } else {
-                                        let (start, pos) = {
-                                            let g = arc.lock().unwrap();
-                                            (g.start, g.pos)
-                                        };
-                                        (log)(&format!("[下载器] 期望 206 实得 {status}"));
-                                        fail_span(&mut ledger, &mut reg, id, start, pos,
+                                        fail_span(&mut ledger, &mut reg, id,
                                             &format!("期望 206 实得 {status}"), &log);
                                         let _ = conn;
                                     }
@@ -524,12 +519,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                             }
                             Err(e) => {
                                 if let Some(arc) = reg.find(id) {
-                                    let (start, pos) = {
-                                        let g = arc.lock().unwrap();
-                                        (g.start, g.pos)
-                                    };
                                     retry_span(&mut ledger, &mut reg, &arc, &mut wakes,
-                                        id, start, pos, &log);
+                                        id, &log);
                                     let _ = e;
                                 }
                             }
@@ -543,7 +534,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                 if ledger.is_complete() {
                     break;
                 }
-                dispatch_idle(&mut ledger, &mut reg, &mut wakes, &log);
+                dispatch_idle(&mut ledger, &mut reg, &mut wakes, max_chans, log);
             }
             _ = ticker.tick() => {
                 let done = ledger.done();
@@ -574,9 +565,9 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     }
                 }
                 let r = ledger.remaining();
-                // 规则① 修正：切尾（同一处改账本+文件+终点）。
-                rebalance(&mut ledger, &mut reg, &mut wakes, r, log);
-                // 规则② 扩容：切半产活。
+                // 规则① 修正：切尾（账本缩段即全部，不碰文件）。
+                rebalance(&mut ledger, &mut reg, &mut wakes, r, max_chans, log);
+                // 规则② 扩容：切半产活；没空闲通道接就按 ect 建新。
                 expand(&mut ledger, &mut reg, &mut wakes, max_chans, log);
             }
         }
@@ -607,21 +598,24 @@ fn dispatch_idle(
     ledger: &mut Ledger,
     reg: &mut Registry,
     wakes: &mut FuturesUnordered<WakeFuture>,
+    k: usize,
     log: &LogFn,
 ) {
     while let Some((start, end, _cursor)) = ledger.largest_unowned() {
-        if !dispatch_tail(ledger, reg, wakes, Tail { start, end }, log) {
+        if !dispatch_tail(ledger, reg, wakes, Tail { start, end }, k, log) {
             break;
         }
     }
 }
 
-/// 规则① 切尾：同一处完成账本缩段、文件截断、通道终点下调。
+/// 规则① 切尾：账本缩段即全部——文件不动（帧按新终点自停），
+/// 通道无段状态可改，磁盘长度 == 账本游标不被破坏。
 fn rebalance(
     ledger: &mut Ledger,
     reg: &mut Registry,
     wakes: &mut FuturesUnordered<WakeFuture>,
     total_remaining: u64,
+    k: usize,
     log: &LogFn,
 ) {
     let mut cands: Vec<schedule::ChanView> = Vec::new();
@@ -644,26 +638,13 @@ fn rebalance(
         if tail.len() == 0 {
             continue;
         }
-        let (start, label) = {
-            let mut g = arc.lock().unwrap();
-            let keep = cut.saturating_sub(g.start);
-            if let Some(f) = g.file.as_mut() {
-                let _ = f.set_len(keep);
-            }
-            let _ = g.file.as_mut().map(|f| f.seek(SeekFrom::Start(keep)));
-            if g.pos > cut {
-                g.pos = cut;
-            }
-            // 当前 body 里多余的字节按新终点丢弃，不写盘。
-            (g.start, g.label.clone())
-        };
-        ledger.resume(id, start, cut.saturating_sub(start));
-        dispatch_tail(ledger, reg, wakes, tail, log);
+        let label = arc.lock().unwrap().label.clone();
+        dispatch_tail(ledger, reg, wakes, tail, k, log);
         (log)(&format!("[下载器] {label} 水位切尾 → [{}, {})", tail.start, tail.end));
     }
 }
 
-/// 规则② 扩容：忙通道切半产活。
+/// 规则② 扩容：忙通道切半产活；派发时没空闲通道接，ect 会建新通道来接。
 fn expand(
     ledger: &mut Ledger,
     reg: &mut Registry,
@@ -676,42 +657,31 @@ fn expand(
     }
     let mut produced: Vec<Tail> = Vec::new();
     for arc in reg.all() {
-        let mut g = arc.lock().unwrap();
-        let Some((_start, end, cursor)) = ledger.holder_span(g.id) else { continue };
+        let id = arc.lock().unwrap().id;
+        let Some((_start, end, cursor)) = ledger.holder_span(id) else { continue };
         let remain = end - cursor;
         if remain < schedule::MIN_KEEP * 2 {
             continue;
         }
         let mid = cursor + remain / 2;
-        let tail = ledger.shrink(g.id, mid);
-        if tail.len() == 0 {
-            continue;
+        let tail = ledger.shrink(id, mid);
+        if tail.len() > 0 {
+            produced.push(tail);
         }
-        let keep = mid.saturating_sub(g.start);
-        if let Some(f) = g.file.as_mut() {
-            let _ = f.set_len(keep);
-        }
-        let _ = g.file.as_mut().map(|f| f.seek(SeekFrom::Start(keep)));
-        if g.pos > mid {
-            g.pos = mid;
-        }
-        let start = g.start;
-        drop(g);
-        ledger.resume(arc.lock().unwrap().id, start, mid.saturating_sub(start));
-        produced.push(tail);
     }
     produced.sort_by_key(|t| std::cmp::Reverse(t.len()));
     for tail in produced {
-        dispatch_tail(ledger, reg, wakes, tail, log);
+        dispatch_tail(ledger, reg, wakes, tail, k, log);
     }
 }
 
-/// 派发尾巴：插回账本 + ect 选空闲通道。
+/// 派发尾巴：插回账本 + ect 选空闲通道，或让有实测速度的源建新通道来接。
 fn dispatch_tail(
     ledger: &mut Ledger,
     reg: &mut Registry,
     wakes: &mut FuturesUnordered<WakeFuture>,
     tail: Tail,
+    k: usize,
     log: &LogFn,
 ) -> bool {
     if tail.len() == 0 {
@@ -737,68 +707,95 @@ fn dispatch_tail(
             idle.push((g.id, g.rate(), reg.sources[g.src].ramp_ms));
         }
     }
-    match plan_dispatch(piece, &idle, &[]) {
+    // 建连候选：有实测速度的源（估速取该源通道最快值）；连续失败超限的源不参选。
+    let build: Vec<(usize, f64, u64, u64)> = reg
+        .sources
+        .iter()
+        .enumerate()
+        .filter(|(_si, s)| s.fail_count < drive::MAX_FAILURES)
+        .map(|(si, s)| {
+            let v = s
+                .chans
+                .iter()
+                .filter_map(|c| {
+                    let r = c.lock().unwrap().rate();
+                    (r > 0.0).then_some(r)
+                })
+                .fold(0.0f64, f64::max);
+            (si, v, s.ramp_ms, s.dial_ms)
+        })
+        .filter(|(_, v, _, _)| *v > 0.0)
+        .collect();
+    match plan_dispatch(piece, &idle, &build) {
         Some(Assignee::Chan(id)) if ledger.assign(start, id) => {
-            start_span(reg, id, start, end, log);
+            start_span(ledger, reg, id, start, log);
             if let Some(arc) = reg.find(id) {
-                pump_span(&arc, wakes, log);
+                pump_span(&arc, ledger, wakes, log);
             }
             true
+        }
+        Some(Assignee::Build(si)) if reg.len() < k => {
+            let id = spawn_chan(reg, si, None, log);
+            if ledger.assign(start, id) {
+                start_span(ledger, reg, id, start, log);
+                if let Some(arc) = reg.find(id) {
+                    pump_span(&arc, ledger, wakes, log);
+                }
+                true
+            } else {
+                reg.kill(id);
+                false
+            }
         }
         _ => false,
     }
 }
 
-/// 给通道指派一段：打开文件、重置状态。
-fn start_span(reg: &Registry, id: u32, start: u64, end: u64, log: &LogFn) {
+/// 给通道指派一段：打开分片文件、游标对齐磁盘、重置测速记账。
+fn start_span(ledger: &mut Ledger, reg: &Registry, id: u32, start: u64, log: &LogFn) {
     let Some(arc) = reg.find(id) else { return };
+    let (f, have) = match cache::open_part_append(start) {
+        Ok(v) => v,
+        Err(_) => (cache::open_part_append(start).ok().map(|(f, _)| f).unwrap(), 0),
+    };
+    // 游标一次对齐到磁盘已有长度：从此账本是唯一真值，通道不存区间。
+    ledger.resume(id, start, have);
+    let end = ledger.holder_span(id).map(|(_s, e, _c)| e).unwrap_or(start);
     let mut g = arc.lock().unwrap();
     g.gen += 1;
-    g.start = start;
-    g.end = end;
-    g.pos = start;
     g.given_at = Some(Instant::now());
     g.span_t0 = Instant::now();
     g.ttfb_ms = None;
     g.ever_out = false;
     g.zero_streak = 0;
-    g.last_pos = start;
+    g.last_pos = start + have;
     g.failures = 0;
     g.reconnects = 0;
     g.body = None;
-    let (f, have) = match cache::open_part_append(start) {
-        Ok(v) => v,
-        Err(_) => (cache::open_part_append(start).ok().map(|(f, _)| f).unwrap(), 0),
-    };
-    g.pos = start + have;
     g.file = Some(f);
     let label = g.label.clone();
     drop(g);
     (log)(&format!("[下载器] {label} 领段 [{start}, {end})"));
 }
 
-/// 主循环每拍：按写盘位置差采样速度，返回总速度。
+/// 主循环每拍：按账本游标差采样速度，返回总速度。
 fn sample_all(reg: &Registry, ledger: &mut Ledger, log: &LogFn) -> u64 {
     let now = Instant::now();
     let mut total = 0u64;
     for arc in reg.all() {
-        let (delta, ttfb, given, ever, streak, speeds, pos, start) = {
+        let id = arc.lock().unwrap().id;
+        // 无段在身（空闲/已冻结）不采样。
+        let Some((_start, _end, cursor)) = ledger.holder_span(id) else { continue };
+        let (delta, ttfb, given, ever, streak, speeds) = {
             let g = arc.lock().unwrap();
-            if ledger.holder_span(g.id).is_none() {
-                continue;
-            }
-            let r = (
-                g.pos.saturating_sub(g.last_pos),
+            (
+                cursor.saturating_sub(g.last_pos),
                 g.ttfb_ms,
                 g.given_at,
                 g.ever_out,
                 g.zero_streak,
                 g.speeds.clone(),
-                g.pos,
-                g.start,
-            );
-            drop(g);
-            r
+            )
         };
         let (t, first) = first_byte_ttfb(ttfb, delta, given, now);
         {
@@ -807,7 +804,7 @@ fn sample_all(reg: &Registry, ledger: &mut Ledger, log: &LogFn) -> u64 {
             if first {
                 g.ever_out = true;
             }
-            g.last_pos = pos;
+            g.last_pos = cursor;
         }
         if t.is_some() {
             let (smooth, first_stall, new_streak) = sample_speed(&speeds, delta, ever, streak);
@@ -819,16 +816,15 @@ fn sample_all(reg: &Registry, ledger: &mut Ledger, log: &LogFn) -> u64 {
             g.zero_streak = new_streak;
             total += smooth as u64;
             if first_stall {
-                let tail = ledger.shrink(g.id, pos);
-                let keep = pos.saturating_sub(start);
-                if let Some(f) = g.file.as_mut() {
-                    let _ = f.set_len(keep);
-                }
+                // 零速冻结：余量交回账本，文件句柄与连接一并弃
+                // （半截响应的连接 hyper 复用不了，留着只会白重连一次）。
+                let tail = ledger.shrink(id, cursor);
                 g.file = None;
                 g.body = None;
+                g.conn = None;
                 let label = g.label.clone();
                 drop(g);
-                ledger.complete_span(arc.lock().unwrap().id);
+                ledger.complete_span(id);
                 (log)(&format!("[下载器] {label} 零速冻结: 余量 {}B 交回", tail.len()));
                 if tail.len() > 0 {
                     let _ = ledger.insert_unowned(tail.start, tail.end);

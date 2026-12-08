@@ -322,3 +322,35 @@ fn late_written_event_does_not_hit_new_span() {
     l.written(1, 5 * MB, 2 * MB);
     assert_eq!(l.holder_span(1).unwrap().2, 7 * MB);
 }
+
+// ---- 切尾后逐帧推进：游标恒等于已写字节，恰停在新终点 ---------------------------------------
+
+#[test]
+fn cut_then_frame_writes_stop_at_new_end_exactly() {
+    let mut l = Ledger::new(0, 10 * MB);
+    assert!(l.assign(0, 1));
+    // 逐帧推进（4 帧 × 1MB）：游标每帧与已写字节同步。
+    for i in 1..=4u64 {
+        l.written(1, 0, MB);
+        assert_eq!(l.holder_span(1).unwrap().2, i * MB, "游标 == 已写字节");
+    }
+    // 在 4MB 处切尾到 6MB：尾巴 [6,10) 交回，通道终点 6MB。
+    let tail = l.shrink(1, 6 * MB);
+    assert_eq!((tail.start, tail.end), (6 * MB, 10 * MB));
+    assert!(l.insert_unowned(tail.start, tail.end));
+    // 切尾后再来 3 帧恰好到新终点自停；越界帧被钳住。
+    for _ in 0..3 {
+        l.written(1, 0, MB);
+    }
+    assert_eq!(l.holder_span(1).unwrap().2, 6 * MB, "恰好写到切点，一帧不多");
+    l.written(1, 0, MB);
+    assert_eq!(l.holder_span(1).unwrap().2, 6 * MB, "越界写入被钳在终点");
+    l.complete_span(1);
+    check_coverage(&l, 0, 10 * MB);
+    // 尾巴由别人接走收尾，总账恰好一次。
+    assert!(l.assign(6 * MB, 2));
+    l.written(2, 6 * MB, 4 * MB);
+    l.complete_span(2);
+    assert!(l.is_complete());
+    assert_eq!(l.done(), 10 * MB);
+}

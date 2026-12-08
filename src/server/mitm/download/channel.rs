@@ -14,7 +14,9 @@ use std::time::Instant;
 pub(crate) const SPEED_SERIES_LEN: usize = 16;
 
 /// 一条通道的全部状态：主循环独占读帧、写盘、记账，无任何子任务。
-/// 连接、文件、响应体都在这里；切尾直接改 end，下一帧就按新终点钳制。
+/// 连接、文件、响应体都在这里；段区间与写盘游标不存这里——
+/// 每帧向账本要边界（holder_span），写多少账本进多少（written），
+/// 切尾/扩容只是账本里改一个数，不存在第二份可漂移的状态。
 pub(crate) struct ChanRec {
     /// 全局 id（= 账本持有者 id），单调递增，删除后不复用。
     pub(crate) id: u32,
@@ -27,11 +29,7 @@ pub(crate) struct ChanRec {
     pub(crate) body: Option<hyper::body::Incoming>,
     /// 请求代次：每次发新请求 +1；在途结果代次不符即丢弃，防旧段数据写进新段。
     pub(crate) gen: u64,
-    /// 当前段的绝对区间与写盘游标。
-    pub(crate) start: u64,
-    pub(crate) end: u64,
-    pub(crate) pos: u64,
-    /// 当前段对应的分片文件。
+    /// 当前段对应的分片文件（追加写，长度恒等于账本游标-起点）。
     pub(crate) file: Option<File>,
     /// 当前段的请求 URL 与 host（跟跳后可能变）。
     pub(crate) url: String,
@@ -164,9 +162,6 @@ pub(crate) fn spawn_chan(
         conn,
         body: None,
         gen: 0,
-        start: 0,
-        end: 0,
-        pos: 0,
         file: None,
         url,
         dial_host,

@@ -17,6 +17,8 @@ pub const PROBE_LEN: u64 = 8 * 1024;
 const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// 收体整体预算（超时用已到部分）。
 const BODY_BUDGET: Duration = Duration::from_secs(30);
+/// 赢家定后等输家收尾的宽限：8KB 读净只要毫秒级，超时才弃连接。
+const LOSE_DRAIN: Duration = Duration::from_secs(2);
 
 /// 探路产出：总大小、赢家来源下标、首字节毫秒、实际首片。
 pub struct ProbeOut {
@@ -77,11 +79,12 @@ pub async fn open_source(host: &str, log: &LogFn) -> Result<H1Channel, String> {
 }
 
 /// 在一批已建好的连接上并发竞速。
-/// `chans`: (来源下标, 连接, 该源 url)。返回赢家产出 + 赢家连接交还。
+/// `chans`: (来源下标, 连接, 该源 url)。返回赢家产出 + 全部竞速完的连接（按来源下标），
+/// 起步通道全量复用，不再重拨。
 pub async fn race(
     chans: Vec<(u32, H1Channel, String)>,
     log: &LogFn,
-) -> Result<(ProbeOut, H1Channel), String> {
+) -> Result<(ProbeOut, Vec<(u32, H1Channel)>), String> {
     if chans.is_empty() {
         return Err("探路没有可用连接".to_string());
     }
@@ -138,31 +141,48 @@ pub async fn race(
     }
     drop(tx);
 
-    // 第一个首帧到达者赢。
+    let mut conns: Vec<(u32, H1Channel)> = Vec::new();
+    // 第一个首帧到达者赢；路上到的 Done 连接顺手收下。
     let (winner, ttfb_ms, total) = loop {
         match rx.recv().await {
             Some(PEvent::First(idx, t, tot)) => break (idx, t, tot),
-            Some(PEvent::Done(..)) => continue,
+            Some(PEvent::Done(idx, _tot, _head, ch)) => conns.push((idx, ch)),
             None => return Err("所有来源都没拿到首帧".to_string()),
         }
     };
-    // 等赢家收体结束（用已到部分），它的连接随 Done 交还；其余 task 就地掐。
-    loop {
+    // 等赢家收体结束（用已到部分），它的连接随 Done 交还。
+    let head = loop {
         match rx.recv().await {
-            Some(PEvent::Done(idx, _tot, head, ch)) if idx == winner => {
-                for (i, h) in &handles {
-                    if *i != winner {
-                        h.abort();
-                    }
+            Some(PEvent::Done(idx, _tot, head, ch)) => {
+                let is_winner = idx == winner;
+                conns.push((idx, ch));
+                if is_winner {
+                    break head;
                 }
-                (log)(&format!(
-                    "[探路] 首帧赢家源 {winner} (首字节 {ttfb_ms}ms, 首片 {}B, 总 {total}B)",
-                    head.len()
-                ));
-                return Ok((ProbeOut { total, winner, ttfb_ms, head }, ch));
             }
             Some(_) => continue,
             None => return Err("赢家收体未完成".to_string()),
         }
+    };
+    // 宽限：等其余家把 8KB 读净（毫秒级），连接全量交还；超时才就地掐。
+    let deadline = Instant::now() + LOSE_DRAIN;
+    while conns.len() < n {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remain, rx.recv()).await {
+            Ok(Some(PEvent::Done(idx, _tot, _head, ch))) => conns.push((idx, ch)),
+            Ok(Some(_)) | Ok(None) | Err(_) => break,
+        }
     }
+    for (i, h) in &handles {
+        if !conns.iter().any(|(idx, _)| idx == i) {
+            h.abort();
+        }
+    }
+    (log)(&format!(
+        "[探路] 首帧赢家源 {winner} (首字节 {ttfb_ms}ms, 首片 {}B, 总 {total}B), 连接复用 {}/{}",
+        head.len(),
+        conns.len(),
+        n
+    ));
+    Ok((ProbeOut { total, winner, ttfb_ms, head }, conns))
 }
