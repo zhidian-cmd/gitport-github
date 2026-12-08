@@ -199,8 +199,17 @@ async function refreshDownload() {
   let s;
   try { s = await (await fetch('/api/download')).json(); } catch (e) { return; }
   const box = $('dlProgress');
+  // 轮询自管：running 即起，非 running 即停——按钮/弹窗/启动各路调用都通用。
   if (!s || !s.running) {
-    // 面板只在下载进行中显示：完成/失败/空闲一律隐藏并停轮询。
+    if (s && s.stage === '失败') {
+      // 规则 B：失败留着不藏——原因可见到下一次下载；终态不再变，停轮询。
+      if (box) box.style.display = 'block';
+      renderDl(s);
+      clearInterval(dlTimer);
+      dlTimer = null;
+      return;
+    }
+    // 空闲/完成：消失即成功，面板隐藏、轮询停。
     if (box) box.style.display = 'none';
     clearInterval(dlTimer);
     dlTimer = null;
@@ -208,6 +217,11 @@ async function refreshDownload() {
   }
   if (box) box.style.display = 'block';
   if (s.url && !$('dlUrl').value) $('dlUrl').value = s.url; // 浏览器转交：地址自动回填
+  renderDl(s);
+  if (!dlTimer) dlTimer = setInterval(refreshDownload, 250);
+}
+
+function renderDl(s) {
   $('dlBar').style.width = (s.percent || 0) + '%';
   $('dlPercent').textContent = (s.percent || 0).toFixed(1) + '%';
   $('dlStage').textContent = '状态: ' + (s.stage || '') + (s.error ? ' · ' + s.error : '');
@@ -243,9 +257,7 @@ $('dlStart').onclick = async () => {
   try { r = await postJSON('/api/download', body); } catch (e) { msg.textContent = '请求失败: ' + e; return; }
   if (!r.ok) { msg.textContent = '失败: ' + (r.error || ''); return; }
   msg.textContent = '已启动';
-  refreshDownload();
-  clearInterval(dlTimer);
-  dlTimer = setInterval(refreshDownload, 250);
+  refreshDownload(); // 轮询自管：running 即起，非 running 即停
 };
 
 async function toggleMitm(on) {

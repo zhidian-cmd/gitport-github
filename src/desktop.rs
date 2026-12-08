@@ -766,13 +766,16 @@ pub fn run(args: DesktopArgs) -> ! {
                 }
             }
             Event::UserEvent(AppEvent::ShowDownload) => {
+                // 托盘化的窗口重开时直接带 #download 出生（无竞态）；
+                // 已存在的窗口就地切 hash（页面已加载，app.js 必在），
+                // hash 未变时也显式刷一次（上一帧可能是失败终态）。
+                let dl_url = format!("{url}#download");
                 if !show_window(&slot) {
-                    show_or_open(&slot, elwt, &url, &log);
+                    show_or_open(&slot, elwt, &dl_url, &log);
                 }
-                // 页面切到下载页并启动 250ms 轮询——面板从此活刷新，不再是冻结快照。
                 if let Some(wv) = slot.lock().unwrap().wv.as_ref() {
                     let _ = wv.evaluate_script(
-                        "location.hash='#download'; if(!dlTimer) dlTimer=setInterval(refreshDownload,250);",
+                        "(function wait(){ if (window.route) { location.hash='#download'; refreshDownload(); } else { setTimeout(wait,100); } })()",
                     );
                 }
             }
