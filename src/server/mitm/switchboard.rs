@@ -4,7 +4,6 @@ use super::super::upstream::{stream_on, ERR_BUDGET_TIMEOUT};
 use super::{
     gh_defuse, mitm_unavailable, page_cache, path_of, quiet, redirect_memo, shard_fetch, UpstreamInfo,
 };
-use crate::config;
 use crate::pool;
 use crate::util::LogFn;
 use bytes::Bytes;
@@ -114,21 +113,14 @@ pub(super) async fn dispatch(
             && crate::server::mitm::download::start(url.clone(), save_dir, log.clone()).is_ok()
         {
             (log)(&format!("[下载器] 浏览器下载转交: {url}"));
-            let resp = if crate::settings::download_popup() {
-                hyper::Response::builder()
-                    .status(StatusCode::FOUND)
-                    .header(
-                        "location",
-                        format!("http://127.0.0.1:{}/#download", config::webui_port()),
-                    )
-                    .body(full_body(Bytes::new()))
-                    .unwrap()
-            } else {
-                hyper::Response::builder()
-                    .status(StatusCode::NO_CONTENT)
-                    .body(empty_body())
-                    .unwrap()
-            };
+            if crate::settings::download_popup() {
+                // 弹窗=唤起托盘里的 GitPort 窗口并切到下载页；浏览器侧保持静默(204)。
+                crate::desktop::show_download_via_proxy();
+            }
+            let resp = hyper::Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(empty_body())
+                .unwrap();
             return Ok((resp, "dlhandoff"));
         }
         // 下载器忙/未配目录：继续走下面的直连，浏览器照常下载。

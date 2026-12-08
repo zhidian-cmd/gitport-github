@@ -46,6 +46,8 @@ fn write_clipboard(text: &str) -> bool {
 
 pub enum AppEvent {
     ShowWindow,
+    /// 浏览器下载转交的弹窗：开窗并让页面切到下载页。
+    ShowDownload,
     RequestQuit,
 }
 
@@ -443,6 +445,14 @@ pub fn show_via_proxy() -> bool {
         .unwrap_or(false)
 }
 
+/// 浏览器下载转交的弹窗：开托盘里的 GitPort 窗口并让页面切到下载页。
+pub fn show_download_via_proxy() -> bool {
+    EVENT_PROXY
+        .get()
+        .map(|p| p.send_event(AppEvent::ShowDownload).is_ok())
+        .unwrap_or(false)
+}
+
 /// 界面已死（WebView2 失败且窗口没了）的实例必须让位。
 pub fn ui_dead() -> bool {
     WV_FAILED.load(Ordering::SeqCst) && !WIN_ALIVE.load(Ordering::SeqCst)
@@ -753,6 +763,15 @@ pub fn run(args: DesktopArgs) -> ! {
             Event::UserEvent(AppEvent::ShowWindow) => {
                 if !show_window(&slot) {
                     show_or_open(&slot, elwt, &url, &log);
+                }
+            }
+            Event::UserEvent(AppEvent::ShowDownload) => {
+                if !show_window(&slot) {
+                    show_or_open(&slot, elwt, &url, &log);
+                }
+                // 页面切到下载页；hashchange 触发 route()，正在跑的转交任务随即显示。
+                if let Some(wv) = slot.lock().unwrap().wv.as_ref() {
+                    let _ = wv.evaluate_script("location.hash='#download';");
                 }
             }
             Event::UserEvent(AppEvent::RequestQuit) => do_quit(control_flow),

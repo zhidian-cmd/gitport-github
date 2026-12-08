@@ -207,6 +207,7 @@ async function refreshDownload() {
     return;
   }
   if (box) box.style.display = 'block';
+  if (s.url && !$('dlUrl').value) $('dlUrl').value = s.url; // 浏览器转交：地址自动回填
   $('dlBar').style.width = (s.percent || 0) + '%';
   $('dlPercent').textContent = (s.percent || 0).toFixed(1) + '%';
   $('dlStage').textContent = '状态: ' + (s.stage || '') + (s.error ? ' · ' + s.error : '');
