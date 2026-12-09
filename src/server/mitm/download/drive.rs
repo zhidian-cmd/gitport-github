@@ -154,8 +154,11 @@ pub(crate) fn on_frame(
             g.failures = 0;
             if g.ttfb_ms.is_none() {
                 if let Some(given) = g.given_at {
-                    g.ttfb_ms = Some(given.elapsed().as_millis() as u64);
+                    let t = given.elapsed().as_millis() as u64;
+                    g.ttfb_ms = Some(t);
                     g.ever_out = true;
+                    // 首帧实测回写源级爬坡：切尾/扩容/派发的爬坡项从此是真实值。
+                    reg.sources[g.src].ramp_ms = t;
                 }
             }
             drop(g);

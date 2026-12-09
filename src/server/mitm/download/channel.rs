@@ -175,7 +175,8 @@ pub(crate) fn spawn_chan(reg: &mut Registry, src: usize) -> u32 {
     id
 }
 
-/// 条目清账：数据传完（或弃传），条目移出在传字典；累计落盘与最后速度结算给来源。
+/// 条目清账：数据传完（或弃传），条目移出在传字典；累计落盘、最后速度、
+/// 最后实测爬坡结算给来源——来源级参数始终保持为最新实测。
 /// 连接不碰（归池子），同源其他条目照用。
 pub(crate) fn retire_chan(reg: &mut Registry, id: u32) {
     let Some((si, arc)) = reg.find_src(id) else { return };
@@ -185,6 +186,9 @@ pub(crate) fn retire_chan(reg: &mut Registry, id: u32) {
         let rate = g.rate();
         if rate > 0.0 {
             reg.sources[si].last_rate = rate;
+        }
+        if let Some(t) = g.ttfb_ms {
+            reg.sources[si].ramp_ms = t;
         }
     }
     reg.kill(id);
