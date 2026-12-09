@@ -6,13 +6,14 @@ use super::TOTAL_DONE;
 use super::cache;
 use super::channel::{ChanRec, Registry};
 use super::ledger::Ledger;
-use crate::robot::h1_channel::H1Channel;
+use crate::robot::h2_channel::H2Link;
 use crate::server::protocol::BoxBody;
 use crate::server::upstream::BROWSER_UA;
 use crate::util::LogFn;
 use bytes::Bytes;
 use futures_util::stream::FuturesUnordered;
 use http_body_util::BodyExt;
+use hyper::client::conn::http2::SendRequest;
 use std::future::Future;
 use std::io::Write;
 use std::pin::Pin;
@@ -26,38 +27,55 @@ pub(crate) const MAX_FAILURES: u32 = 5;
 
 /// 主循环的异步唤醒。
 pub(crate) enum Wake {
-    /// 建连结果（通道 id, 代次, 连接）。
-    Conn(u32, u64, Result<H1Channel, String>),
-    /// 发请求结果（通道 id, 代次, 响应头；响应体随带回）。
-    Sent(u32, u64, Result<(H1Channel, hyper::Response<hyper::body::Incoming>), String>),
+    /// 拨号结果（通道 id, 代次, 来源下标, 连接）。
+    Conn(u32, u64, usize, Result<H2Link, String>),
+    /// 发请求结果（通道 id, 代次, 响应头；流句柄与响应体随带回）。
+    Sent(
+        u32,
+        u64,
+        Result<(SendRequest<BoxBody>, hyper::Response<hyper::body::Incoming>), String>,
+    ),
     /// 一帧（通道 id, 代次, 响应体, 帧结果）；响应体带回以便再次注册。
     Frame(u32, u64, hyper::body::Incoming, Option<Result<Bytes, hyper::Error>>),
 }
 pub(crate) type WakeFuture = Pin<Box<dyn Future<Output = Wake> + Send>>;
 
-/// 确保通道有段可跑：需要连接就建连，有连接就发 Range 请求。
+/// 确保通道有流可跑：有流句柄就发，工厂有活连接就克隆，都没有就拨（防同源双拨）。
 pub(crate) fn pump_span(
     arc: &Arc<Mutex<ChanRec>>,
+    reg: &mut Registry,
     ledger: &Ledger,
     wakes: &mut FuturesUnordered<WakeFuture>,
     log: &LogFn,
 ) {
-    let (id, gen, has_conn, dial_host) = {
+    let (id, gen, has_conn, src, dial_host) = {
         let g = arc.lock().unwrap();
-        (g.id, g.gen, g.conn.is_some(), g.dial_host.clone())
+        (g.id, g.gen, g.conn.is_some(), g.src, g.dial_host.clone())
     };
-    if !has_conn {
-        let log2 = log.clone();
-        wakes.push(Box::pin(async move {
-            let r = super::probe::open_source(&dial_host, &log2).await;
-            Wake::Conn(id, gen, r)
-        }));
-    } else {
+    if has_conn {
         send_span(arc, ledger, wakes);
+        return;
     }
+    // 工厂有活连接：克隆发送句柄即在连接上开一条新流（零成本）。
+    if let Some(link) = reg.sources[src].link.as_ref() {
+        arc.lock().unwrap().conn = Some(link.tx.clone());
+        send_span(arc, ledger, wakes);
+        return;
+    }
+    // 拨号在途：等 Conn 唤醒后统一补泵。
+    if reg.sources[src].dialing.is_some() {
+        return;
+    }
+    // 本通道去拨：拨号者 id 记入工厂，防同源并发双拨。
+    reg.sources[src].dialing = Some(id);
+    let log2 = log.clone();
+    wakes.push(Box::pin(async move {
+        let r = super::probe::open_source(&dial_host, &log2).await;
+        Wake::Conn(id, gen, src, r)
+    }));
 }
 
-/// 用现有连接发本段的 Range 请求。发送区间问账本要：从游标续传到段终点。
+/// 用现有流发本段的 Range 请求。发送区间问账本要：从游标续传到段终点。
 pub(crate) fn send_span(
     arc: &Arc<Mutex<ChanRec>>,
     ledger: &Ledger,
@@ -66,7 +84,7 @@ pub(crate) fn send_span(
     let (id, gen, conn, req);
     {
         let mut g = arc.lock().unwrap();
-        let Some(c) = g.conn.take() else { return }; // 连接被别的 future 占用时跳过
+        let Some(c) = g.conn.take() else { return }; // 流句柄被别的 future 占用时跳过
         let Some((_start, end, cursor)) = ledger.holder_span(g.id) else {
             g.conn = Some(c);
             return;
@@ -75,7 +93,7 @@ pub(crate) fn send_span(
             g.conn = Some(c);
             return;
         }
-        match range_req(&g.dial_host, &g.url, cursor, end) {
+        match range_req(&g.url, cursor, end) {
             Ok(r) => {
                 id = g.id;
                 gen = g.gen;
@@ -89,9 +107,17 @@ pub(crate) fn send_span(
         }
     }
     wakes.push(Box::pin(async move {
-        // send 借走 &mut conn；返回后把 conn 与响应体一起带回。
-        let mut conn = conn;
-        let result = conn.send(req, HEAD_BUDGET).await.map(|resp| (conn, resp));
+        // ready/send_request 借走 &mut 句柄；返回后把句柄与响应体一起带回。
+        let mut tx = conn;
+        let result = async {
+            tx.ready().await.map_err(|e| format!("流不可用: {e}"))?;
+            tokio::time::timeout(HEAD_BUDGET, tx.send_request(req))
+                .await
+                .map_err(|_| "响应头预算超时".to_string())?
+                .map(|resp| (tx, resp))
+                .map_err(|e| format!("请求失败: {e}"))
+        }
+        .await;
         Wake::Sent(id, gen, result)
     }));
 }
@@ -170,18 +196,21 @@ pub(crate) fn on_frame(
             if cursor + n as u64 >= end {
                 ledger.complete_span(id);
                 arc.lock().unwrap().file = None;
-                let g = arc.lock().unwrap();
-                (log)(&format!("[下载器] {} 段完成 [{start}, {end})", g.label));
             } else {
                 register_frame(&arc, wakes);
             }
         }
         Some(Err(e)) => {
-            let label = {
+            let (label, src) = {
                 let mut g = arc.lock().unwrap();
                 g.conn = None;
-                g.label.clone()
+                (g.label.clone(), g.src)
             };
+            // 流错误可能意味着连接已死：连工厂活连接一并清——活流不受影响
+            // （清连接只挡新流）；真死了下轮 pump 自然重拨。
+            if src < reg.sources.len() {
+                reg.sources[src].link = None;
+            }
             (log)(&format!("[下载器] {label} 流错误: {e}"));
             retry_span(ledger, reg, &arc, wakes, id, log);
         }
@@ -228,7 +257,7 @@ pub(crate) fn retry_span(
         return;
     }
     arc.lock().unwrap().body = None;
-    pump_span(arc, ledger, wakes, log);
+    pump_span(arc, reg, ledger, wakes, log);
 }
 
 /// 段失败：分片兜底截到账本游标（正常时两者本就相等），余量交回账本，通道移除。
@@ -245,19 +274,21 @@ pub(crate) fn fail_span(
     }
     if let Some((si, arc)) = reg.find_src(id) {
         reg.sources[si].fail_count += 1;
+        // 拨号者死了：清拨号旗，同源其他通道才有人接着拨。
+        if reg.sources[si].dialing == Some(id) {
+            reg.sources[si].dialing = None;
+        }
         (log)(&format!("[下载器] {} 弃段: {why}", arc.lock().unwrap().label));
     }
     reg.kill(id);
 }
 
-/// 构造一个 Range 请求（origin-form + Host + UA + Range）。
-fn range_req(dial_host: &str, url: &str, from: u64, to: u64) -> Result<hyper::Request<BoxBody>, String> {
-    let uri: http::Uri = url.parse().map_err(|e| format!("URL 解析失败: {e}"))?;
-    let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+/// 构造一个 Range 请求（绝对 URI + UA + Range）。
+/// h2 客户端从 URI 取 :scheme/:authority/:path——直接用绝对 URL，不拆 origin-form。
+fn range_req(url: &str, from: u64, to: u64) -> Result<hyper::Request<BoxBody>, String> {
     hyper::Request::builder()
         .method(http::Method::GET)
-        .uri(pq)
-        .header(http::header::HOST, dial_host)
+        .uri(url)
         .header(http::header::USER_AGENT, BROWSER_UA)
         .header(http::header::RANGE, format!("bytes={from}-{}", to.saturating_sub(1)))
         .body(crate::server::protocol::empty_body())

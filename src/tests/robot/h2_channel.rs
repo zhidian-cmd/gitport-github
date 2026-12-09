@@ -1,17 +1,10 @@
-//! h1.1 通道纯逻辑单测：ALPN 只报 h1、候选 IP 排序与过滤。
+//! h2 通道纯逻辑单测：候选 IP 排序与过滤。
+//! （ALPN 不再单独压——吃 hands 上下文默认，协商核对在拨号路径 require_h2，
+//! 无纯逻辑可测，旧 h1 专属的 ALPN 字面量测试随之删除。）
 
 use super::*;
 use crate::pool::route;
 use std::sync::atomic::AtomicU64;
-
-#[test]
-fn alpn_advertises_only_http1() {
-    // ALPN 字节串必须只有 http/1.1，绝不含 h2（否则服务器可能给 h2）。
-    let alpn: &[u8] = b"\x08http/1.1";
-    assert_eq!(alpn[0] as usize, b"http/1.1".len(), "长度前缀要对");
-    assert_eq!(&alpn[1..], b"http/1.1");
-    assert!(!alpn.windows(2).any(|w| w == b"h2"), "不得报 h2");
-}
 
 #[test]
 fn candidate_ips_sorts_by_latency_and_skips_ech() {

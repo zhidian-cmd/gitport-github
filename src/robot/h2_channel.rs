@@ -1,11 +1,14 @@
-//! h1.1 通道：一条连接的建与用。
+//! h2 通道：一条连接的建与用（下载器固定 h2，不适配 h1.1）。
 //!
 //! 对外只做三件事：
 //! - `candidate_ips(host)`：路由表候选 IP（延迟升序 + 游标置顶，滤 ECH/冷却）；表外返回 None
-//! - `open_at(ip)`：按指定 IP 建通道（无 SNI、ALPN 只报 http/1.1）——补拨/探测都用它
+//! - `open_at(ip)`：按指定 IP 建通道（无 SNI）——补拨/探测都用它
 //! - `open_by_name(host)`：表外域名走系统 DNS 真名建通道（需 SNI）
 //!
-//! 通道建好后 `send()` 可反复发请求（h1.1 keep-alive 串行），响应体流式交调用方。
+//! ALPN 不单独压——吃 hands 上下文默认（h2+h1 都报，h2 在前），握手后核对协商
+//! 结果：必须 h2，空/非 h2 一律报错该源出局（fail-fast，只支持 h1.1 的服务器不可用）。
+//! 连接本体 = H2Link（工厂独持，Drop 断连接）；通道 = 连接上的流，持 tx 克隆即可
+//! 开流（SendRequest 可克隆）。窗口流/连接两级顶格（同池子 robot::h2_from_dialed）。
 //! 建连成功不等于能用：验活由调用方发真实请求做（失败换下一个 IP）。
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
@@ -14,8 +17,8 @@ use crate::robot::hands::{self as hands};
 use crate::server::protocol::BoxBody;
 use crate::util::LogFn;
 use hyper::body::Incoming;
-use hyper::client::conn::http1::SendRequest;
-use hyper_util::rt::TokioIo;
+use hyper::client::conn::http2::SendRequest;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -31,36 +34,80 @@ fn dns_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<std::net::SocketA
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 一条 h1.1 通道：建连毫秒 + 实际 IP + 发送句柄。Drop 即通知驱动断 IO。
-pub struct H1Channel {
+/// 窗口顶格值：2^31−1 = h2 MAX_WINDOW_SIZE（仅是在途额度、不预分配内存，同池子）。
+const H2_WINDOW: u32 = i32::MAX as u32;
+
+/// 一条 h2 连接：建连毫秒 + 实际 IP + 主发送句柄。工厂独持；Drop 即通知驱动断 IO。
+/// 通道不持 H2Link——只克隆 tx（= 在这条连接上开一条流）。
+pub struct H2Link {
     pub ip: String,
     pub dial_ms: u64,
-    inner: SendRequest<BoxBody>,
+    /// 主发送句柄：克隆即在连接上开一条新流。
+    pub(crate) tx: SendRequest<BoxBody>,
     close: Arc<tokio::sync::Notify>,
 }
 
-impl Drop for H1Channel {
+impl Drop for H2Link {
     fn drop(&mut self) {
         self.close.notify_one();
     }
 }
 
-impl H1Channel {
-    /// 发一个请求，只拿响应头（体流式交调用方）。keep-alive 下可反复调用。
+impl H2Link {
+    /// 发一个请求，只拿响应头（体流式交调用方）。同一条连接可串行反复调用。
     pub async fn send(
         &mut self,
         req: hyper::Request<BoxBody>,
         head_budget: Duration,
     ) -> Result<hyper::Response<Incoming>, String> {
-        self.inner
+        self.tx
             .ready()
             .await
             .map_err(|e| format!("{} 通道不可用: {e}", self.ip))?;
-        tokio::time::timeout(head_budget, self.inner.send_request(req))
+        tokio::time::timeout(head_budget, self.tx.send_request(req))
             .await
             .map_err(|_| format!("{} 响应头预算超时", self.ip))?
             .map_err(|e| format!("{} 请求失败: {e}", self.ip))
     }
+}
+
+/// h2 握手（窗口顶格）+ 驱动任务；返回主发送句柄。TLS 层 ALPN 核对由调用方做。
+async fn h2_handshake(
+    io: hands::Dialed,
+    ip: &str,
+) -> Result<(SendRequest<BoxBody>, Arc<tokio::sync::Notify>), String> {
+    let mut b = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+    b.initial_stream_window_size(H2_WINDOW) // 流级顶格
+        .initial_connection_window_size(H2_WINDOW); // 连接级顶格（所有流共享）
+    let (tx, mut driver) = tokio::time::timeout(
+        Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
+        b.handshake(TokioIo::new(io)),
+    )
+    .await
+    .map_err(|_| format!("{ip} h2 握手超时"))?
+    .map_err(|e| format!("{ip} h2 握手失败: {e}"))?;
+    let close = Arc::new(tokio::sync::Notify::new());
+    let close2 = close.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = close2.notified() => {}
+            _ = &mut driver => {}
+        }
+        drop(driver);
+    });
+    Ok((tx, close))
+}
+
+/// 协商结果核对：必须是 h2（空 = 服务器无视 ALPN，按 h1 论，杀）。
+fn require_h2(ip: &str, tls: &hands::BoringTls) -> Result<(), String> {
+    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
+    if proto != b"h2" {
+        return Err(format!(
+            "{ip} 协商出非 h2 协议: {:?}（固定 h2，该源出局）",
+            String::from_utf8_lossy(proto)
+        ));
+    }
+    Ok(())
 }
 
 /// 候选 IP：延迟升序（0 排最后）+ 游标置顶；滤掉 ECH 与冷却中的。表外返回 None。
@@ -95,13 +142,11 @@ pub fn candidate_ips(host: &str) -> Option<Vec<String>> {
     Some(order.into_iter().map(|i| circle[i].ip.clone()).collect())
 }
 
-/// 按指定 IP 建 h1.1 通道：无 SNI（与 h2 通道一致，带 SNI 拨 GitHub IP 会被干扰）、
-/// ALPN 只报 http/1.1、证书不校验。Host 由 HTTP 头带。
-pub async fn open_at(ip: &str, log: &LogFn) -> Result<H1Channel, String> {
+/// 按指定 IP 建 h2 通道：无 SNI（与池子一致，带 SNI 拨 GitHub IP 会被干扰）、
+/// 证书不校验。Host 由 HTTP :authority 带（请求用绝对 URI）。
+pub async fn open_at(ip: &str) -> Result<H2Link, String> {
     let t0 = Instant::now();
-    let mut ssl = hands::client_ssl().map_err(|e| format!("TLS 上下文失败: {e}"))?;
-    ssl.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|e| format!("ALPN 配置失败: {e}"))?;
+    let ssl = hands::client_ssl().map_err(|e| format!("TLS 上下文失败: {e}"))?;
     let addr = format!("{ip}:443");
     let tcp = tokio::time::timeout(
         Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
@@ -114,41 +159,19 @@ pub async fn open_at(ip: &str, log: &LogFn) -> Result<H1Channel, String> {
     let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
         .await
         .map_err(|e| format!("{ip} TLS 握手: {e}"))?;
+    require_h2(ip, &tls)?;
     let dial_ms = t0.elapsed().as_millis() as u64;
-    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-    if !proto.is_empty() && proto != b"http/1.1" {
-        return Err(format!(
-            "{ip} 协商出非 h1 协议: {:?}",
-            String::from_utf8_lossy(proto)
-        ));
-    }
-    let (inner, mut driver) = tokio::time::timeout(
-        Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
-        hyper::client::conn::http1::handshake(TokioIo::new(hands::Dialed::Tls(tls))),
-    )
-    .await
-    .map_err(|_| format!("{ip} h1.1 握手超时"))?
-    .map_err(|e| format!("{ip} h1.1 握手失败: {e}"))?;
-    let close = Arc::new(tokio::sync::Notify::new());
-    let close2 = close.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = close2.notified() => {}
-            _ = &mut driver => {}
-        }
-        drop(driver);
-    });
-    (log)(&format!("[h1通道] {ip} 建连 {dial_ms}ms"));
-    Ok(H1Channel {
+    let (tx, close) = h2_handshake(hands::Dialed::Tls(tls), ip).await?;
+    Ok(H2Link {
         ip: ip.to_string(),
         dial_ms,
-        inner,
+        tx,
         close,
     })
 }
 
 /// 表外域名：镜像站走 DNS 记忆直拨（并发取最快），其余四路解析现拨。
-pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H1Channel, String> {
+pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H2Link, String> {
     if worker_mirror_host(host) {
         return open_mirror(host, log).await;
     }
@@ -175,8 +198,6 @@ pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H1Channel, String> 
     let mut ssl = hands::client_ssl().map_err(|e| format!("{host} TLS 上下文失败: {e}"))?;
     ssl.set_hostname(host)
         .map_err(|e| format!("{host} SNI 设置失败: {e}"))?;
-    ssl.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|e| format!("{host} ALPN 配置失败: {e}"))?;
     let tcp = tokio::time::timeout(
         Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
         TcpStream::connect(&addrs[..]),
@@ -193,34 +214,19 @@ pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H1Channel, String> 
     let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
         .await
         .map_err(|e| format!("{host} 拨号: {e}"))?;
+    require_h2(&peer_ip, &tls)?;
     let dial_ms = t0.elapsed().as_millis() as u64;
-    let (inner, mut driver) = tokio::time::timeout(
-        Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
-        hyper::client::conn::http1::handshake(TokioIo::new(tls)),
-    )
-    .await
-    .map_err(|_| format!("{host} h1.1 握手超时"))?
-    .map_err(|e| format!("{host} h1.1 握手失败: {e}"))?;
-    let close = Arc::new(tokio::sync::Notify::new());
-    let close2 = close.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = close2.notified() => {}
-            _ = &mut driver => {}
-        }
-        drop(driver);
-    });
-    (log)(&format!("[h1通道] {host} 建连 {dial_ms}ms ({peer_ip})"));
-    Ok(H1Channel {
+    let (tx, close) = h2_handshake(hands::Dialed::Tls(tls), &peer_ip).await?;
+    Ok(H2Link {
         ip: peer_ip,
         dial_ms,
-        inner,
+        tx,
         close,
     })
 }
 
 /// 镜像站：settings 记忆直拨（并发取最快），失败剔除+四路刷新，再不行报错。
-async fn open_mirror(host: &str, log: &LogFn) -> Result<H1Channel, String> {
+async fn open_mirror(host: &str, log: &LogFn) -> Result<H2Link, String> {
     let memo = crate::settings::dns_memo_ips(host);
     if !memo.is_empty() {
         match dial_race(host, &memo, log.clone()).await {
@@ -252,15 +258,14 @@ async fn dial_race(
     host: &str,
     ips: &[String],
     log: LogFn,
-) -> Result<H1Channel, Vec<String>> {
+) -> Result<H2Link, Vec<String>> {
     use futures_util::future::select_all;
     let mut futs: Vec<_> = ips
         .iter()
         .map(|ip| {
             let ip = ip.clone();
             let host = host.to_string();
-            let log = log.clone();
-            Box::pin(async move { let r = dial_addr(&host, &ip, &log).await; (ip, r) })
+            Box::pin(async move { let r = dial_addr(&host, &ip).await; (ip, r) })
         })
         .collect();
     let mut failed: Vec<String> = Vec::new();
@@ -269,7 +274,7 @@ async fn dial_race(
         match res {
             Ok(ch) => return Ok(ch),
             Err(e) => {
-                (log)(&format!("[h1通道] {host} 候选 {ip} 拨号失败: {e}"));
+                (log)(&format!("[h2通道] {host} 候选 {ip} 拨号失败: {e}"));
                 failed.push(ip);
                 futs = rest;
                 if futs.is_empty() {
@@ -280,14 +285,12 @@ async fn dial_race(
     }
 }
 
-/// 单 IP 建连：TCP → TLS(SNI=host，证书校验) → h1 握手 → H1Channel。
-async fn dial_addr(host: &str, ip: &str, log: &LogFn) -> Result<H1Channel, String> {
+/// 单 IP 建连：TCP → TLS(SNI=host，证书校验) → h2 握手 → H2Link。
+async fn dial_addr(host: &str, ip: &str) -> Result<H2Link, String> {
     let t0 = Instant::now();
     let mut ssl = hands::client_ssl().map_err(|e| format!("{ip} TLS 上下文失败: {e}"))?;
     ssl.set_hostname(host)
         .map_err(|e| format!("{ip} SNI 设置失败: {e}"))?;
-    ssl.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|e| format!("{ip} ALPN 配置失败: {e}"))?;
     let tcp = tokio::time::timeout(
         Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
         TcpStream::connect((ip, 443)),
@@ -299,35 +302,13 @@ async fn dial_addr(host: &str, ip: &str, log: &LogFn) -> Result<H1Channel, Strin
     let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
         .await
         .map_err(|e| format!("{ip} TLS 握手: {e}"))?;
+    require_h2(ip, &tls)?;
     let dial_ms = t0.elapsed().as_millis() as u64;
-    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-    if !proto.is_empty() && proto != b"http/1.1" {
-        return Err(format!(
-            "{ip} 协商出非 h1 协议: {:?}",
-            String::from_utf8_lossy(proto)
-        ));
-    }
-    let (inner, mut driver) = tokio::time::timeout(
-        Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
-        hyper::client::conn::http1::handshake(TokioIo::new(tls)),
-    )
-    .await
-    .map_err(|_| format!("{ip} h1.1 握手超时"))?
-    .map_err(|e| format!("{ip} h1.1 握手失败: {e}"))?;
-    let close = Arc::new(tokio::sync::Notify::new());
-    let close2 = close.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = close2.notified() => {}
-            _ = &mut driver => {}
-        }
-        drop(driver);
-    });
-    (log)(&format!("[h1通道] {host} 建连 {dial_ms}ms ({ip})"));
-    Ok(H1Channel {
+    let (tx, close) = h2_handshake(hands::Dialed::Tls(tls), ip).await?;
+    Ok(H2Link {
         ip: ip.to_string(),
         dial_ms,
-        inner,
+        tx,
         close,
     })
 }
@@ -351,5 +332,5 @@ fn worker_mirror_host(host: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "../tests/robot/h1_channel.rs"]
+#[path = "../tests/robot/h2_channel.rs"]
 mod tests;

@@ -1,8 +1,8 @@
 //! 通道搭建机器人：竞速取最速、串发游标驻留；握手执行器与钥匙铺随行。
 //! 只管"造"，交付进池子收录；不查池、不分配。IP 测速（probe）也在此：借手拨号量延迟，回写登记处。
 
+pub mod h2_channel;
 pub mod hands;
-pub mod h1_channel;
 pub mod keys;
 pub mod probe;
 

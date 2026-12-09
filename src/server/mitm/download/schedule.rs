@@ -1,5 +1,5 @@
 //! 段账本 + 调度公式（纯逻辑，不碰网不碰盘，可单测）。
-//! 三步模型：起步均分 → 修正切尾（水位填充）→ 扩容到 K；切下的尾巴经队列交接。
+//! 三步模型：起步均分 → 修正切尾（min_ect+0.8 豁免线）→ 扩容到 K；切下的尾巴经队列交接。
 //!
 //! 单写者原则：一段任一时刻只有一个通道在写。切尾 = 主循环把该通道的 end
 //! 原子量下调，通道每帧自查、流到新 end 自停（多写的帧尾截掉），尾巴
@@ -44,28 +44,30 @@ pub struct ChanView {
     pub pos: u64,
 }
 
-/// 修正切尾（水位模型）：全体通道 ect = 在途÷速度，归一到同一完工时刻
-/// `水位 = 总剩余 ÷ 总速度`。某通道 ect > 水位×滞回 → 切到 `pos + 水位×速度`，
-/// 只留自己水位那一份，尾巴交出去。慢通道按速度占比自然缩到极小份——
-/// 任何大小照切，不存在字节下限：字节数全部由 (启动延迟)×速度 推导。
-/// 滞回由调用方按进度给：起跑 1.0 狠修盲派账，收尾 1.5 放过贴水位的。
-/// 返回 (通道 id, 新 end)。total_remaining = 无主尾巴 + Σ(各通道 end−pos)。
-pub fn plan_cuts(cands: &[ChanView], total_remaining: u64, hysteresis: f64) -> Vec<(u32, u64)> {
-    let sum_v: f64 = cands.iter().map(|c| c.speed).filter(|v| *v > 0.0).sum();
-    if sum_v <= 0.0 {
+/// 修正切尾（min_ect 锚定）：全场最小 ect = 在途÷速度 取最小值，豁免线 =
+/// 最小 ect + 0.8s。超线通道切到 `pos + 豁免线×速度`——即每通道只留自己
+/// 0.8 秒 + 最快通道完工时间的那一份，尾巴交出去。锚定实测 ect 的最小值，
+/// 不碰总剩余 R（无主尾巴/未起步通道把 R 撑大时旧水位模型就空转）；
+/// 豁免线天然是缓震，无需滞回斜坡。单通道自身 ect 即最小 → 恒豁免不切。
+/// 返回 (通道 id, 新 end)。
+pub fn plan_cuts(cands: &[ChanView]) -> Vec<(u32, u64)> {
+    /// 豁免线富余：各通道允许的完工错峰（秒）。
+    const CUT_SLACK_SECS: f64 = 0.8;
+    let min_ect = cands
+        .iter()
+        .filter(|c| c.speed > 0.0)
+        .map(|c| c.remain as f64 / c.speed)
+        .fold(f64::INFINITY, f64::min);
+    if !min_ect.is_finite() {
         return Vec::new();
     }
-    let waterline = total_remaining as f64 / sum_v;
+    let target = min_ect + CUT_SLACK_SECS;
     cands
         .iter()
         .filter(|c| c.speed > 0.0)
         .filter_map(|c| {
             let ect = c.remain as f64 / c.speed;
-            if ect > waterline * hysteresis {
-                Some((c.id, c.pos + (waterline * c.speed) as u64))
-            } else {
-                None
-            }
+            (ect > target).then(|| (c.id, c.pos + (target * c.speed) as u64))
         })
         .collect()
 }
