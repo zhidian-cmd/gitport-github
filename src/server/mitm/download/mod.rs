@@ -1,17 +1,18 @@
 //! 孤岛下载器：不挂代理总机、不转发浏览器 Range。
-//! ① 流不是实体：连接归池子按来源 IP 共享（一条连接并发多条流），一条流 = 一次
-//!    Range 请求，段了结即回收、不留空闲态；发请求时才从池子现取连接开流，用完
-//!    即弃，一条流出错只弃自己、不摘连接。探路流抢首字节拿总大小，完事即掐。
+//! ① 流不是实体：流就是传输中的数据（一次 Range 请求-响应的称呼），传完就没有
+//!    "流"了，不存在空闲态。实体是连接——归池子按来源共享（一条连接并发多条流）。
+//!    发请求时把 host 交给池子 channel_for 现取连接，用完即弃；一段数据传完，
+//!    它的记账条目即清；出错只弃自己这条、不摘连接。探路流抢首字节拿总大小，完事即掐。
 //! ② 三步模型：起步按来源数均分大段 → 修正（ect 最小者 + 0.8s 豁免线，超线切尾）
-//!    → 扩容（ect 最大者对半切，循环补满 K），两处都走同一个 ect 公式。
+//!    → 扩容（ect 最大者对半切，在传条目数不满 K 就继续），两处都走同一个 ect 公式。
 //! ③ 统一 ect =(在途+待派)÷速度+爬坡：派发两路比大小——开新流（在途=0，用来源
-//!    每流平均速度）与排队（用该流实测速度，在途>0），最小者胜；排队赢不产生
-//!    动作、尾巴留账本等下轮。拨号项已删（开流零握手），无实测速度的候选不参选。
-//! ④ 每流独立测速：每条流自带 500ms 定时器，到点在主循环里按账本游标差算自己
-//!    的速度；流回收时定时器自然消亡；主循环 tick 只做调度与巡检。
+//!    每条在传数据的平均速度）与排队（用该段实测速度，在途>0），最小者胜；排队赢
+//!    不产生动作、尾巴留账本等下轮。拨号项已删（开流零握手），无实测速度的候选不参选。
+//! ④ 每段独立测速：在传的每段数据自带 500ms 定时器，到点在主循环里按账本游标差
+//!    算自己的速度；数据传完条目清掉，定时器到点自检不再续挂；tick 只做调度与巡检。
 //! ⑤ 事件溯源账本（ledger）：唯一的调度真值，段的起点/终点/游标全项目只此一份。
-//!    流不存段状态——每帧问账本要边界，写多少账本进多少；切尾/扩容只是账本里
-//!    改一个数，不碰文件、不碰流，重叠/零洞无从产生。
+//!    条目不存段状态——每帧问账本要边界，写多少账本进多少；切尾/扩容只是账本里
+//!    改一个数，不碰文件、不碰条目，重叠/零洞无从产生。
 //! ⑥ 主循环独占读帧、写盘、记账——三者紧挨着同步完成，磁盘长度 == 账本游标恒成立。
 
 pub(crate) mod cache;
@@ -50,7 +51,7 @@ const INITIAL_PIECE: u64 = 64 * 1024;
 /// 长时间零进展判失败（120 轮 × 0.5s = 60s）。
 const NO_PROGRESS_ROUNDS: u32 = 120;
 
-/// 单个通道的对外状态。
+/// 单个来源的对外状态（UI 只显示在用的镜像，一个镜像一行；内部条目不外显）。
 #[derive(Clone, Serialize)]
 pub struct ChannelInfo {
     pub label: String,
@@ -115,6 +116,22 @@ pub fn status() -> DownloadStatus {
 fn set_status(f: impl FnOnce(&mut DownloadStatus)) {
     let mut g = status_slot().lock().unwrap();
     f(&mut g);
+}
+
+/// 来源级状态快照：一个镜像一行。done = 该源已清账条目的累计 + 在传条目的实时累计；
+/// alive = 该源还有数据在传。镜像列表稳定，UI 不跳。
+fn source_infos(reg: &Registry) -> Vec<ChannelInfo> {
+    reg.sources
+        .iter()
+        .map(|s| {
+            let live: u64 = s.chans.iter().map(|c| c.lock().unwrap().written).sum();
+            ChannelInfo {
+                label: s.label.clone(),
+                done: s.done_bytes + live,
+                alive: !s.chans.is_empty(),
+            }
+        })
+        .collect()
 }
 
 /// URL 拼镜像：无模板走前缀裸拼；有模板共用用法探测的 fill_template（含 {url_enc}）。
@@ -415,6 +432,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             ramp_ms: if i == first_src { probe_out.ttfb_ms } else { 0 },
             fail_count: 0,
             last_rate: 0.0,
+            done_bytes: 0,
             chans: Vec::new(),
         })
         .collect();
@@ -449,15 +467,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         s.stage = "下载中".to_string();
         s.total = total;
         s.done = head.len() as u64;
-        s.channels = reg
-            .all()
-            .iter()
-            .map(|arc| ChannelInfo {
-                label: arc.lock().unwrap().label.clone(),
-                done: 0,
-                alive: true,
-            })
-            .collect();
+        // UI 只显示在用的镜像：按来源渲染，一个镜像一行，不随内部条目增删乱跳。
+        s.channels = source_infos(&reg);
     });
 
     // ⑤ 主循环：读帧 → 写盘 + 记账（同步）；tick → 调度 + 算速。
@@ -573,10 +584,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                 set_status(|s| {
                     s.done = done;
                     s.percent = if s.total > 0 { done as f64 / s.total as f64 * 100.0 } else { 0.0 };
-                    s.channels = reg.all().iter().map(|arc| {
-                        let g = arc.lock().unwrap();
-                        ChannelInfo { label: g.label.clone(), done: g.written, alive: true }
-                    }).collect();
+                    // 按来源渲染：镜像列表稳定，一个镜像一行不重复；条目数不外显。
+                    s.channels = source_infos(&reg);
                 });
                 if ledger.is_complete() {
                     break;
@@ -707,11 +716,13 @@ fn rebalance(
     }
 }
 
-/// 规则② 扩容：循环切 ect 最大的流补满到 K。
-/// 每轮找 ect = 在途÷速度+爬坡 最大的持段流；剩余 > 全场最小地板×2.4 才对半切
+/// 规则② 扩容：在传条目数不满 K 就继续切。
+/// reg.len() = 各来源在传条目总数。条目 = 一段数据在传期间的记账记录，数据传完
+/// 条目即清——所以它就是"当前同时在传几段"，不是历史累计开过的数量。
+/// 每轮找 ect = 在途÷速度+爬坡 最大的持段条目；剩余 > 全场最小地板×2.4 才对半切
 /// （地板 = 爬坡×速度，全场取最小——闸门故意放宽，防碎切即可）。
-/// 尾巴走两路派发：开新流赢=新流拿尾巴（继续循环），排队赢=尾巴留账本、本轮收工
-/// （不再制造没人接的尾巴）。每轮重算最大者，捐赠流被切半后自动退位。
+/// 尾巴走两路派发：开新流赢=新条目拿尾巴（继续循环），排队赢=尾巴留账本、本轮收工
+/// （不再制造没人接的尾巴）。每轮重算最大者，捐赠条目被切半后自动退位。
 fn expand(
     ledger: &mut Ledger,
     reg: &mut Registry,
@@ -889,7 +900,7 @@ fn start_span(ledger: &mut Ledger, reg: &Registry, id: u32, start: u64) {
 }
 
 /// 给一条流挂测速定时器：每 500ms 到点发 Sample(id, gen)，主循环只算这一条。
-/// 流换了段（gen 变）或被回收（find 不到）时，到点自检不续挂，定时器自然消亡。
+/// 数据传完条目即清（find 不到）或换了段（gen 变），到点自检不续挂。
 fn schedule_sample(id: u32, gen: u64, reg: &Registry, wakes: &mut FuturesUnordered<WakeFuture>) {
     let alive = reg.find(id).is_some();
     if !alive {
@@ -941,8 +952,8 @@ fn sample_one(
         }
         g.zero_streak = new_streak;
         if first_stall {
-            // 零速冻结：余量交回账本，文件句柄与流体一并弃。
-            // 连接归池子不动（连接健康，死的只是这条流）。
+            // 零速冻结：余量交回账本，文件句柄与在传数据一并弃。
+            // 连接归池子不动（连接健康），同源其他条目照用。
             let tail = ledger.shrink(id, cursor);
             g.file = None;
             g.body = None;

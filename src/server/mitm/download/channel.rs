@@ -77,9 +77,11 @@ pub(crate) struct Factory {
     pub(crate) built_round: u32,
     /// 连续失败次数（超过上限不再给它加通道）。
     pub(crate) fail_count: u32,
-    /// 源级速度样本：流短命、跑完即回收，但估速要跨流延续——流 stack 前把最后速度留这里。
+    /// 源级速度样本：条目清掉时把最后速度留这里，估速跨条目延续。
     pub(crate) last_rate: f64,
-    /// 该源的在跑流字典：全局 id → 共享记录（段了结即移出）。
+    /// 源级累计落盘字节（条目清掉时结算进来）；UI 按来源显示，不随条目清掉回落。
+    pub(crate) done_bytes: u64,
+    /// 该源的在跑条目字典：全局 id → 共享记录（数据传完即清）。
     pub(crate) chans: Vec<Arc<Mutex<ChanRec>>>,
 }
 
@@ -173,13 +175,17 @@ pub(crate) fn spawn_chan(reg: &mut Registry, src: usize) -> u32 {
     id
 }
 
-/// 流退休：段了结即移出在跑字典，最后速度留给来源做后续开流估速。
-/// 连接不碰（归池子），其他流照用。
+/// 条目清账：数据传完（或弃传），条目移出在传字典；累计落盘与最后速度结算给来源。
+/// 连接不碰（归池子），同源其他条目照用。
 pub(crate) fn retire_chan(reg: &mut Registry, id: u32) {
     let Some((si, arc)) = reg.find_src(id) else { return };
-    let rate = arc.lock().unwrap().rate();
-    if rate > 0.0 {
-        reg.sources[si].last_rate = rate;
+    {
+        let g = arc.lock().unwrap();
+        reg.sources[si].done_bytes += g.written;
+        let rate = g.rate();
+        if rate > 0.0 {
+            reg.sources[si].last_rate = rate;
+        }
     }
     reg.kill(id);
 }

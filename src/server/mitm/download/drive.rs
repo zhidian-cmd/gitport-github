@@ -172,7 +172,7 @@ pub(crate) fn on_frame(
         Some(Err(e)) => {
             let label = arc.lock().unwrap().label.clone();
             // 只弃这条流、不摘池连接：同一连接上其他流照用。
-            // 连接真死了 ConnDriver 会自摘，下轮 pump 从池子取不到会重建。
+            // 连接真断开了 ConnDriver 会自摘，下轮 pump 从池子取不到会重建。
             (log)(&format!("[下载器] {label} 流错误: {e}"));
             retry_span(ledger, reg, &arc, wakes, id, log);
         }
