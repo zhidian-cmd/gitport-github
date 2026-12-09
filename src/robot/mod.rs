@@ -667,10 +667,9 @@ pub(crate) async fn dial_by_name(
             }
         }
     }
-    // 全灭 → 聚合解析入口现取（内部并发：系统 DNS + 三家 DoH 取 IP，同时问 ECH；此处只用 IP），封顶 8 个重拨一轮。
-    let fresh: Vec<String> = resolve::resolve(host)
+    // 全灭 → 点名要 IP（系统 DNS + 三家 DoH 四路并发现取），封顶 8 个重拨一轮。
+    let fresh: Vec<String> = resolve::ips(host)
         .await
-        .ips
         .into_iter()
         .map(|a| a.ip().to_string())
         .take(8)

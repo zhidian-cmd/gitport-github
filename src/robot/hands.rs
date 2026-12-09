@@ -487,11 +487,8 @@ pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Resu
     let mut ssl = client_ssl()?;
     ssl.set_hostname(host)
         .map_err(|e| io_err(format!("ECH 真名设置失败: {e}")))?;
-    // 钥匙问聚合入口要（内部并发：按公钥域名取 ECH，顺带解析其 IP 但此处不用）。
-    let cfg = super::resolve::resolve(ech_name)
-        .await
-        .ech
-        .map_err(io_err)?;
+    // 钥匙点名要 ECH（阿里 + DNSPod 并发，命中缓存秒回，不再白等 IP 解析）。
+    let cfg = super::resolve::ech(ech_name).await?;
     // SAFETY: 握手前装信封；SSL_set1_ech_config_list 只读这串字节。
     unsafe {
         if boring_sys::SSL_set1_ech_config_list(ssl.as_ptr(), cfg.as_ptr(), cfg.len()) != 1 {
