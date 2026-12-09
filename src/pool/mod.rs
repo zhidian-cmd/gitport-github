@@ -545,12 +545,6 @@ pub fn report_failure(up: &crate::pool::ledger::H2Upstream, host: &str, fresh: b
     }
 }
 
-/// 表外域名失败上报：摘通道 + 淘汰该 IP 的 memo 记忆（下次建连 DoH 现取）。
-pub fn report_failure_by_name(up: &crate::pool::ledger::H2Upstream, host: &str) {
-    crate::pool::ledger::drop_h2_id(&up.ip, up.id);
-    memo_evict(host, &up.ip);
-}
-
 /// 通道获取总入口：路由表内走表内建连（竞速/串发），表外（镜像站）走 by-name。
 /// 返回 (通道, 是否本次新建)——fresh 仅用于失败归因。
 pub async fn channel_for(
