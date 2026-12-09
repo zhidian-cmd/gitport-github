@@ -1,20 +1,15 @@
 //! DoH 取公共钥匙：问钥匙铺域名的 HTTPS(type65) 记录解析出 ech 公钥，按名缓存半小时；
-//! 通道走 boring h1.1 直连（不验证书），阿里主查、DNSPod 备查。
+//! 传输走 hands::doh_json_query（同款 DoH JSON 客户端），阿里主查、DNSPod 备查。
 
 use boring::base64::decode_block;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use super::hands;
 
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
-const TCP_MS: u64 = 3000;
-const TLS_MS: u64 = 3000;
-const READ_MS: u64 = 5000;
 
 /// (IP, TLS 握手时报的 SNI, DoH JSON 接口路径)。都不在污染名单上。
 const SERVERS: [(&str, &str, &str); 2] = [
@@ -73,41 +68,12 @@ async fn fetch(name: &str) -> std::io::Result<Vec<u8>> {
     )))
 }
 
-/// 直连一家 DoH：TCP → TLS(SNI=sni, ALPN h1.1, 证书不校验) → GET → 读到关。
+/// 直连一家 DoH（type 65 HTTPS 记录）：传输走 hands::doh_json_query，这里只管解析。
 async fn doh_get(ip: &str, sni: &str, path: &str, name: &str) -> std::io::Result<Vec<u8>> {
-    let _permit = hands::gate_acquire().await;
-    let addr = format!("{ip}:443");
-    let tcp = tokio::time::timeout(Duration::from_millis(TCP_MS), TcpStream::connect(&addr))
+    let body = hands::doh_json_query(ip, sni, path, name, 65)
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "DoH TCP 超时"))??;
-    let _ = tcp.set_nodelay(true);
-
-    let mut ssl = hands::client_ssl()?;
-    ssl.set_hostname(sni)
-        .map_err(|e| std::io::Error::other(format!("DoH SNI 设置失败: {e}")))?;
-    ssl.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|e| std::io::Error::other(format!("DoH ALPN 配置失败: {e}")))?;
-    let mut tls = hands::tls_handshake(ssl, tcp, "DoH ", TLS_MS).await?;
-
-    let req = format!(
-        "GET {path}?name={name}&type=65 HTTP/1.1\r\nHost: {sni}\r\nAccept: application/dns-json\r\nUser-Agent: gitport-doh\r\nConnection: close\r\n\r\n"
-    );
-    tls.write_all(req.as_bytes()).await?;
-    let raw = tokio::time::timeout(Duration::from_millis(READ_MS), async {
-        let mut buf = Vec::with_capacity(2048);
-        tls.read_to_end(&mut buf).await?;
-        Ok::<_, std::io::Error>(buf)
-    })
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "DoH 响应超时"))??;
-
-    let text = String::from_utf8_lossy(&raw);
-    let body = text
-        .split("\r\n\r\n")
-        .nth(1)
-        .ok_or_else(|| std::io::Error::other("DoH 响应无正文"))?;
-    ech_from_json(body)
-        .map_err(|e| std::io::Error::other(format!("DoH 解析失败: {e}")))
+        .map_err(std::io::Error::other)?;
+    ech_from_json(&body).map_err(|e| std::io::Error::other(format!("DoH 解析失败: {e}")))
 }
 
 /// 纯解析：DoH JSON 正文 → ech 公钥字节。可测。

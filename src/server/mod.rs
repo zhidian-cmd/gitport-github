@@ -443,8 +443,8 @@ pub fn split_target(target: &str, def: u16) -> (String, u16) {
 pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String), String> {
     // 非 443 不走 IP 表（串发恒拨 443）。
     if port == 443 && pool::route::is_managed(host) {
-        // 按类分流：内容域/下载域 TCP 竞速；会话域串发+游标。
-        return match if matches!(
+        // 按类分流：内容域/下载域 TCP 竞速；会话域串发+游标。表内全灭不落系统 DNS。
+        return if matches!(
             crate::robot::host_class(host),
             crate::robot::HostClass::Content
                 | crate::robot::HostClass::Download
@@ -460,9 +460,6 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
                 None,
             )
             .await
-        } {
-            Ok((conn, ip)) => Ok((conn, ip)),
-            Err(e) => Err(e), // 表内全灭：不落系统 DNS
         };
     }
     // 表外 / 非 443：系统 DNS 来源（统一解析入口，带内网保险）。

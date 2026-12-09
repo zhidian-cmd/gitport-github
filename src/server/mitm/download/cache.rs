@@ -83,14 +83,7 @@ pub fn existing_parts() -> Vec<(u64, u64)> {
 fn contiguous_len(parts: &[(u64, u64)]) -> Result<u64, String> {
     let mut expect = 0u64;
     for (start, len) in parts {
-        if *start != expect {
-            let detail = if *start > expect {
-                format!("缺失 [{expect}, {start}) 共 {}B", start - expect)
-            } else {
-                format!("重叠 [{start}, {expect}) 共 {}B", expect - start)
-            };
-            return Err(format!("期望起点 {expect}, 实得 {start} ({detail})"));
-        }
+        super::merge::check_sequential(*start, expect)?;
         expect += len;
     }
     Ok(expect)

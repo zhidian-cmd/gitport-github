@@ -276,13 +276,15 @@ const DOH_PROVIDERS: &[(&str, &str, &str)] = &[
 /// DoH 查询/收体预算。
 const DOH_BUDGET: Duration = Duration::from_millis(2500);
 
-/// DoH JSON 单源查询：A 记录（type 1）→ IPv4 列表。
-async fn doh_json(
+/// DoH JSON 单源查询：GET {path}?name={name}&type={rr} → 应答正文。
+/// resolve_quad（type 1 取 A 记录）与 keys（type 65 取 ECH 公钥）共用同一传输。
+pub(crate) async fn doh_json_query(
     ip: &str,
     sni: &str,
     path: &str,
     name: &str,
-) -> Result<Vec<std::net::IpAddr>, String> {
+    rr: u16,
+) -> Result<String, String> {
     use http_body_util::BodyExt;
     let mut ssl = client_ssl().map_err(|e| format!("DoH {ip} TLS 上下文失败: {e}"))?;
     ssl.set_hostname(sni)
@@ -300,7 +302,7 @@ async fn doh_json(
         .map_err(|e| format!("DoH {ip} TLS 握手: {e}"))?;
     let req = hyper::Request::builder()
         .method(http::Method::GET)
-        .uri(format!("{path}?name={name}&type=1"))
+        .uri(format!("{path}?name={name}&type={rr}"))
         .header("host", sni)
         .header("accept", "application/dns-json")
         .body(http_body_util::Empty::<bytes::Bytes>::new())
@@ -320,7 +322,18 @@ async fn doh_json(
         .map_err(|_| format!("DoH {ip} 收体超时"))?
         .map_err(|e| format!("DoH {ip} 收体失败: {e}"))?
         .to_bytes();
-    parse_doh_json(&body)
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// DoH JSON 单源查询：A 记录（type 1）→ IPv4 列表。
+async fn doh_json(
+    ip: &str,
+    sni: &str,
+    path: &str,
+    name: &str,
+) -> Result<Vec<std::net::IpAddr>, String> {
+    let body = doh_json_query(ip, sni, path, name, 1).await?;
+    parse_doh_json(body.as_bytes())
 }
 
 /// 解析 DoH JSON 应答：Answer[] 里取 type==1（A 记录）。
@@ -377,15 +390,6 @@ pub(crate) async fn resolve_quad(host: &str, port: u16) -> Vec<std::net::SocketA
     merged
         .into_iter()
         .map(|ip| std::net::SocketAddr::new(ip, port as u16))
-        .collect()
-}
-
-/// 同 resolve_quad，返回字符串 IP（镜像记忆落盘用）。
-pub(crate) async fn resolve_quad_str(host: &str) -> Vec<String> {
-    resolve_quad(host, 443)
-        .await
-        .into_iter()
-        .map(|a| a.ip().to_string())
         .collect()
 }
 
@@ -480,15 +484,6 @@ pub async fn dial_one_timed(ip: &str, tls_handshake: bool) -> std::io::Result<(D
 }
 
 pub async fn dial_tls_simple(host: &str) -> std::io::Result<BoringTls> {
-    dial_tls_simple_budget(host, TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS).await
-}
-
-/// 拨号预算可调版：镜像腿拨号用 tcp 2s / tls 2s；其余调用方走 config 常数的 dial_tls_simple。
-pub async fn dial_tls_simple_budget(
-    host: &str,
-    tcp_ms: u64,
-    tls_ms: u64,
-) -> std::io::Result<BoringTls> {
     let mut ssl = client_ssl()?;
     // 域名拨镜像：SNI 带 host 自身（CF 多租户靠它选站点），证书不校验。
     ssl.set_hostname(host)
@@ -499,13 +494,13 @@ pub async fn dial_tls_simple_budget(
     apply_cached_session(&mut ssl, host);
     let addrs = resolve(host, 443).await?;
     let tcp = tokio::time::timeout(
-        Duration::from_millis(tcp_ms),
+        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
         TcpStream::connect(&addrs[..]),
     )
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "镜像拨号超时"))??;
     let _ = tcp.set_nodelay(true);
-    tls_handshake(ssl, tcp, "镜像 ", tls_ms).await
+    tls_handshake(ssl, tcp, "镜像 ", TLS_HANDSHAKE_TIMEOUT_MS).await
 }
 
 // ---------- 公共拨号簿记：游标 / 死亡退避 / 拨号认领 / 候选表 ----------

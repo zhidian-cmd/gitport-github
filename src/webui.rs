@@ -181,11 +181,6 @@ async fn app_js() -> Response {
     static_asset(APP_JS, "application/javascript; charset=utf-8")
 }
 
-/// 教程截图响应（WebP，编译期内嵌）。
-async fn img_webp(bytes: &'static [u8]) -> Response {
-    static_asset(bytes, "image/webp")
-}
-
 /// /guide/stepN.webp → GUIDE_IMAGES[n-1]；其余 404。
 async fn guide_img(Path(file): Path<String>) -> Response {
     let n = file
@@ -194,7 +189,7 @@ async fn guide_img(Path(file): Path<String>) -> Response {
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| (1..=GUIDE_IMAGES.len()).contains(n));
     match n {
-        Some(n) => img_webp(GUIDE_IMAGES[n - 1]).await,
+        Some(n) => static_asset(GUIDE_IMAGES[n - 1], "image/webp"),
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }

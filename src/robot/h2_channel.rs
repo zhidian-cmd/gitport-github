@@ -123,51 +123,55 @@ pub fn candidate_ips(host: &str) -> Option<Vec<String>> {
     if circle.is_empty() {
         return Some(Vec::new());
     }
-    let mut order: Vec<usize> = (0..circle.len()).collect();
-    order.sort_by_key(|&i| {
-        let l = circle[i].latency;
-        (if l == 0 { u64::MAX } else { l }, i)
-    });
     // 游标置顶：上次成功的 IP 先试（内容域不记游标）。
-    if track {
-        if let Some(ip) = hands::cursor_for(&key) {
-            if let Some(pos) = circle.iter().position(|p| p.ip == ip) {
-                if let Some(at) = order.iter().position(|&j| j == pos) {
-                    order.remove(at);
-                    order.insert(0, pos);
-                }
-            }
-        }
-    }
+    let start_ip = if track { hands::cursor_for(&key) } else { None };
+    let order = super::dial_order(&circle, start_ip.as_deref());
     Some(order.into_iter().map(|i| circle[i].ip.clone()).collect())
+}
+
+/// 建连一体：TCP → TLS(SNI 可选，证书不校验) → ALPN 核对 → h2 握手 → H2Link。
+/// 记录 IP 取 peer 实连地址（拨字面 IP 时即该 IP）；fail_ip 只用于错误消息前缀。
+async fn dial_h2(
+    target: impl tokio::net::ToSocketAddrs + Send,
+    sni: Option<&str>,
+    fail_ip: &str,
+) -> Result<H2Link, String> {
+    let t0 = Instant::now();
+    let mut ssl = hands::client_ssl().map_err(|e| format!("{fail_ip} TLS 上下文失败: {e}"))?;
+    if let Some(sni) = sni {
+        ssl.set_hostname(sni)
+            .map_err(|e| format!("{fail_ip} SNI 设置失败: {e}"))?;
+    }
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
+        TcpStream::connect(target),
+    )
+    .await
+    .map_err(|_| format!("{fail_ip} TCP 拨号超时"))?
+    .map_err(|e| format!("{fail_ip} TCP 连接失败: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    let peer = tcp
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| fail_ip.to_string());
+    let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
+        .await
+        .map_err(|e| format!("{fail_ip} 拨号: {e}"))?;
+    require_h2(&peer, &tls)?;
+    let dial_ms = t0.elapsed().as_millis() as u64;
+    let (tx, close) = h2_handshake(hands::Dialed::Tls(tls), &peer).await?;
+    Ok(H2Link {
+        ip: peer,
+        dial_ms,
+        tx,
+        close,
+    })
 }
 
 /// 按指定 IP 建 h2 通道：无 SNI（与池子一致，带 SNI 拨 GitHub IP 会被干扰）、
 /// 证书不校验。Host 由 HTTP :authority 带（请求用绝对 URI）。
 pub async fn open_at(ip: &str) -> Result<H2Link, String> {
-    let t0 = Instant::now();
-    let ssl = hands::client_ssl().map_err(|e| format!("TLS 上下文失败: {e}"))?;
-    let addr = format!("{ip}:443");
-    let tcp = tokio::time::timeout(
-        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
-        TcpStream::connect(&addr),
-    )
-    .await
-    .map_err(|_| format!("{ip} TCP 拨号超时"))?
-    .map_err(|e| format!("{ip} TCP 连接失败: {e}"))?;
-    let _ = tcp.set_nodelay(true);
-    let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
-        .await
-        .map_err(|e| format!("{ip} TLS 握手: {e}"))?;
-    require_h2(ip, &tls)?;
-    let dial_ms = t0.elapsed().as_millis() as u64;
-    let (tx, close) = h2_handshake(hands::Dialed::Tls(tls), ip).await?;
-    Ok(H2Link {
-        ip: ip.to_string(),
-        dial_ms,
-        tx,
-        close,
-    })
+    dial_h2(format!("{ip}:443"), None, ip).await
 }
 
 /// 表外域名：镜像站走 DNS 记忆直拨（并发取最快），其余四路解析现拨。
@@ -194,35 +198,7 @@ pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H2Link, String> {
             a
         }
     };
-    let t0 = Instant::now();
-    let mut ssl = hands::client_ssl().map_err(|e| format!("{host} TLS 上下文失败: {e}"))?;
-    ssl.set_hostname(host)
-        .map_err(|e| format!("{host} SNI 设置失败: {e}"))?;
-    let tcp = tokio::time::timeout(
-        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
-        TcpStream::connect(&addrs[..]),
-    )
-    .await
-    .map_err(|_| format!("{host} 候选地址拨号超时"))?
-    .map_err(|e| format!("{host} 候选地址连接失败: {e}"))?;
-    let _ = tcp.set_nodelay(true);
-    // 记真实连上的 IP（不是域名），补拨/日志都用它。
-    let peer_ip = tcp
-        .peer_addr()
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|_| host.to_string());
-    let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
-        .await
-        .map_err(|e| format!("{host} 拨号: {e}"))?;
-    require_h2(&peer_ip, &tls)?;
-    let dial_ms = t0.elapsed().as_millis() as u64;
-    let (tx, close) = h2_handshake(hands::Dialed::Tls(tls), &peer_ip).await?;
-    Ok(H2Link {
-        ip: peer_ip,
-        dial_ms,
-        tx,
-        close,
-    })
+    dial_h2(&addrs[..], Some(host), host).await
 }
 
 /// 镜像站：settings 记忆直拨（并发取最快），失败剔除+四路刷新，再不行报错。
@@ -242,7 +218,12 @@ async fn open_mirror(host: &str, log: &LogFn) -> Result<H2Link, String> {
         }
     }
     // 四路并发解析（系统 DNS + 三家 DoH）→ 记忆落盘（封顶 8 个）→ 再拨。
-    let ips: Vec<String> = hands::resolve_quad_str(host).await.into_iter().take(8).collect();
+    let ips: Vec<String> = hands::resolve_quad(host, 443)
+        .await
+        .into_iter()
+        .map(|a| a.ip().to_string())
+        .take(8)
+        .collect();
     if ips.is_empty() {
         return Err(format!("{host} 系统 DNS 与 DoH 均未给出可用地址"));
     }
@@ -265,7 +246,10 @@ async fn dial_race(
         .map(|ip| {
             let ip = ip.clone();
             let host = host.to_string();
-            Box::pin(async move { let r = dial_addr(&host, &ip).await; (ip, r) })
+            Box::pin(async move {
+                let r = dial_h2((ip.as_str(), 443), Some(&host), &ip).await;
+                (ip, r)
+            })
         })
         .collect();
     let mut failed: Vec<String> = Vec::new();
@@ -283,34 +267,6 @@ async fn dial_race(
             }
         }
     }
-}
-
-/// 单 IP 建连：TCP → TLS(SNI=host，证书校验) → h2 握手 → H2Link。
-async fn dial_addr(host: &str, ip: &str) -> Result<H2Link, String> {
-    let t0 = Instant::now();
-    let mut ssl = hands::client_ssl().map_err(|e| format!("{ip} TLS 上下文失败: {e}"))?;
-    ssl.set_hostname(host)
-        .map_err(|e| format!("{ip} SNI 设置失败: {e}"))?;
-    let tcp = tokio::time::timeout(
-        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
-        TcpStream::connect((ip, 443)),
-    )
-    .await
-    .map_err(|_| format!("{ip} TCP 拨号超时"))?
-    .map_err(|e| format!("{ip} TCP 连接失败: {e}"))?;
-    let _ = tcp.set_nodelay(true);
-    let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
-        .await
-        .map_err(|e| format!("{ip} TLS 握手: {e}"))?;
-    require_h2(ip, &tls)?;
-    let dial_ms = t0.elapsed().as_millis() as u64;
-    let (tx, close) = h2_handshake(hands::Dialed::Tls(tls), ip).await?;
-    Ok(H2Link {
-        ip: ip.to_string(),
-        dial_ms,
-        tx,
-        close,
-    })
 }
 
 /// 是否镜像注册表内启用中的主机（DNS 记忆只落这些）。

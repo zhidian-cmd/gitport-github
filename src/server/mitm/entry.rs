@@ -4,9 +4,8 @@
 use bytes::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
 
-/// 解码后的条目：状态码 + 规范化响应头 + 体。
+/// 解码后的条目：规范化响应头 + 体（状态码恒 200——decode 对非 200 直接报错，不存常量）。
 pub(super) struct DiskEntry {
-    pub status: u16,
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body: Bytes,
 }
@@ -66,7 +65,6 @@ pub(super) fn decode(raw: &[u8], want_key: &str) -> Result<DiskEntry, &'static s
         }
     }
     Ok(DiskEntry {
-        status,
         headers,
         body: Bytes::copy_from_slice(&raw[end..]),
     })

@@ -306,8 +306,6 @@ if ($('swDlPopup')) $('swDlPopup').onchange = e => setSetting('/api/settings/dow
    启动/关闭只增删 routes.json 镜像链成员，注册表不受影响。 */
 let MIRRORS = [];
 const TRASH_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>';
-// HTML 属性转义五个字符实体缺一不可——曾把 & < > " 原样返回，镜像 URL 里的 "><script> 逃逸 value="" 执行（注入面）。
-const escAttr = s => String(s).replace(/[&<>"']/g, c => ({'&':'\u0026amp;','<':'\u0026lt;','>':'\u0026gt;','"':'\u0026quot;',"'":'\u0026#39;'}[c]));
 
 function renderMirrors() {
   $('mirrorRows').innerHTML = MIRRORS.length
@@ -321,7 +319,7 @@ function mirrorRow(m, i) {
   // 用法试探没过：标红且不进链。地址本身可能没问题（镜像挂了/用法不在已知家族里），
   // 所以留着让用户改或删，不替他清掉。
   return '<div class="mirror-row">' +
-    '<input type="text" class="text-input' + (m.invalid ? ' invalid' : '') + '" value="' + escAttr(m.url) + '" data-idx="' + i + '" placeholder="https://your-worker.example.com" spellcheck="false" autocomplete="off"' +
+    '<input type="text" class="text-input' + (m.invalid ? ' invalid' : '') + '" value="' + esc(m.url) + '" data-idx="' + i + '" placeholder="https://your-worker.example.com" spellcheck="false" autocomplete="off"' +
     (m.invalid ? ' title="不可用"' : '') + '>' +
     '<button class="' + cls + '" data-act="toggle" data-idx="' + i + '">' + toggle + '</button>' +
     '<button class="icon-btn" data-act="del" data-idx="' + i + '" title="删除">' + TRASH_SVG + '</button>' +

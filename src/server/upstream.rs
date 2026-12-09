@@ -264,10 +264,7 @@ pub fn mirror_client(log: &LogFn) -> &'static LegacyClient<MirrorConnector, BoxB
             .pool_idle_timeout(MIRROR_POOL_IDLE)
             // pool_idle_timeout 须配 pool_timer 才生效。
             .pool_timer(hyper_util::rt::TokioTimer::new())
-            .retry_canceled_requests(true)
-            // h2 窗口顶到 2^31−1（默认 64KB 太窄）：新流一次灌满，窗口不预分配内存、背压靠 release_capacity。
-            .http2_initial_stream_window_size(i32::MAX as u32)
-            .http2_initial_connection_window_size(i32::MAX as u32);
+            .retry_canceled_requests(true);
         b.build(MirrorConnector { log: log.clone() })
     })
 }

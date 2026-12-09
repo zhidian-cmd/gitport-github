@@ -222,21 +222,13 @@ pub fn dns_memo_evict_ip(host: &str, ip: &str) -> Result<(), String> {
 }
 
 /// 线程数写入（0=自动），settings.json 持久化。
-pub fn set_download_threads(n: u32) -> Result<(), String> {    // 改内存与写盘须持同一把锁。
-    let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let prev = state()
-        .download_threads
-        .swap(n, std::sync::atomic::Ordering::Relaxed);
-    if let Err(e) = save_locked() {
-        // 仅当当前值仍为本次写入时才回滚，避免覆盖并发写入。
-        if state().download_threads.load(std::sync::atomic::Ordering::Relaxed) == n {
-            state()
-                .download_threads
-                .store(prev, std::sync::atomic::Ordering::Relaxed);
-        }
-        return Err(e);
-    }
-    Ok(())
+pub fn set_download_threads(n: u32) -> Result<(), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    save_with_rollback(
+        || state().download_threads.load(Relaxed),
+        |v| state().download_threads.store(v, Relaxed),
+        n,
+    )
 }
 
 // 只动 WinINET 的 AutoConfigURL；ProxyServer/ProxyEnable 永不触碰。
@@ -364,8 +356,9 @@ fn apply_conn_options(flags: u32, pac: Option<&str>) -> Result<(), u32> {
 
 /// 兜底：PAC URL 已存但标志位未置时补位；只改 flags 4 字节，不碰 blob 字符串。
 fn force_pac_flag() -> Result<(), String> {
+    // 现值已是 直连+PAC 就不写（force_conn_flags 会无条件覆盖）。
     let conn = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(CONNECTIONS_KEY, KEY_READ | KEY_SET_VALUE)
+        .open_subkey_with_flags(CONNECTIONS_KEY, KEY_READ)
         .map_err(|e| format!("打开 Connections 失败: {e}"))?;
     let raw: winreg::RegValue = conn
         .get_raw_value(CONN_SETTINGS_VALUE)
@@ -373,24 +366,13 @@ fn force_pac_flag() -> Result<(), String> {
     if raw.bytes.len() < 12 {
         return Err(format!("{CONN_SETTINGS_VALUE} 长度异常"));
     }
-    let mut bytes: Vec<u8> = raw.bytes.to_vec();
-    let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let flags = u32::from_le_bytes([raw.bytes[8], raw.bytes[9], raw.bytes[10], raw.bytes[11]]);
     if flags & (PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT)
         == (PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT)
     {
         return Ok(()); // 已经是 直连+PAC
     }
-    let fixed = flags | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT;
-    bytes[8..12].copy_from_slice(&fixed.to_le_bytes());
-    conn.set_raw_value(
-        CONN_SETTINGS_VALUE,
-        &winreg::RegValue {
-            bytes: bytes.into(),
-            vtype: raw.vtype,
-        },
-    )
-    .map_err(|e| format!("写 {CONN_SETTINGS_VALUE} 失败: {e}"))?;
-    Ok(())
+    force_conn_flags(flags | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT)
 }
 
 /// 按开关接管/还原系统代理（幂等），只备份用户配置。
@@ -565,19 +547,30 @@ pub fn set_window_rect(l: i32, t: i32, w: i32, h: i32) -> Result<(), String> {
     save()
 }
 
-/// 布尔开关统一写法：存内存+落盘；落盘失败回滚内存。
-fn set_flag(flag: &std::sync::atomic::AtomicBool, on: bool) -> Result<(), String> {
+/// 开关统一写法：存内存+落盘；落盘失败仅当当前值仍为本次写入时回滚（防覆盖并发写入）。
+/// 布尔（set_flag）与数值（set_download_threads）共用同一套换值/落盘/回滚不变量。
+fn save_with_rollback<T: Copy + PartialEq>(
+    get: impl Fn() -> T,
+    set: impl Fn(T),
+    val: T,
+) -> Result<(), String> {
     // 改内存与写盘须持同一把锁。
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let prev = flag.swap(on, std::sync::atomic::Ordering::Relaxed);
+    let prev = get();
+    set(val);
     if let Err(e) = save_locked() {
-        // 仅当当前值仍为本次写入时才回滚，避免覆盖并发写入。
-        if flag.load(std::sync::atomic::Ordering::Relaxed) == on {
-            flag.store(prev, std::sync::atomic::Ordering::Relaxed);
+        if get() == val {
+            set(prev);
         }
         return Err(e);
     }
     Ok(())
+}
+
+/// 布尔开关统一写法。
+fn set_flag(flag: &std::sync::atomic::AtomicBool, on: bool) -> Result<(), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    save_with_rollback(|| flag.load(Relaxed), |v| flag.store(v, Relaxed), on)
 }
 
 pub fn set_close_to_tray(on: bool) -> Result<(), String> {
@@ -893,13 +886,10 @@ fn save_locked() -> Result<(), String> {
     Ok(())
 }
 
-/// 开关开着或有备份才碰注册表。
-fn heal_should_touch(managed: bool, backup: &str) -> bool {
-    managed || !backup.trim().is_empty()
-}
-
 fn heal_stale_proxy() {
-    if !heal_should_touch(github_pac(), &crate::util::lock(&state().proxy_backup)) {
+    // 自愈门：开关开着或有备份才碰注册表——关 + 无备份 = 从没摸过系统 PAC。
+    let touched = github_pac() || !crate::util::lock(&state().proxy_backup).trim().is_empty();
+    if !touched {
         return;
     }
     let Ok(key) = internet_settings_key() else {

@@ -212,11 +212,6 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 
 /* ---------- 澶氭涓嬭浇琛ㄥ崟 ---------- */
-.dl-field{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--sub);flex-shrink:0}
-.dl-select{background:var(--panel-2);border:1px solid var(--line-strong);border-radius:8px;
-           padding:7px 10px;color:var(--txt);font-size:13px;outline:none;cursor:pointer;
-           transition:border-color .15s}
-.dl-select:focus{border-color:var(--green-line)}
 .dl-dir{flex:1;min-width:220px;margin-top:0;max-width:none}
 /* 淇濆瓨璺緞 + 閫夋嫨 + 绾跨▼鏁板悓涓€琛岋紱绾跨▼鏁扮獎杈撳叆锛屼笉鍐嶇嫭鍗犱竴琛?*/
 .dl-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:9px}

@@ -1,6 +1,7 @@
 //! 通用分片拉取器：总机送来的资产单，给 URL 还完整内容；h2 通道并发拉满换速度。
 //! 做法：128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并不落盘；重试一次仍败回 502。
 use super::download::merge;
+use super::plain_502;
 use crate::server::protocol::{self, BoxBody, Incoming};
 use crate::server::upstream;
 use crate::util::LogFn;
@@ -166,12 +167,7 @@ async fn fetch_full(
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
         .await
         .map_err(|e| format!("收体失败({e})"))?;
-    let hdrs: Vec<Vec<String>> = parts
-        .headers
-        .iter()
-        .filter(|(k, _)| !k.as_str().eq_ignore_ascii_case("set-cookie"))
-        .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
-        .collect();
+    let hdrs: Vec<Vec<String>> = super::snapshot_headers(&parts.headers, &[]);
     if parts.status == StatusCode::OK {
         (log)(&format!("[分片] {name} 整包 {}B (200)", collected.len()));
     }
@@ -212,16 +208,7 @@ fn parse_content_range(v: Option<&hyper::header::HeaderValue>) -> Option<(u64, u
 
 /// 回放头：成品按完整文件交付——剥分段痕迹，补全文件长度。
 fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
-    let mut out: Vec<Vec<String>> = map
-        .iter()
-        .filter(|(k, _)| {
-            let k = k.as_str();
-            !k.eq_ignore_ascii_case("set-cookie")
-                && !k.eq_ignore_ascii_case("content-range")
-                && !k.eq_ignore_ascii_case("content-length")
-        })
-        .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
-        .collect();
+    let mut out = super::snapshot_headers(map, &["content-range", "content-length"]);
     out.push(vec!["content-length".to_string(), body_len.to_string()]);
     out
 }
@@ -241,13 +228,6 @@ fn build_response(
         }
     }
     b.body(protocol::full_body(body)).unwrap()
-}
-
-fn plain_502() -> axum::response::Response<BoxBody> {
-    axum::response::Response::builder()
-        .status(StatusCode::BAD_GATEWAY)
-        .body(protocol::full_body(Bytes::from_static(b"upstream unavailable")))
-        .unwrap()
 }
 
 /// 单段拉取：失败重试一次，两拨皆败放弃本段（整批随之放弃）。

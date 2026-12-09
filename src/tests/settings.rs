@@ -73,13 +73,6 @@ fn restore_keeps_foreign_same_shape_backup() {
     assert!(!pac_is_ours("http://corp.example/pac.js", ""));
 }
 
-/// 自愈门：开关关 + 无备份 = 从没摸过系统 PAC。
-#[test]
-fn heal_gate_spares_foreign_pac() {
-    assert!(!heal_should_touch(false, ""));
-    assert!(heal_should_touch(true, ""));
-    assert!(heal_should_touch(false, "http://127.0.0.1:8080/proxy.pac"));
-}
 use super::*;
 
 #[test]

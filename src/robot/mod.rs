@@ -287,13 +287,7 @@ pub async fn serial_dial_skip(
                 }
                 // TCP 失败进死亡退避；TLS 失败只前移。
                 let msg = e.to_string();
-                let tcp_level = msg.starts_with("TCP")
-                    || matches!(
-                        e.kind(),
-                        std::io::ErrorKind::ConnectionRefused
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::ConnectionAborted
-                    );
+                let tcp_level = msg_is_tcp_dead(&e);
                 if tcp_level {
                     note_dead(&p.ip);
                 }

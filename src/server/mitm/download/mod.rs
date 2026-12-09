@@ -370,13 +370,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     if built.is_empty() {
         return Err("没有来源建连成功".to_string());
     }
-    // 元信息与连接分家：探测流去抢首字节（克隆发送句柄），连接留给工厂，元信息建工厂。
-    let built_meta: Vec<(String, String, String, String, u64)> = built
-        .iter()
-        .map(|b| {
-            (b.label.clone(), b.dial_host.clone(), b.url.clone(), b.ip.clone(), b.dial_ms)
-        })
-        .collect();
+    // 探测流去抢首字节（克隆发送句柄）；主连接留在 built 里，探测结束原样进工厂。
     let probe_chans: Vec<(u32, SendRequest<BoxBody>, String)> = built
         .iter()
         .enumerate()
@@ -409,7 +403,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     let k = crate::settings::download_threads() as usize;
     let max_chans = if k > 0 { k.min(MAX_K) } else { by_size.min(MAX_K) };
     // 段与来源按天然顺序对齐，不额外重排——首响应者与源快慢无关。
-    let order: Vec<usize> = (0..built_meta.len()).collect();
+    let order: Vec<usize> = (0..built.len()).collect();
     let n0 = order.len().min(max_chans);
     ledger.seed(
         deal_spans(head.len() as u64, total, n0 as u32)
@@ -424,18 +418,16 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     ));
 
     // ④ 建来源工厂字典，写入大字典 Registry（工厂持有探路期的主连接）。
-    let mut links: Vec<H2Link> = built.into_iter().map(|b| b.link).collect();
-    links.reverse();
-    let factories: Vec<Factory> = built_meta
-        .iter()
+    let factories: Vec<Factory> = built
+        .into_iter()
         .enumerate()
-        .map(|(i, (label, dial_host, url, ip, dial_ms))| Factory {
-            label: label.clone(),
-            dial_host: dial_host.clone(),
-            url: url.clone(),
-            ip: ip.clone(),
-            dial_ms: *dial_ms,
-            link: links.pop(),
+        .map(|(i, b)| Factory {
+            label: b.label,
+            dial_host: b.dial_host,
+            url: b.url,
+            ip: b.ip,
+            dial_ms: b.dial_ms,
+            link: Some(b.link),
             dialing: None,
             built_round: 0,
             ramp_ms: if i == first_src { probe_out.ttfb_ms } else { 0 },

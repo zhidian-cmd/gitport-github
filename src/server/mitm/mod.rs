@@ -265,6 +265,21 @@ fn plain_502() -> axum::response::Response<BoxBody> {
         )))
         .unwrap()
 }
+/// HeaderMap → `[[名, 值]]` 快照：set-cookie 恒剔除（缓存元数据不带会话凭据），extra 追加剔除。
+pub(super) fn snapshot_headers(
+    map: &hyper::HeaderMap,
+    extra_exclude: &[&str],
+) -> Vec<Vec<String>> {
+    map.iter()
+        .filter(|(k, _)| {
+            !k.as_str().eq_ignore_ascii_case("set-cookie")
+                && !extra_exclude
+                    .iter()
+                    .any(|x| k.as_str().eq_ignore_ascii_case(x))
+        })
+        .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
+        .collect()
+}
 /// 流式直通：边收边泵，响应头即交付；泵失败不覆盖已交付响应。
 async fn stream_passthrough(
     log: &LogFn,

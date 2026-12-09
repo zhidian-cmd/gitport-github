@@ -46,8 +46,8 @@ pub(crate) fn now_secs() -> u64 {
     now_ms() / 1000
 }
 
-/// 门房：在给定 IP 里按占用率挑最闲的。
-pub(crate) fn pick(ips: &[String]) -> Option<H2Upstream> {
+/// 门房：在给定 IP 集合里取活连接，按占用率挑最闲的。
+pub fn cached_h2_in(ips: &[String]) -> Option<H2Upstream> {
     let mut g = lock(conn_pool());
     // (分数, 是否顶到并发上限, 连接)
     let mut cands: Vec<(f64, bool, H2Upstream)> = Vec::new();
@@ -76,11 +76,6 @@ pub(crate) fn pick(ips: &[String]) -> Option<H2Upstream> {
         .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
         .map_or(0, |(i, _)| i);
     Some(cands.remove(pick).2)
-}
-
-/// 在给定 IP 集合里取活连接：按占用率挑最闲的那条。
-pub fn cached_h2_in(ips: &[String]) -> Option<H2Upstream> {
-    pick(ips)
 }
 
 /// 通道打分（pick/channels_for 共用）：占用率最小者胜；调用方须已持 conn_pool 锁。

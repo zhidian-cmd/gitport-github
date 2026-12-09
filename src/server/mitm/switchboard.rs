@@ -275,7 +275,7 @@ pub(super) async fn get_direct(
                 // 成功只清短冷却，洗不掉风控冷却。
                 pool::cursor_note(host, &ip, true);
                 // 302 顺手记入 redirect_memo。
-                redirect_memo::observe_response(host, out.uri(), resp.status(), resp.headers());
+                redirect_memo::observe(host, out.uri(), resp.status(), resp.headers());
                 if fresh {
                     (log)(&format!("[上游] {host}{path} 新连接 {ip}, {ms}ms"));
                 } else {

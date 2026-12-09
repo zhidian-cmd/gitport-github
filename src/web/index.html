@@ -200,17 +200,6 @@
   }
 }
 
-// 单区间 Range 解析：bytes=start-end / bytes=start-；多区间、后缀式、非 bytes 单位 → null（按直通回源走，不入缓存）。
-function parseRange(hdr) {
-  if (!hdr) return null;
-  const m = /^bytes=(\d+)-(\d*)$/.exec(hdr.trim());
-  if (!m) return null;
-  const start = Number(m[1]);
-  const end = m[2] === "" ? null : Number(m[2]);
-  if (end !== null && end &lt; start) return null;
-  return { start, end };
-}
-
 // 从【完整文件】流里跳到 start、吐到 end（闭区间），输出 206 流。跳过用流式丢弃，内存恒定；到末端即 cancel 上游，不再白拉。
 function sliceBody(reader, start, end) {
   let skipped = 0;

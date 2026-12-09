@@ -673,7 +673,7 @@ fn write_invalidation_marks_keep_snapshot_expired() {
         load_disk_entry(key).is_some(),
         "keep 条目不得被写失效删除"
     );
-    let ((_, _, body), expired) = load_disk_entry_reason(key).unwrap();
+    let ((_, body), expired) = load_disk_entry_reason(key).unwrap();
     assert!(expired, "写失效后必须标过期(交旧+后台重拉)");
     assert_eq!(
         body.as_ref(),
@@ -689,7 +689,7 @@ fn write_invalidation_marks_keep_snapshot_expired() {
         &test_hdrs(),
     )
     .unwrap();
-    let ((_, _, body), expired) = load_disk_entry_reason(key).unwrap();
+    let ((_, body), expired) = load_disk_entry_reason(key).unwrap();
     assert!(!expired, "重拉覆盖后过期必须解除");
     assert_eq!(
         body.as_ref(),

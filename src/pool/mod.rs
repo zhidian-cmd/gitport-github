@@ -262,12 +262,8 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
 /// IpSpec → 运行时节点：单 IP 节点，latency 跟节点走。
 fn build_node(spec: route::IpSpec) -> Result<route::IpNode, String> {
     let ip = spec.ip.trim().to_string();
-    let segs: Vec<&str> = ip.split('.').collect();
-    let ok = segs.len() == 4
-        && segs
-            .iter()
-            .all(|s| s.parse::<u32>().map(|v| v <= 255).unwrap_or(false));
-    if !ok {
+    // 点分 IPv4 校验交给 std（Ipv4Addr::from_str，对前导零更严——路由表机器生成可接受）。
+    if ip.parse::<std::net::Ipv4Addr>().is_err() {
         return Err(format!(
             "ip {ip:?} 应为单个点分地址(每段 0~255, 范围写法已下线)"
         ));
@@ -346,7 +342,7 @@ pub async fn get_or_build(
     let ips: Vec<String> = targets.iter().map(|t| t.ip.clone()).collect();
 
     // 池里有通道就复用（含满载，h2 会在服务端配额上排队）。
-    if let Some(up) = pick_channel(&ips) {
+    if let Some(up) = ledger::cached_h2_in(&ips) {
         return Ok((up, false));
     }
 
@@ -354,7 +350,7 @@ pub async fn get_or_build(
     let gate = build_lock(host);
     let deadline = Instant::now() + Duration::from_secs(BUILD_WAIT_SECS);
     loop {
-        if let Some(up) = pick_channel(&ips) {
+        if let Some(up) = ledger::cached_h2_in(&ips) {
             return Ok((up, false)); // 排队期间被喂饱了
         }
         let wait = deadline.saturating_duration_since(Instant::now());
@@ -366,7 +362,7 @@ pub async fn get_or_build(
             Err(_) => return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s), 走兜底")),
         };
         // 双检：轮到我时前一位可能刚建成。
-        if let Some(up) = pick_channel(&ips) {
+        if let Some(up) = ledger::cached_h2_in(&ips) {
             return Ok((up, false));
         }
         // 建造（内容域竞速/其余串发）也受同一硬窗；串发超窗只影响本请求。
@@ -389,11 +385,6 @@ pub async fn get_or_build(
             }
         }
     }
-}
-
-/// 池内挑一条：按占用率取最闲的，不分域名身份。
-fn pick_channel(ips: &[String]) -> Option<crate::pool::ledger::H2Upstream> {
-    crate::pool::ledger::cached_h2_in(ips)
 }
 
 /// 失败上报：摘通道+记账；新拨游标前移+罚边冷却，骑来的旧通道只摘不罚。

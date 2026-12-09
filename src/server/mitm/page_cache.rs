@@ -137,25 +137,16 @@ pub(super) fn cache_take<B>(
                     fmt_size(body.len())
                 ));
             }
-            let mut hdrmap = hyper::HeaderMap::new();
-            for pair in &hdrs {
-                if let (Ok(name), Ok(val)) = (
-                    hyper::header::HeaderName::from_bytes(pair[0].as_bytes()),
-                    hyper::header::HeaderValue::from_str(&pair[1]),
-                ) {
-                    hdrmap.insert(name, val);
-                }
-            }
-            let mut resp = hyper::Response::builder()
-                .status(status)
-                .body(protocol::full_body(body))
-                .unwrap();
-            *resp.headers_mut() = hdrmap;
-            resp.headers_mut().insert(
-                "x-gitport-cache",
-                hyper::header::HeaderValue::from_static("xhr"),
-            );
-            return Some(resp);
+            let pairs: Vec<_> = hdrs
+                .iter()
+                .filter_map(|pair| {
+                    Some((
+                        hyper::header::HeaderName::from_bytes(pair[0].as_bytes()).ok()?,
+                        hyper::header::HeaderValue::from_str(&pair[1]).ok()?,
+                    ))
+                })
+                .collect();
+            return Some(rebuild_cached_response(status, &pairs, body, "xhr"));
         }
     }
 
@@ -164,7 +155,7 @@ pub(super) fn cache_take<B>(
         return None; // 首页以外无磁盘骨架
     }
     let key = live_cache_key(req.uri(), host, "-html");
-    let ((status, hdrs, body), swr_expired) = match load_disk_entry_reason(&key) {
+    let ((hdrs, body), swr_expired) = match load_disk_entry_reason(&key) {
             Ok(v) => v,
             Err(reason) => {
                 // 有条目却被读侧拒绝：落日志。
@@ -188,7 +179,7 @@ pub(super) fn cache_take<B>(
         (log)(&format!("[缓存] 页面快照过期, 交旧 + 后台重拉 {path}"));
         spawn_page_refetch(log, host, &key, &path, cookies);
     }
-    Some(rebuild_cached_response(status, &hdrs, body))
+    Some(rebuild_cached_response(StatusCode::OK.as_u16(), &hdrs, body, "hit"))
 }
 
 /// 大小显示：小正文按字节。
@@ -385,12 +376,7 @@ pub(super) async fn cache_put(
             }
         }
         // Set-Cookie 只从缓存元数据剔除，响应原样给浏览器。
-        let cache_hdrs: Vec<Vec<String>> = parts
-            .headers
-            .iter()
-            .filter(|(k, _)| !k.as_str().eq_ignore_ascii_case("set-cookie"))
-            .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
-            .collect();
+        let cache_hdrs: Vec<Vec<String>> = super::snapshot_headers(&parts.headers, &[]);
         // 按响应实际编码分桶。
         let enc = response_encoding(&parts.headers);
         // 三键互斥："-p" 整页 / "-h" 片段 / "-j" 数据。
@@ -511,6 +497,7 @@ fn rebuild_cached_response(
     status: u16,
     headers: &[(hyper::header::HeaderName, hyper::header::HeaderValue)],
     body: Bytes,
+    tag: &str,
 ) -> axum::response::Response<BoxBody> {
     let mut hdrmap = hyper::HeaderMap::new();
     for (k, v) in headers {
@@ -523,7 +510,7 @@ fn rebuild_cached_response(
     *resp.headers_mut() = hdrmap;
     resp.headers_mut().insert(
         "x-gitport-cache",
-        hyper::header::HeaderValue::from_static("hit"),
+        hyper::header::HeaderValue::from_str(tag).unwrap(),
     );
     resp
 }
@@ -743,9 +730,8 @@ fn page_file_name(key: &str) -> String {
     format!("{:016x}", std::hash::Hasher::finish(&h))
 }
 
-/// 磁盘条目反序列化形态：状态码 + 规范化响应头 + 压缩体。
+/// 磁盘条目反序列化形态：规范化响应头 + 压缩体（状态码恒 200，decode 已把关）。
 type DiskEntry = (
-    u16,
     Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>,
     Bytes,
 );
@@ -801,7 +787,7 @@ fn load_disk_entry_reason(key: &str) -> Result<(DiskEntry, bool), &'static str> 
         let _ = std::fs::remove_file(&path);
         return Err("骨架条目截断(无</html>)");
     }
-    Ok(((entry.status, entry.headers, body), swr_expired))
+    Ok(((entry.headers, body), swr_expired))
 }
 
 // ---------- 页面快照 SWR（过期交旧 + 后台重拉） ----------
@@ -889,12 +875,7 @@ fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: 
                 continue;
             }
             let (parts, body) = resp.into_parts();
-            let hdrs: Vec<Vec<String>> = parts
-                .headers
-                .iter()
-                .filter(|(k, _)| !k.as_str().eq_ignore_ascii_case("set-cookie"))
-                .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
-                .collect();
+            let hdrs: Vec<Vec<String>> = super::snapshot_headers(&parts.headers, &[]);
             let collected = match http_body_util::BodyExt::collect(body).await {
                 Ok(c) => c,
                 Err(e) => {
@@ -945,8 +926,8 @@ fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: 
 /// 测试专用：绕开准入直读磁盘。
 #[cfg(test)]
 fn page_cache_get(key: &str) -> Option<axum::response::Response<BoxBody>> {
-    let (status, hdrs, body) = load_disk_entry(key)?;
-    Some(rebuild_cached_response(status, &hdrs, body))
+    let (hdrs, body) = load_disk_entry(key)?;
+    Some(rebuild_cached_response(StatusCode::OK.as_u16(), &hdrs, body, "hit"))
 }
 
 // ---------- 内部：容量管理 ----------
@@ -1116,12 +1097,7 @@ async fn collect_and_submit_keep(
             }
             let key = live_cache_key(uri, host, "-html");
             // Set-Cookie 只从缓存元数据剔除。
-            let cache_hdrs: Vec<Vec<String>> = parts
-                .headers
-                .iter()
-                .filter(|(k, _)| !k.as_str().eq_ignore_ascii_case("set-cookie"))
-                .map(|(k, v)| vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()])
-                .collect();
+            let cache_hdrs: Vec<Vec<String>> = super::snapshot_headers(&parts.headers, &[]);
             // 门检与重拉共用同一套。
             let reject = skeleton_reject_reason(&key, &bytes, enc, &parts.headers);
             if reject.is_none() {

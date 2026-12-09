@@ -6,6 +6,7 @@
 //! 断，连接不掐（它就是工厂的主连接，起步通道克隆它的发送句柄即零等待开流）。
 //! 职责到「total + 首片」为止，之后归主流程。
 
+use super::HEAD_BUDGET;
 use crate::robot::h2_channel::{self, H2Link};
 use crate::server::protocol::BoxBody;
 use crate::server::upstream::BROWSER_UA;
@@ -17,8 +18,6 @@ use tokio::sync::mpsc;
 
 /// 探测 Range 请求大小（与服务端肯推多少有关，与首片大小无关——首片=第一帧，多大记多大）。
 pub const PROBE_LEN: u64 = 128 * 1024;
-/// 响应头预算。
-const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// 首帧等待预算（首帧迟迟不来的兜底）。
 const BODY_BUDGET: Duration = Duration::from_secs(30);
 

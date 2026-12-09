@@ -69,7 +69,8 @@ pub(super) fn cached_location(host: &str, path: &str, query: Option<&str>) -> Op
 }
 
 /// 学习点：get_direct 成功路径（新拨与复用都经过）。
-pub(super) fn observe_response(
+/// 记跳转（301/302/307/308；仅头像入口+头像域落点）。
+pub(super) fn observe(
     host: &str,
     uri: &http::Uri,
     status: http::StatusCode,
@@ -85,26 +86,22 @@ pub(super) fn observe_response(
     ) {
         return;
     }
-    if let Some(loc) = headers.get("location").and_then(|v| v.to_str().ok()) {
-        observe(host, uri.path(), uri.query(), loc);
-    }
-}
-
-/// 记跳转（301/302/307/308；仅头像入口+头像域落点）。
-pub(super) fn observe(host: &str, path: &str, query: Option<&str>, location: &str) {
+    let Some(loc) = headers.get("location").and_then(|v| v.to_str().ok()) else {
+        return;
+    };
     if host != "github.com"
-        || !is_avatar_entry(path)
-        || location.is_empty()
-        || !is_avatar_target(location)
+        || !is_avatar_entry(uri.path())
+        || loc.is_empty()
+        || !is_avatar_target(loc)
     {
         return;
     }
     let mut g = memo().lock().unwrap_or_else(|p| p.into_inner());
-    let k = memo_key(path, query);
+    let k = memo_key(uri.path(), uri.query());
     if g.len() >= MEMO_CAP && !g.contains_key(&k) {
         g.clear();
     }
-    g.insert(k, (location.to_string(), Instant::now()));
+    g.insert(k, (loc.to_string(), Instant::now()));
 }
 
 #[cfg(test)]
