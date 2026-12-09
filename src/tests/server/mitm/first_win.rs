@@ -1,5 +1,6 @@
 //! 首包胜出：分流判据 + token 判据 + 响应可用性。
 
+use super::super::disposition_name;
 use super::{has_token, total_of, usable};
 
 #[test]
@@ -40,6 +41,33 @@ fn usable_rejects_non_file() {
         .body(())
         .unwrap();
     assert!(usable(&ok));
+}
+
+#[test]
+fn disposition_picks_filename_and_strips_paths() {
+    let resp = hyper::Response::builder()
+        .status(200)
+        .header("content-disposition", "attachment; filename=react-main.zip")
+        .body(())
+        .unwrap();
+    assert_eq!(disposition_name(resp.headers()).as_deref(), Some("react-main.zip"));
+
+    let quoted = hyper::Response::builder()
+        .status(200)
+        .header("content-disposition", "attachment; filename=\"a b.zip\"")
+        .body(())
+        .unwrap();
+    assert_eq!(disposition_name(quoted.headers()).as_deref(), Some("a b.zip"));
+
+    let evil = hyper::Response::builder()
+        .status(200)
+        .header("content-disposition", "attachment; filename=..\\..\\evil.zip")
+        .body(())
+        .unwrap();
+    assert_eq!(disposition_name(evil.headers()).as_deref(), Some("evil.zip"));
+
+    let none = hyper::Response::builder().status(200).body(()).unwrap();
+    assert_eq!(disposition_name(none.headers()), None);
 }
 
 #[test]

@@ -231,30 +231,18 @@ fn host_of(url: &str) -> String {
         .to_string()
 }
 
-/// 从原始 URL 末尾取文件名：剥掉 ? 后面（签名/参数），空名兜底 download.bin。
-fn file_name_of(url: &str) -> String {
-    let without_query = url.split('?').next().unwrap_or(url);
-    without_query
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("download.bin")
-        .to_string()
-}
-
-/// 保存路径按文件夹处理：建好文件夹，拼上 URL 里自带的文件名。
+/// 保存路径按文件夹处理：建好文件夹，拼上给的名字。
 /// 同名已存在时自动加 ` (n)` 后缀，绝不静默覆盖用户已有文件。
-fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
+fn target_path_named(dir: &str, name: &str) -> Result<std::path::PathBuf, String> {
     let folder = std::path::Path::new(dir);
     std::fs::create_dir_all(folder).map_err(|e| format!("创建保存文件夹失败: {e}"))?;
-    let name = file_name_of(url);
-    let first = folder.join(&name);
+    let first = folder.join(name);
     if !first.exists() {
         return Ok(first);
     }
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, format!(".{e}")),
-        _ => (name.as_str(), String::new()),
+        _ => (name, String::new()),
     };
     for n in 1..=999 {
         let candidate = folder.join(format!("{stem} ({n}){ext}"));
@@ -263,6 +251,56 @@ fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
         }
     }
     Err("同名文件过多(999 个)，请换保存目录".to_string())
+}
+
+/// 从 URL 末尾取文件名；剥查询串、只留最后一段、过滤目录分隔符，空名兜底。
+fn file_name_of(url: &str) -> String {
+    let without_query = url.split('?').next().unwrap_or(url);
+    let name = without_query
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download.bin");
+    name.rsplit('\\')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download.bin")
+        .to_string()
+}
+
+/// 保存路径：URL 自带文件名（分段模式用）。
+fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
+    target_path_named(dir, &file_name_of(url))
+}
+
+/// 从 Content-Disposition 的 filename 取服务器给的名字；没有就 None。
+/// 只留最后一段、过滤斜杠反斜杠，防镜像塞路径。
+pub(crate) fn disposition_name(headers: &hyper::HeaderMap) -> Option<String> {
+    let cd = headers
+        .get(http::header::CONTENT_DISPOSITION)?
+        .to_str()
+        .ok()?;
+    for part in cd.split(';') {
+        let part = part.trim();
+        let Some(raw) = part
+            .strip_prefix("filename=")
+            .or_else(|| part.strip_prefix("filename*="))
+        else {
+            continue;
+        };
+        let name = raw
+            .trim()
+            .trim_matches('"')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        if !name.is_empty() && name != "." && name != ".." {
+            return Some(name.to_string());
+        }
+    }
+    None
 }
 
 /// 分流唯一判据：codeload 的压缩包不认 Range，走首包胜出；其余（release）走分段。

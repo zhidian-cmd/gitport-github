@@ -20,10 +20,11 @@ const FIRST_FRAME_BUDGET: Duration = Duration::from_secs(12);
 /// 赢家半路断，整条重来几次。
 const MAX_ATTEMPTS: u32 = 2;
 
-/// 抢赢的源：数据 + 总长 + 首帧 + 余下的体。
+/// 抢赢的源：数据 + 总长 + 服务器给的文件名 + 首帧 + 余下的体。
 struct First {
     src: usize,
     total: u64,
+    name: Option<String>,
     ttfb_ms: u64,
     head: Bytes,
     body: BoxBody,
@@ -111,6 +112,7 @@ async fn race(chans: Vec<(usize, H2Upstream, String)>, log: &LogFn) -> Result<Fi
                 return;
             }
             let total = total_of(&resp);
+            let name = super::disposition_name(resp.headers());
             let mut body = resp.into_body();
             let deadline = Instant::now() + FIRST_FRAME_BUDGET;
             loop {
@@ -127,6 +129,7 @@ async fn race(chans: Vec<(usize, H2Upstream, String)>, log: &LogFn) -> Result<Fi
                                     .send(First {
                                         src,
                                         total,
+                                        name,
                                         ttfb_ms,
                                         head: d.clone(),
                                         body,
@@ -225,8 +228,11 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             built[winner.src].0, winner.ttfb_ms, winner.head.len(), winner.total
         ));
 
-        // 先写临时文件，整条写完才改名为目标文件——失败不留半个坏文件。
-        let full = super::target_path(path, url)?;
+        // 文件名优先用服务器给的（codeload 的 URL 末段是分支名 main，不是文件名）。
+        let full = match &winner.name {
+            Some(n) => super::target_path_named(path, n)?,
+            None => super::target_path(path, url)?,
+        };
         let name = full.file_name().unwrap_or_default().to_string_lossy();
         let tmp = full.with_file_name(format!(".{name}.gitport-part"));
         let mut file = match std::fs::File::create(&tmp) {
@@ -240,8 +246,13 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             (log)(&format!("[首包胜出] 第 {attempt} 次写首片失败: {e}"));
             continue;
         }
+        // 速度用 250ms 滑动窗口：这段时间收到的字节 ÷ 实际经过时间，
+        // 不再是"全程累计÷总时长"（那段被开头等待拉低，显示总是偏小）。
+        const SPEED_WINDOW: Duration = Duration::from_millis(250);
         let mut done = winner.head.len() as u64;
-        let t0 = Instant::now();
+        let mut win_bytes = done;
+        let mut win_at = Instant::now();
+        let mut last_speed = 0u64;
         super::TOTAL_DONE.store(done, Ordering::Relaxed);
         super::set_status(|s| {
             s.stage = "下载中".to_string();
@@ -267,7 +278,18 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                         }
                         done += d.len() as u64;
                         super::TOTAL_DONE.store(done, Ordering::Relaxed);
-                        let speed = (done as f64 / t0.elapsed().as_secs_f64().max(0.25)) as u64;
+                        let now = Instant::now();
+                        let elapsed = now.duration_since(win_at);
+                        let speed = if elapsed >= SPEED_WINDOW {
+                            let v = (done - win_bytes) as f64 / elapsed.as_secs_f64();
+                            win_bytes = done;
+                            win_at = now;
+                            last_speed = v as u64;
+                            last_speed
+                        } else {
+                            // 窗口没到，沿用上一个窗口的速度，别把数字刷成 0。
+                            last_speed
+                        };
                         super::set_status(|s| {
                             s.done = done;
                             s.speed = speed;
@@ -290,6 +312,11 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             let _ = std::fs::remove_file(&tmp);
             continue;
         }
+        // 收尾时最后不足一个窗口的字节也补上，速度停在真实值而非上上拍。
+        let tail = Instant::now().duration_since(win_at);
+        if tail >= Duration::from_millis(50) && done > win_bytes {
+            last_speed = ((done - win_bytes) as f64 / tail.as_secs_f64()) as u64;
+        }
         if let Err(e) = std::fs::rename(&tmp, &full) {
             let _ = std::fs::remove_file(&tmp);
             (log)(&format!("[首包胜出] 第 {attempt} 次改名失败: {e}"));
@@ -301,6 +328,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             s.stage = "完成".to_string();
             s.done = done;
             s.percent = 100.0;
+            s.speed = last_speed;
         });
         return Ok(());
     }
