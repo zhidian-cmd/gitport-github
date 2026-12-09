@@ -285,7 +285,11 @@ pub(crate) async fn doh_json_query(
     name: &str,
     rr: u16,
 ) -> Result<String, String> {
+    use crate::pool::ledger::{H2Upstream, NEXT_ID};
+    use crate::server::protocol::empty_body;
+    use crate::server::upstream::h2_send;
     use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
     let mut ssl = client_ssl().map_err(|e| format!("DoH {ip} TLS 上下文失败: {e}"))?;
     ssl.set_hostname(sni)
         .map_err(|e| format!("DoH {ip} SNI 失败: {e}"))?;
@@ -300,20 +304,32 @@ pub(crate) async fn doh_json_query(
     let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
         .await
         .map_err(|e| format!("DoH {ip} TLS 握手: {e}"))?;
-    let req = hyper::Request::builder()
-        .method(http::Method::GET)
-        .uri(format!("{path}?name={name}&type={rr}"))
-        .header("host", sni)
-        .header("accept", "application/dns-json")
-        .body(http_body_util::Empty::<bytes::Bytes>::new())
-        .map_err(|e| format!("DoH {ip} 请求构造失败: {e}"))?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+    // ALPN 已声明 h2 且服务端选 h2：按 h2 拆信，跟全仓上游栈一致，不再硬按 h1 解析。
+    let (send, conn) = tokio::time::timeout(DOH_BUDGET, h2::client::Builder::new().handshake(tls))
         .await
-        .map_err(|e| format!("DoH {ip} h1 握手失败: {e}"))?;
+        .map_err(|_| format!("DoH {ip} h2 握手超时"))?
+        .map_err(|e| format!("DoH {ip} h2 握手失败: {e}"))?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let resp = tokio::time::timeout(DOH_BUDGET, sender.send_request(req))
+    let up = H2Upstream {
+        ip: ip.to_string(),
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        owner: None,
+        max_streams: 100,
+        inflight: Arc::new(AtomicU32::new(0)),
+        overflow: false,
+        close: Arc::new(tokio::sync::Notify::new()),
+        send,
+    };
+    // h2 从绝对 URI 取 :authority/:path，不用再手塞 host 头。
+    let req = hyper::Request::builder()
+        .method(http::Method::GET)
+        .uri(format!("https://{sni}{path}?name={name}&type={rr}"))
+        .header("accept", "application/dns-json")
+        .body(empty_body())
+        .map_err(|e| format!("DoH {ip} 请求构造失败: {e}"))?;
+    let resp = tokio::time::timeout(DOH_BUDGET, h2_send(&up, &req, &None))
         .await
         .map_err(|_| format!("DoH {ip} 应答超时"))?
         .map_err(|e| format!("DoH {ip} 请求失败: {e}"))?;
