@@ -4,6 +4,7 @@
 pub mod hands;
 pub mod keys;
 pub mod probe;
+pub mod resolve;
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use crate::pool::{route, BUILD_WAIT_SECS};
@@ -666,9 +667,10 @@ pub(crate) async fn dial_by_name(
             }
         }
     }
-    // 全灭 → DoH 四路现取（系统 DNS + 三家 DoH），封顶 8 个重拨一轮。
-    let fresh: Vec<String> = hands::resolve_quad(host, 443)
+    // 全灭 → 聚合解析入口现取（内部并发：系统 DNS + 三家 DoH 取 IP，同时问 ECH；此处只用 IP），封顶 8 个重拨一轮。
+    let fresh: Vec<String> = resolve::resolve(host)
         .await
+        .ips
         .into_iter()
         .map(|a| a.ip().to_string())
         .take(8)

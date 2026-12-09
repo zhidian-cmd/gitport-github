@@ -54,17 +54,32 @@ pub async fn ech_config(name: &str) -> std::io::Result<Vec<u8>> {
     Ok(cfg)
 }
 
+/// 两家 DoH 并发取钥匙，先到先用；全灭汇总各家原因（原串行实现末家错误会盖掉前家）。
 async fn fetch(name: &str) -> std::io::Result<Vec<u8>> {
-    let mut last: Option<String> = None;
-    for (ip, sni, path) in SERVERS {
-        match doh_get(ip, sni, path, name).await {
+    use futures_util::future::select_all;
+    let mut futs: Vec<_> = SERVERS
+        .iter()
+        .map(|&(ip, sni, path)| {
+            let name = name.to_string();
+            Box::pin(async move {
+                doh_get(ip, sni, path, &name)
+                    .await
+                    .map_err(|e| format!("{ip}: {e}"))
+            })
+        })
+        .collect();
+    let mut errs: Vec<String> = Vec::new();
+    while !futs.is_empty() {
+        let (res, _idx, rest) = select_all(futs).await;
+        futs = rest;
+        match res {
             Ok(cfg) => return Ok(cfg),
-            Err(e) => last = Some(format!("{ip}: {e}")),
+            Err(e) => errs.push(e),
         }
     }
     Err(std::io::Error::other(format!(
         "DoH 全灭({name}): {}",
-        last.unwrap_or_default()
+        errs.join("; ")
     )))
 }
 
