@@ -19,6 +19,16 @@ use tokio::sync::mpsc;
 const FIRST_FRAME_BUDGET: Duration = Duration::from_secs(12);
 /// 赢家半路断，整条重来几次。
 const MAX_ATTEMPTS: u32 = 2;
+/// 显示采样周期。
+const SAMPLE_TICK: Duration = Duration::from_millis(100);
+
+/// 速度采样任务守卫：run() 任何 return 随 Drop 掐掉，不留残余任务继续刷速度。
+struct SamplerGuard(tokio::task::JoinHandle<()>);
+impl Drop for SamplerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// 抢赢的源：数据 + 总长 + 服务器给的文件名 + 首帧 + 余下的体。
 struct First {
@@ -166,6 +176,22 @@ async fn race(chans: Vec<(usize, H2Upstream, String)>, log: &LogFn) -> Result<Fi
 /// 首包胜出整条下载：赢家从首帧写到尾；半路断就整条重来一次。
 pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     super::TOTAL_DONE.store(0, Ordering::Relaxed);
+    // 独立速度采样：每 100ms 读一次总落盘字节，差值 ÷ 实际经过时间。
+    // 字节不涨速度就归零，不再被一大帧撑出的旧值顶在半空。
+    let _sampler = SamplerGuard(tokio::spawn(async move {
+        let mut prev = super::TOTAL_DONE.load(Ordering::Relaxed);
+        let mut at = Instant::now();
+        loop {
+            tokio::time::sleep(SAMPLE_TICK).await;
+            let now_at = Instant::now();
+            let elapsed = now_at.duration_since(at).as_secs_f64();
+            let now = super::TOTAL_DONE.load(Ordering::Relaxed);
+            let speed = (now.saturating_sub(prev) as f64 / elapsed.max(0.001)) as u64;
+            prev = now;
+            at = now_at;
+            super::set_status(|s| s.speed = speed);
+        }
+    }));
 
     // 源清单：带 token 的私有包只走直连，token 不给镜像。
     let token = has_token(url);
@@ -246,13 +272,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             (log)(&format!("[首包胜出] 第 {attempt} 次写首片失败: {e}"));
             continue;
         }
-        // 速度用 250ms 滑动窗口：这段时间收到的字节 ÷ 实际经过时间，
-        // 不再是"全程累计÷总时长"（那段被开头等待拉低，显示总是偏小）。
-        const SPEED_WINDOW: Duration = Duration::from_millis(250);
         let mut done = winner.head.len() as u64;
-        let mut win_bytes = done;
-        let mut win_at = Instant::now();
-        let mut last_speed = 0u64;
         super::TOTAL_DONE.store(done, Ordering::Relaxed);
         super::set_status(|s| {
             s.stage = "下载中".to_string();
@@ -278,21 +298,8 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                         }
                         done += d.len() as u64;
                         super::TOTAL_DONE.store(done, Ordering::Relaxed);
-                        let now = Instant::now();
-                        let elapsed = now.duration_since(win_at);
-                        let speed = if elapsed >= SPEED_WINDOW {
-                            let v = (done - win_bytes) as f64 / elapsed.as_secs_f64();
-                            win_bytes = done;
-                            win_at = now;
-                            last_speed = v as u64;
-                            last_speed
-                        } else {
-                            // 窗口没到，沿用上一个窗口的速度，别把数字刷成 0。
-                            last_speed
-                        };
                         super::set_status(|s| {
                             s.done = done;
-                            s.speed = speed;
                             if winner.total > 0 {
                                 s.percent = done as f64 / winner.total as f64 * 100.0;
                             }
@@ -312,11 +319,6 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             let _ = std::fs::remove_file(&tmp);
             continue;
         }
-        // 收尾时最后不足一个窗口的字节也补上，速度停在真实值而非上上拍。
-        let tail = Instant::now().duration_since(win_at);
-        if tail >= Duration::from_millis(50) && done > win_bytes {
-            last_speed = ((done - win_bytes) as f64 / tail.as_secs_f64()) as u64;
-        }
         if let Err(e) = std::fs::rename(&tmp, &full) {
             let _ = std::fs::remove_file(&tmp);
             (log)(&format!("[首包胜出] 第 {attempt} 次改名失败: {e}"));
@@ -328,7 +330,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             s.stage = "完成".to_string();
             s.done = done;
             s.percent = 100.0;
-            s.speed = last_speed;
+            s.speed = 0;
         });
         return Ok(());
     }

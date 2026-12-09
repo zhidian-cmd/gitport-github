@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 /// 巡检周期，也是速度采样周期。
 const TICK: Duration = Duration::from_millis(500);
 /// 显示采样周期：独立于调度 tick，速度与进度按这个节奏刷新。
-const UI_TICK: Duration = Duration::from_millis(250);
+const UI_TICK: Duration = Duration::from_millis(100);
 /// 单请求响应头预算。
 pub(crate) const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// K 缺省自动时的硬上限（settings.downloadThreads 可压到 ≤32）。
@@ -347,7 +347,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     // 新任务计数清零（上一任务的残留在此清掉，首片落盘后再写入真值）。
     TOTAL_DONE.store(0, Ordering::Relaxed);
     // 独立显示采样：任务诞生的第一毫秒即启动——探测期如实显示 0（状态行"探测
-    // 大小"在说这件事），首字节落地速度立即爬升。250ms 一拍，速度 = 全程平均
+    // 大小"在说这件事），首字节落地速度立即爬升。100ms 一拍，速度 = 全程平均
     // （已落盘÷经过秒数，含探测耗时）；进度在总大小已知后才开始算。
     // 跟调度 tick 解耦；run() 任何 return 随 Drop 掐掉。
     let _ui = UiSampler(tokio::spawn(async move {
