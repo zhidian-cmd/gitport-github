@@ -3,6 +3,7 @@
 
 # ---- dist 交付物中的本地生成与敏感文件（源码 assets/icon.ico 保留入库）----
 /dist/*.exe
+/dist/*.exe.bak*
 /dist/icon.ico
 /dist/ca.crt
 /dist/ca.key
