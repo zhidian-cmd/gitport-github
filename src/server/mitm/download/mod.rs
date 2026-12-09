@@ -283,6 +283,27 @@ pub fn start(url: String, path: String, log: LogFn) -> Result<(), String> {
 }
 
 async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
+    // 新任务计数清零（上一任务的残留在此清掉，首片落盘后再写入真值）。
+    TOTAL_DONE.store(0, Ordering::Relaxed);
+    // 独立显示采样：任务诞生的第一毫秒即启动——探测期如实显示 0（状态行"探测
+    // 大小"在说这件事），首字节落地速度立即爬升。250ms 一拍，速度 = 全程平均
+    // （已落盘÷经过秒数，含探测耗时）；进度在总大小已知后才开始算。
+    // 跟调度 tick 解耦；run() 任何 return 随 Drop 掐掉。
+    let _ui = UiSampler(tokio::spawn(async move {
+        let t0 = Instant::now();
+        loop {
+            tokio::time::sleep(UI_TICK).await;
+            let now = TOTAL_DONE.load(Ordering::Relaxed);
+            let speed = (now as f64 / t0.elapsed().as_secs_f64().max(0.25)) as u64;
+            set_status(|s| {
+                s.speed = speed;
+                s.done = now;
+                if s.total > 0 {
+                    s.percent = now as f64 / s.total as f64 * 100.0;
+                }
+            });
+        }
+    }));
     // ① 来源清单 + 探路。
     let mut mirrors: Vec<(String, String)> = crate::settings::worker_mirrors()
         .into_iter()
@@ -468,25 +489,6 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             })
             .collect();
     });
-
-    // 独立显示采样：250ms 一拍，速度 = 全程平均（已落盘÷经过秒数，只涨不抖），
-    // 进度 = 总落盘 ÷ 总大小。跟调度 tick 解耦；run() 任何 return 随 Drop 掐掉。
-    let _ui = UiSampler(tokio::spawn({
-        let total = total;
-        async move {
-            let t0 = Instant::now();
-            loop {
-                tokio::time::sleep(UI_TICK).await;
-                let now = TOTAL_DONE.load(Ordering::Relaxed);
-                let speed = (now as f64 / t0.elapsed().as_secs_f64().max(0.25)) as u64;
-                set_status(|s| {
-                    s.speed = speed;
-                    s.done = now;
-                    s.percent = if total > 0 { now as f64 / total as f64 * 100.0 } else { 0.0 };
-                });
-            }
-        }
-    }));
 
     // ⑤ 主循环：读帧 → 写盘 + 记账（同步）；tick → 调度 + 算速。
     let t0_run = Instant::now();
