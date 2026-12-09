@@ -6,7 +6,7 @@ use super::TOTAL_DONE;
 use super::cache;
 use super::channel::{ChanRec, Registry};
 use super::ledger::Ledger;
-use crate::pool::ledger::{self as pool_ledger, H2Upstream};
+use crate::pool::ledger::H2Upstream;
 use crate::server::protocol::BoxBody;
 use crate::server::upstream::{self, BROWSER_UA};
 use crate::util::LogFn;
@@ -37,24 +37,18 @@ pub(crate) enum Wake {
 }
 pub(crate) type WakeFuture = Pin<Box<dyn Future<Output = Wake> + Send>>;
 
-/// 确保流有连接可跑：按来源 IP 从池子现取一份（同来源多条流共享同一条池连接），
-/// 池里没有才异步建连。连接用毕即弃、不挂在流上；别的流出错也不摘这条连接。
+/// 确保流有连接可跑：把 dial_host 交给池子 channel_for（表内竞速/串发、表外 by-name），
+/// 池里现成连接直接复用、没有才由池子去建。下载器只认 host、不碰 IP、不建通道。
+/// 连接用毕即弃、不挂在流上；别的流出错也不摘这条连接。
 pub(crate) fn pump_span(
-    reg: &Registry,
     arc: &Arc<Mutex<ChanRec>>,
-    ledger: &Ledger,
     wakes: &mut FuturesUnordered<WakeFuture>,
     log: &LogFn,
 ) {
-    let (id, gen, src, dial_host, ip) = {
+    let (id, gen, src, dial_host) = {
         let g = arc.lock().unwrap();
-        (g.id, g.gen, g.src, g.dial_host.clone(), reg.sources[g.src].ip.clone())
+        (g.id, g.gen, g.src, g.dial_host.clone())
     };
-    // 连接按来源 IP 从池子现取：同来源的多条流共用一条连接，各自开各自的流。
-    if let Some(up) = pool_ledger::cached_h2_in(&[ip]) {
-        send_span(arc, ledger, wakes, up);
-        return;
-    }
     let log2 = log.clone();
     wakes.push(Box::pin(async move {
         let r = super::probe::open_source(&dial_host, &log2).await;
@@ -225,7 +219,7 @@ pub(crate) fn retry_span(
         return;
     }
     arc.lock().unwrap().body = None;
-    pump_span(reg, arc, ledger, wakes, log);
+    pump_span(arc, wakes, log);
 }
 
 /// 段失败：分片兜底截到账本游标（正常时两者本就相等），余量交回账本，通道移除。

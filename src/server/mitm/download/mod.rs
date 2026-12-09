@@ -22,7 +22,7 @@ pub(crate) mod merge;
 pub(crate) mod probe;
 pub(crate) mod schedule;
 
-use crate::pool::ledger::{self as pool_ledger, H2Upstream};
+use crate::pool::ledger::H2Upstream;
 use crate::server::upstream::{self, BROWSER_UA};
 use crate::util::LogFn;
 use channel::{Factory, Registry, SPEED_SERIES_LEN, first_byte_ttfb, sample_speed, spawn_chan};
@@ -320,7 +320,6 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         label: String,
         dial_host: String,
         url: String,
-        ip: String,
         /// 池通道（探测与起步共用；连接本体归池子管）。
         up: H2Upstream,
     }
@@ -348,7 +347,6 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     label,
                     dial_host,
                     url: murl,
-                    ip: up.ip.clone(),
                     up,
                 });
             }
@@ -413,7 +411,6 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             label: b.label,
             dial_host: b.dial_host,
             url: b.url,
-            ip: b.ip,
             built_round: 0,
             ramp_ms: if i == first_src { probe_out.ttfb_ms } else { 0 },
             fail_count: 0,
@@ -432,7 +429,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     for (j, (start, _end)) in initial.iter().enumerate() {
         let si = order[j];
         // 工厂主连接探路期已备好：起步通道克隆发送句柄即开流，零等待零重拨。
-        let id = spawn_chan(&mut reg, si, log);
+        let id = spawn_chan(&mut reg, si);
         if si == first_src {
             reg.find(id).unwrap().lock().unwrap().head_bytes = Some(head.len() as u64);
         }
@@ -444,9 +441,9 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     if let Some(n0) = reg.find(0).and_then(|a| a.lock().unwrap().head_bytes) {
         (log)(&format!("[下载器] 首片 {n0}B 已入账（不进速度采样）"));
     }
-    // 给每条有段的流发首个 Range 请求（按来源 IP 从池子现取连接开流）。
+    // 给每条有段的流发首个 Range 请求（host 交给池子 channel_for 现取连接开流）。
     for arc in reg.all() {
-        pump_span(&reg, &arc, &ledger, &mut wakes, log);
+        pump_span(&arc, &mut wakes, log);
     }
     set_status(|s| {
         s.stage = "下载中".to_string();
@@ -528,10 +525,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                                         }).is_some()
                                     } else { false };
                                     if jumped {
-                                        let up = pool_ledger::cached_h2_in(&[reg.sources[arc.lock().unwrap().src].ip.clone()]);
-                                        if let Some(up) = up {
-                                            send_span(&arc, &ledger, &mut wakes, up);
-                                        }
+                                        // 跟跳后 URL/dial_host 已更新：照常把新 host 交给池子取连接重发。
+                                        pump_span(&arc, &mut wakes, log);
                                     } else {
                                         fail_span(&mut ledger, &mut reg, id,
                                             &format!("期望 206 实得 {status}"), &log);
@@ -851,13 +846,13 @@ fn dispatch_tail(
     match plan_dispatch(piece, &queue, &build) {
         Some(Assignee::Build(si)) if reg.len() < k => {
             reg.sources[si].built_round += 1;
-            let id = spawn_chan(reg, si, log);
+            let id = spawn_chan(reg, si);
             if ledger.assign(start, id) {
                 start_span(ledger, reg, id, start);
                 if let Some(arc) = reg.find(id) {
                     let gen = arc.lock().unwrap().gen;
                     schedule_sample(id, gen, reg, wakes);
-                    pump_span(reg, &arc, ledger, wakes, log);
+                    pump_span(&arc, wakes, log);
                 }
                 true
             } else {

@@ -7,7 +7,6 @@
 //! 一条流出错只弃这条流，不摘池连接——其他流照用同一条连接。
 
 use crate::server::protocol::BoxBody;
-use crate::util::LogFn;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::sync::{Arc, Mutex};
@@ -67,12 +66,11 @@ impl ChanRec {
 }
 
 /// 一个来源工厂（镜像/直连）：一组通道记录（流）+ 派发公式的源级参数。
-/// 连接本体归池子（按 host 记账），工厂只管自己的流与测速。
+/// 连接本体归池子（按 host 记账），工厂只认 host，取连接走 channel_for；不存 IP。
 pub(crate) struct Factory {
     pub(crate) label: String,
     pub(crate) dial_host: String,
     pub(crate) url: String,
-    pub(crate) ip: String,
     /// 首字节爬坡毫秒（派发公式的爬坡项；仅首响应源有实测）。
     pub(crate) ramp_ms: u64,
     /// 本轮扩容已新建流数（防堆叠：建流估速按 1+n 递减，expand 每轮清零）。
@@ -144,11 +142,11 @@ impl Registry {
     }
 }
 
-/// 新建流记录（无子任务）：连接不随流存，pump_span 按需从池子按来源 IP 现取。
-pub(crate) fn spawn_chan(reg: &mut Registry, src: usize, log: &LogFn) -> u32 {
-    let (label, dial_host, url, ip) = {
+/// 新建流记录（无子任务）：连接不随流存，pump_span 把 host 交给池子 channel_for 现取。
+pub(crate) fn spawn_chan(reg: &mut Registry, src: usize) -> u32 {
+    let (label, dial_host, url) = {
         let s = &reg.sources[src];
-        (s.label.clone(), s.dial_host.clone(), s.url.clone(), s.ip.clone())
+        (s.label.clone(), s.dial_host.clone(), s.url.clone())
     };
     let id = reg.alloc_id();
     reg.sources[src].chans.push(Arc::new(Mutex::new(ChanRec {
@@ -172,7 +170,6 @@ pub(crate) fn spawn_chan(reg: &mut Registry, src: usize, log: &LogFn) -> u32 {
         reconnects: 0,
         span_t0: Instant::now(),
     })));
-    (log)(&format!("[下载器] 新建通道 {} (ip {})", label, ip));
     id
 }
 
