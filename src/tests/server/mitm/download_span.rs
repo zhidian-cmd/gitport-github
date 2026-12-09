@@ -45,7 +45,7 @@ fn deal_spans_edges() {
 // ---- 修正切尾（min_ect + 0.8 豁免线）----------------------------------------------------------
 
 fn view(id: u32, speed: f64, pos: u64, end: u64) -> ChanView {
-    ChanView { id, speed, pos, remain: end - pos }
+    ChanView { id, speed, pos, remain: end - pos, ramp_ms: 0 }
 }
 
 #[test]
@@ -111,91 +111,73 @@ fn cuts_from_current_position_not_span_start() {
     assert!((cuts[0].1 as i64 - expect as i64).abs() < 4096, "切点 ≈ 9.13MB: {:?}", cuts);
 }
 
-// ---- 派发公式（所有空闲 + 所有未建立一起比 ect）------------------------------------------------
+// ---- 派发公式（统一 ect：排队 vs 开新流）----------------------------------------------------
 
 #[test]
-fn dispatch_prefers_fastest_idle_over_building() {
-    // 块 10MB：空闲通道 5MB/s → ect 2s；未建立源 10MB/s + 建连500ms + 爬坡0 → ect 1.5s。
-    // 未建立更快 → 建新。
-    let idle = vec![(0u32, 5.0 * MB as f64, 0)];
-    let build = vec![(0usize, 10.0 * MB as f64, 0, 500)];
-    assert_eq!(plan_dispatch(10 * MB, &idle, &build, &[]), Some(Assignee::Build(0)));
-    // 空闲通道 20MB/s → ect 0.5s，快过建新 → 接力不建。
-    let idle = vec![(0u32, 20.0 * MB as f64, 0)];
-    assert_eq!(plan_dispatch(10 * MB, &idle, &build, &[]), Some(Assignee::Chan(0)));
+fn ect_is_inflight_plus_piece_over_speed_plus_ramp() {
+    // 统一公式：在途+待派÷速度+爬坡；开新流在途=0。
+    let e = ect(2 * MB, 3 * MB, MB as f64, 500);
+    assert!((e - 5.5).abs() < 1e-9, "ect={e}");
+    assert!((ect(0, 3 * MB, MB as f64, 500) - 3.5).abs() < 1e-9);
 }
 
 #[test]
-fn dispatch_picks_fastest_idle() {
-    // 两条空闲：3MB/s 和 5MB/s → 5MB/s 的 ect 小，给快的。
-    let idle = vec![(0u32, 3.0 * MB as f64, 0), (1u32, 5.0 * MB as f64, 0)];
-    assert_eq!(plan_dispatch(10 * MB, &idle, &[], &[]), Some(Assignee::Chan(1)));
-    // 同速比爬坡：带 500ms 爬坡的 ect 高，输给无爬坡的。
-    let idle = vec![(0u32, 5.0 * MB as f64, 500), (1u32, 5.0 * MB as f64, 0)];
-    assert_eq!(plan_dispatch(10 * MB, &idle, &[], &[]), Some(Assignee::Chan(1)));
+fn dispatch_prefers_fastest_queue_over_building() {
+    // 块 10MB：排队流 5MB/s → ect 2s；开新流 10MB/s + 爬坡500ms → ect 1.5s，开新更快。
+    let queue = vec![(0u32, 5.0 * MB as f64, 0, 0)];
+    let build = vec![(0usize, 10.0 * MB as f64, 500)];
+    assert_eq!(plan_dispatch(10 * MB, &queue, &build), Some(Assignee::Build(0)));
+    // 排队流 20MB/s → ect 0.5s，快过开新 → 排队赢（尾巴留账本）。
+    let queue = vec![(0u32, 20.0 * MB as f64, 0, 0)];
+    assert_eq!(plan_dispatch(10 * MB, &queue, &build), Some(Assignee::Queue));
+}
+
+#[test]
+fn dispatch_queue_accounts_inflight_and_ramp() {
+    // 同速 5MB/s：在途 2MB 的 ect 比在途 0 的大；爬坡大的也大。
+    let a = vec![(0u32, 5.0 * MB as f64, 2 * MB, 0), (1u32, 5.0 * MB as f64, 0, 0)];
+    assert_eq!(plan_dispatch(MB, &a, &[]), Some(Assignee::Queue)); // 都是 Queue，比的是 ect 胜者但不产生动作
+    // 同在途：爬坡 500ms 的 ect 高，输给无爬坡（都用 Build 作对照才可区分赢家来源）。
+    let build = vec![(9usize, 5.0 * MB as f64, 0)];
+    let q = vec![(0u32, 5.0 * MB as f64, 0, 500)];
+    assert_eq!(plan_dispatch(10 * MB, &q, &build), Some(Assignee::Build(9)),
+        "排队带 500ms 爬坡 → ect 2.5s，开新 2s 胜");
 }
 
 #[test]
 fn dispatch_skips_unsampled_candidates() {
     // 无样本（速度 0）的候选不参选——不用假速度。
-    let idle = vec![(0u32, 0.0, 0)];
-    let build = vec![(0usize, 0.0, 0, 0)];
-    let busy = vec![(2u32, 0.0, 0)];
-    assert_eq!(plan_dispatch(10 * MB, &idle, &build, &busy), None, "全无样本 → 等下轮");
+    let queue = vec![(0u32, 0.0, 0, 0)];
+    let build = vec![(0usize, 0.0, 0)];
+    assert_eq!(plan_dispatch(10 * MB, &queue, &build), None, "全无样本 → 等下轮");
     // 有样本的照常参选。
-    let idle = vec![(0u32, 0.0, 0)];
-    let build = vec![(0usize, 5.0 * MB as f64, 0, 0)];
-    assert_eq!(plan_dispatch(10 * MB, &idle, &build, &[]), Some(Assignee::Build(0)));
+    let build = vec![(0usize, 5.0 * MB as f64, 0)];
+    assert_eq!(plan_dispatch(10 * MB, &queue, &build), Some(Assignee::Build(0)));
 }
 
 #[test]
-fn dispatch_small_piece_prefers_idle_over_dial() {
-    // 碎尾 100KB：新建要付建连 1s（ect ≈ 1.02s），空闲 5MB/s 接力只要 0.02s → 空闲。
-    let idle = vec![(0u32, 5.0 * MB as f64, 0)];
-    let build = vec![(0usize, 10.0 * MB as f64, 0, 1000)];
-    assert_eq!(
-        plan_dispatch(100 * 1024, &idle, &build, &[]),
-        Some(Assignee::Chan(0))
-    );
-    // 没有空闲时：即使碎尾，未建立也是唯一候选（建了连接还能继续吃后续块）。
-    let build = vec![(0usize, 10.0 * MB as f64, 0, 1000)];
-    assert_eq!(
-        plan_dispatch(100 * 1024, &[], &build, &[]),
-        Some(Assignee::Build(0))
-    );
+fn dispatch_small_piece_queue_beats_build() {
+    // 碎尾 100KB：开新爬坡 1s → ect≈1.02s；排队 5MB/s 在途0 → ect 0.02s，排队赢。
+    let queue = vec![(0u32, 5.0 * MB as f64, 0, 0)];
+    let build = vec![(0usize, 10.0 * MB as f64, 1000)];
+    assert_eq!(plan_dispatch(100 * 1024, &queue, &build), Some(Assignee::Queue));
+    // 没有排队候选：碎尾也只能开新流。
+    assert_eq!(plan_dispatch(100 * 1024, &[], &build), Some(Assignee::Build(0)));
 }
 
 #[test]
-fn dispatch_busy_queue_beats_build_for_small_piece() {
-    // 极小片 + 无空闲：排队在忙碌快通道身上（在途小）远胜建连——
-    // 忙碌 ect = (块+在途)÷速度，爬坡已在途记 0。
-    let build = vec![(0usize, 10.0 * MB as f64, 0, 900)];
-    let busy = vec![(7u32, 4.0 * MB as f64, 256 * 1024)];
-    assert_eq!(
-        plan_dispatch(100 * 1024, &[], &build, &busy),
-        Some(Assignee::Queue)
-    );
-    // 忙碌通道在途大时排队不值，建连胜。
-    let busy = vec![(7u32, 4.0 * MB as f64, 8 * MB)];
-    assert_eq!(
-        plan_dispatch(100 * 1024, &[], &build, &busy),
-        Some(Assignee::Build(0))
-    );
-    // 空闲通道永远先于排队（同速下排队 ect 恒多一个在途）。
-    let idle = vec![(1u32, 4.0 * MB as f64, 0)];
-    let busy = vec![(7u32, 4.0 * MB as f64, 256 * 1024)];
-    assert_eq!(
-        plan_dispatch(100 * 1024, &idle, &[], &busy),
-        Some(Assignee::Chan(1))
-    );
+fn dispatch_queue_inflight_too_big_loses_to_build() {
+    // 极小片 + 排队在途大 → ect 被在途撑大，开新流胜。
+    let build = vec![(0usize, 10.0 * MB as f64, 900)];
+    let queue = vec![(7u32, 4.0 * MB as f64, 8 * MB, 0)];
+    assert_eq!(plan_dispatch(100 * 1024, &queue, &build), Some(Assignee::Build(0)));
 }
 
 #[test]
-fn expand_floor_is_startup_cost_times_speed() {
-    // 地板 = (拨号+爬坡)×速度：500ms+500ms 启动、1MB/s → 1 秒的活，
-    // 尾巴低于 1MB 不值一次握手；无启动成本时地板为 0。
-    assert_eq!(expand_min_remain(500, 500, MB as f64), MB);
-    assert_eq!(expand_min_remain(0, 0, MB as f64), 0);
+fn expand_floor_is_ramp_times_speed() {
+    // 地板 = 爬坡×速度：500ms 爬坡、1MB/s → 512KB；无爬坡时地板为 0。
+    assert_eq!(expand_min_remain(500, MB as f64), MB / 2);
+    assert_eq!(expand_min_remain(0, MB as f64), 0);
 }
 
 #[test]

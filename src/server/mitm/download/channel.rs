@@ -1,11 +1,11 @@
-//! 通道字典：来源工厂 + 通道记录 + 全局注册表，只有主流程能创建/删除/掐断。
-//! 这里只管流与测速记账（流句柄、代次、速度序列、失败计数）；
+//! 流字典：来源工厂 + 流记录 + 全局注册表，只有主流程能创建/删除/掐断。
+//! 这里只管流与测速记账（代次、速度序列、失败计数）；
 //! 段区间与写盘游标的唯一真值在 ledger.rs，本地不存第二份。
 //!
-//! 通道本体归池子（按 host/IP 记账、闲置焚毁），通道记录只持池通道句柄；
-//! 发请求走 upstream::stream_on（内部自克隆发送句柄，同通道可并发开流）。
+//! 连接归池子按来源 IP 共享（池内一条、闲置焚毁、断开自摘）；流记录不攥连接句柄，
+//! 发请求时才按来源 IP 从池子现取一份句柄开流，用完即弃、不独占。
+//! 一条流出错只弃这条流，不摘池连接——其他流照用同一条连接。
 
-use crate::pool::ledger::H2Upstream;
 use crate::server::protocol::BoxBody;
 use crate::util::LogFn;
 use std::collections::VecDeque;
@@ -26,8 +26,6 @@ pub(crate) struct ChanRec {
     /// 所属工厂下标。
     pub(crate) src: usize,
     pub(crate) label: String,
-    /// 池通道句柄（发请求走 stream_on，内部自克隆，可并发）；None = 待取池。
-    pub(crate) conn: Option<H2Upstream>,
     /// 当前正在读的响应体；None = 空闲/重连中。
     pub(crate) body: Option<BoxBody>,
     /// 请求代次：每次发新请求 +1；在途结果代次不符即丢弃，防旧段数据写进新段。
@@ -81,7 +79,9 @@ pub(crate) struct Factory {
     pub(crate) built_round: u32,
     /// 连续失败次数（超过上限不再给它加通道）。
     pub(crate) fail_count: u32,
-    /// 该源的通道字典：全局 id → 共享记录。
+    /// 源级速度样本：流短命、跑完即回收，但估速要跨流延续——流 stack 前把最后速度留这里。
+    pub(crate) last_rate: f64,
+    /// 该源的在跑流字典：全局 id → 共享记录（段了结即移出）。
     pub(crate) chans: Vec<Arc<Mutex<ChanRec>>>,
 }
 
@@ -133,7 +133,7 @@ impl Registry {
         self.next_id += 1;
         id
     }
-    /// 彻底删除一条通道记录（连接随 drop 关闭）。
+    /// 彻底删除一条流记录（连接归池子，不受影响；在途响应体随 drop 关闭）。
     pub(crate) fn kill(&mut self, id: u32) {
         for s in &mut self.sources {
             if let Some(pos) = s.chans.iter().position(|c| c.lock().unwrap().id == id) {
@@ -144,19 +144,17 @@ impl Registry {
     }
 }
 
-/// 新建通道记录（无子任务）：通道由 pump_span 按需向池子取。
+/// 新建流记录（无子任务）：连接不随流存，pump_span 按需从池子按来源 IP 现取。
 pub(crate) fn spawn_chan(reg: &mut Registry, src: usize, log: &LogFn) -> u32 {
     let (label, dial_host, url, ip) = {
         let s = &reg.sources[src];
         (s.label.clone(), s.dial_host.clone(), s.url.clone(), s.ip.clone())
     };
-    let conn = None;
     let id = reg.alloc_id();
     reg.sources[src].chans.push(Arc::new(Mutex::new(ChanRec {
         id,
         src,
         label: label.clone(),
-        conn,
         body: None,
         gen: 0,
         file: None,
@@ -176,6 +174,17 @@ pub(crate) fn spawn_chan(reg: &mut Registry, src: usize, log: &LogFn) -> u32 {
     })));
     (log)(&format!("[下载器] 新建通道 {} (ip {})", label, ip));
     id
+}
+
+/// 流退休：段了结即移出在跑字典，最后速度留给来源做后续开流估速。
+/// 连接不碰（归池子），其他流照用。
+pub(crate) fn retire_chan(reg: &mut Registry, id: u32) {
+    let Some((si, arc)) = reg.find_src(id) else { return };
+    let rate = arc.lock().unwrap().rate();
+    if rate > 0.0 {
+        reg.sources[si].last_rate = rate;
+    }
+    reg.kill(id);
 }
 
 /// 首字节判定（可单测）。
