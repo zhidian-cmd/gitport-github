@@ -18,6 +18,7 @@
 pub(crate) mod cache;
 pub(crate) mod channel;
 pub(crate) mod drive;
+pub(crate) mod first_win;
 pub(crate) mod ledger;
 pub(crate) mod merge;
 pub(crate) mod probe;
@@ -264,6 +265,12 @@ fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
     Err("同名文件过多(999 个)，请换保存目录".to_string())
 }
 
+/// 分流唯一判据：codeload 的压缩包不认 Range，走首包胜出；其余（release）走分段。
+/// 规则只写在这一处，别散到总机或下载器内部各处。
+fn takes_first_win(url: &str) -> bool {
+    host_of(url).eq_ignore_ascii_case("codeload.github.com")
+}
+
 /// 启动一次下载（后台任务，不阻塞 webui）。
 pub fn start(url: String, path: String, log: LogFn) -> Result<(), String> {
     {
@@ -279,8 +286,14 @@ pub fn start(url: String, path: String, log: LogFn) -> Result<(), String> {
             ..DownloadStatus::default()
         };
     }
+    let first_win = takes_first_win(&url);
     tokio::spawn(async move {
-        if let Err(e) = run(&url, &path, &log).await {
+        let result = if first_win {
+            first_win::run(&url, &path, &log).await
+        } else {
+            run(&url, &path, &log).await
+        };
+        if let Err(e) = result {
             (log)(&format!("[下载器] {url} 失败: {e}"));
             set_status(|s| {
                 s.running = false;
