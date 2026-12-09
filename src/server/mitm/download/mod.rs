@@ -677,8 +677,8 @@ fn reclaim_silent(ledger: &mut Ledger, reg: &mut Registry, log: &LogFn) {
         }
         let id = g.id;
         drop(g);
-        (log)(&format!("[下载器] 首字节迟迟未到（宽限 {}ms），回收段", grace_ms));
-        fail_span(ledger, reg, id, "首字节超时", log);
+        // 一行说清：谁、为什么、宽限多久——不再额外打一条无主的"回收段"。
+        fail_span(ledger, reg, id, &format!("首字节超时(宽限 {grace_ms}ms)"), log);
     }
 }
 
