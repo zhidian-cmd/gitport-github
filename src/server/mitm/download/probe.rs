@@ -7,12 +7,11 @@
 //! 职责到「total + 首片」为止，之后归主流程。
 
 use super::HEAD_BUDGET;
-use crate::robot::h2_channel::{self, H2Link};
+use crate::pool::ledger::H2Upstream;
 use crate::server::protocol::BoxBody;
-use crate::server::upstream::BROWSER_UA;
+use crate::server::upstream::{self, BROWSER_UA};
 use crate::util::LogFn;
 use http_body_util::BodyExt;
-use hyper::client::conn::http2::SendRequest;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -49,7 +48,7 @@ fn probe_req(url: &str) -> Result<hyper::Request<BoxBody>, String> {
 }
 
 /// 从 Content-Range 读总大小。
-fn content_total(resp: &hyper::Response<hyper::body::Incoming>) -> u64 {
+fn content_total<B>(resp: &hyper::Response<B>) -> u64 {
     resp.headers()
         .get(http::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
@@ -58,29 +57,16 @@ fn content_total(resp: &hyper::Response<hyper::body::Incoming>) -> u64 {
         .unwrap_or(0)
 }
 
-/// 给一个来源建连接：表内按延迟升序逐个 IP 试，表外走系统 DNS。
-pub async fn open_source(host: &str, log: &LogFn) -> Result<H2Link, String> {
-    if let Some(ips) = h2_channel::candidate_ips(host) {
-        if ips.is_empty() {
-            return Err(format!("{host} 候选 IP 全部冷却"));
-        }
-        let mut last = None;
-        for ip in ips {
-            match h2_channel::open_at(&ip).await {
-                Ok(ch) => return Ok(ch),
-                Err(e) => last = Some(e),
-            }
-        }
-        return Err(last.unwrap_or_else(|| format!("{host} 表内全灭")));
-    }
-    h2_channel::open_by_name(host, log).await
+/// 给一个来源拿通道：统一走池子（表内竞速/串发，表外 memo+by-name）。
+pub async fn open_source(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+    crate::pool::channel_for(host, log).await.map(|(u, _)| u)
 }
 
-/// 并发探测一批已建好的连接，从首个响应者拿总大小与首片。
-/// `chans`: (来源下标, 该源连接上的流句柄, 该源 url)。只取大小信息，不评源快慢；
-/// 探测流使命完成即弃——连接留着当工厂主连接，起步通道克隆它的发送句柄。
+/// 并发探测一批池通道，从首个响应者拿总大小与首片。
+/// `chans`: (来源下标, 该源池通道, 该源 url)。只取大小信息，不评源快慢；
+/// 探测流使命完成即弃——连接留在池子里，起步通道在同一通道上开流。
 pub async fn first_head(
-    chans: Vec<(u32, SendRequest<BoxBody>, String)>,
+    chans: Vec<(u32, H2Upstream, String)>,
     log: &LogFn,
 ) -> Result<ProbeOut, String> {
     if chans.is_empty() {
@@ -90,23 +76,14 @@ pub async fn first_head(
     let (tx, mut rx) = mpsc::channel::<PEvent>(n * 2);
     let mut handles: Vec<(u32, tokio::task::JoinHandle<()>)> = Vec::new();
 
-    for (idx, mut send, url) in chans {
+    for (idx, up, url) in chans {
         let tx = tx.clone();
         let h = tokio::spawn(async move {
             let Ok(req) = probe_req(&url) else { return };
             let t0 = Instant::now();
-            let Ok(resp) = tokio::time::timeout(
-                HEAD_BUDGET,
-                async {
-                    send.ready().await?;
-                    send.send_request(req).await
-                },
-            )
-            .await
-            else {
-                return; // 响应头预算超时
+            let Ok((resp, _ms)) = upstream::stream_on(&up, &req, &None, HEAD_BUDGET).await else {
+                return; // 响应头预算超时/请求失败
             };
-            let Ok(resp) = resp else { return };
             if !(resp.status().is_success() || resp.status().is_redirection()) {
                 return;
             }

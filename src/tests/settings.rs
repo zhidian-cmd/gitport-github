@@ -184,7 +184,6 @@ fn save_emits_full_schema_in_canonical_order() {
         download_threads: 0,
         download_path: String::new(),
         download_popup: true,
-        dns_memo: Default::default(),
         proxy_backup: String::new(),
         git_proxy_backup: String::new(),
         last_pac: String::new(),

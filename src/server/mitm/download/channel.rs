@@ -2,13 +2,12 @@
 //! 这里只管流与测速记账（流句柄、代次、速度序列、失败计数）；
 //! 段区间与写盘游标的唯一真值在 ledger.rs，本地不存第二份。
 //!
-//! h2 形态：连接本体（H2Link）挂工厂，每源一条；通道记录只持发送句柄克隆
-//! （= 连接上的一条流）。通道死了连接不死（活流照跑），工厂 Drop 才断连接。
+//! 通道本体归池子（按 host/IP 记账、闲置焚毁），通道记录只持池通道句柄；
+//! 发请求走 upstream::stream_on（内部自克隆发送句柄，同通道可并发开流）。
 
-use crate::robot::h2_channel::H2Link;
+use crate::pool::ledger::H2Upstream;
 use crate::server::protocol::BoxBody;
 use crate::util::LogFn;
-use hyper::client::conn::http2::SendRequest;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::sync::{Arc, Mutex};
@@ -27,10 +26,10 @@ pub(crate) struct ChanRec {
     /// 所属工厂下标。
     pub(crate) src: usize,
     pub(crate) label: String,
-    /// 流句柄（所属工厂连接上的克隆，可发 Range 开流）；None = 待克隆/待拨。
-    pub(crate) conn: Option<SendRequest<BoxBody>>,
+    /// 池通道句柄（发请求走 stream_on，内部自克隆，可并发）；None = 待取池。
+    pub(crate) conn: Option<H2Upstream>,
     /// 当前正在读的响应体；None = 空闲/重连中。
-    pub(crate) body: Option<hyper::body::Incoming>,
+    pub(crate) body: Option<BoxBody>,
     /// 请求代次：每次发新请求 +1；在途结果代次不符即丢弃，防旧段数据写进新段。
     pub(crate) gen: u64,
     /// 当前段对应的分片文件（追加写，长度恒等于账本游标-起点）。
@@ -69,19 +68,15 @@ impl ChanRec {
     }
 }
 
-/// 一个来源工厂（镜像/直连）：持有一条 h2 连接 + 一组通道记录（流）。
+/// 一个来源工厂（镜像/直连）：一组通道记录（流）+ 派发公式的源级参数。
+/// 连接本体归池子（按 host 记账），工厂只管自己的流与测速。
 pub(crate) struct Factory {
     pub(crate) label: String,
     pub(crate) dial_host: String,
     pub(crate) url: String,
     pub(crate) ip: String,
-    /// 探测实测：建连毫秒 / 首字节爬坡毫秒（派发公式的建连+爬坡项）。
-    pub(crate) dial_ms: u64,
+    /// 首字节爬坡毫秒（派发公式的爬坡项；仅首响应源有实测）。
     pub(crate) ramp_ms: u64,
-    /// 活 h2 连接（每源一条，通道在上面开流）；None = 无连接，可拨。
-    pub(crate) link: Option<H2Link>,
-    /// 拨号在途：拨号者通道 id（防同源并发双拨；拨号者死则随之清除）。
-    pub(crate) dialing: Option<u32>,
     /// 本轮扩容已新建流数（防堆叠：建流估速按 1+n 递减，expand 每轮清零）。
     pub(crate) built_round: u32,
     /// 连续失败次数（超过上限不再给它加通道）。
@@ -149,13 +144,13 @@ impl Registry {
     }
 }
 
-/// 新建通道记录（无子任务）：工厂有活连接就当场克隆流句柄，没有则由 pump_span 拨/等。
+/// 新建通道记录（无子任务）：通道由 pump_span 按需向池子取。
 pub(crate) fn spawn_chan(reg: &mut Registry, src: usize, log: &LogFn) -> u32 {
-    let (label, dial_host, url, ip, conn) = {
+    let (label, dial_host, url, ip) = {
         let s = &reg.sources[src];
-        let conn = s.link.as_ref().map(|l| l.tx.clone());
-        (s.label.clone(), s.dial_host.clone(), s.url.clone(), s.ip.clone(), conn)
+        (s.label.clone(), s.dial_host.clone(), s.url.clone(), s.ip.clone())
     };
+    let conn = None;
     let id = reg.alloc_id();
     reg.sources[src].chans.push(Arc::new(Mutex::new(ChanRec {
         id,

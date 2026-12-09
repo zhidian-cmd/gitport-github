@@ -34,11 +34,13 @@ pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 static SERIAL_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SERIAL_LOG: Mutex<Option<LogFn>> = Mutex::new(None);
 
-/// 路由表文档：ips 实测数据 + content 名单（路由行由节点 hosts 并集自动派生）。
+/// 路由表文档：ips 实测数据 + content 名单 + memo 运行记忆（路由行由节点 hosts 并集自动派生）。
 #[derive(Default)]
 struct TopoDoc {
     ips: Vec<route::IpSpec>,
     content: Vec<String>,
+    /// 运行记忆：表外域名 → 候选 IP（DoH 解析结果落盘，拨号直用）。
+    memo: Vec<(String, Vec<String>)>,
 }
 
 /// 容错解析：坏段只丢该段；salvaged = 有段被丢弃，调用方备份原文件。
@@ -102,6 +104,35 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
         }
     }
 
+    // memo：运行记忆，host 为键、ip 数组为值；坏行丢弃，单 host 封顶 8 个 IP。
+    if let Some(serde_json::Value::Object(map)) = obj.get("memo") {
+        for (host, ips) in map {
+            let host = host.trim();
+            if host.is_empty() {
+                salvaged = true;
+                continue;
+            }
+            let Some(list) = ips.as_array() else {
+                salvaged = true;
+                if let Some(l) = log {
+                    l(&format!("[串发] memo[{host}] 格式不对, 该行丢弃"));
+                }
+                continue;
+            };
+            let ips: Vec<String> = list
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .take(8)
+                .collect();
+            if ips.is_empty() {
+                salvaged = true;
+                continue;
+            }
+            doc.memo.push((host.to_ascii_lowercase(), ips));
+        }
+        doc.memo.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
     // mirrors*（含裸 mirrors/mirrors_big/mirrors_small）全是旧格式残留：
     // 镜像唯一真源是 settings.workerMirrors 注册表，一律停读。
     for k in obj.keys() {
@@ -156,6 +187,19 @@ fn encode_routes() -> String {
         parts.push(format!("  \"routes\": {{\n    \"content\": [{}]\n  }}", list.join(", ")));
     }
 
+    // memo 运行记忆：host 为键一行一 host（与 ips 段逐字段排版区分），人手可编辑。
+    let memo = memo_snapshot();
+    if !memo.is_empty() {
+        let lines: Vec<String> = memo
+            .iter()
+            .map(|(host, ips)| {
+                let list: Vec<String> = ips.iter().map(json_of).collect();
+                format!("    {}: [{}]", json_of(host), list.join(", "))
+            })
+            .collect();
+        parts.push(format!("  \"memo\": {{\n{}\n  }}", lines.join(",\n")));
+    }
+
     format!("{{\n{}\n}}\n", parts.join(",\n"))
 }
 
@@ -165,6 +209,94 @@ fn json_of<T: Serialize>(v: &T) -> String {
 
 /// routes.json 写盘互斥。
 static ROUTES_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+/* ---------- memo 运行记忆（表外域名 → 候选 IP）---------- */
+
+/// memo 内存态：加载时从 routes.json memo 段播种（外加 settings.dnsMemo 一次性迁移）。
+static MEMO: std::sync::OnceLock<Mutex<HashMap<String, Vec<String>>>> = std::sync::OnceLock::new();
+
+fn memo_lock() -> std::sync::MutexGuard<'static, HashMap<String, Vec<String>>> {
+    lock(MEMO.get_or_init(|| Mutex::new(HashMap::new())))
+}
+
+/// 单 host 候选封顶（与解析段一致）。
+const MEMO_IPS_CAP: usize = 8;
+/// memo 总量上限（host 数）：下载来源 = 镜像注册表，自然有界，这里只防失控。
+const MEMO_HOSTS_CAP: usize = 64;
+
+fn memo_snapshot() -> Vec<(String, Vec<String>)> {
+    let mut v: Vec<(String, Vec<String>)> = memo_lock().iter().map(|(k, i)| (k.clone(), i.clone())).collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// 记忆查询：无记录返回空。
+pub(crate) fn memo_ips(host: &str) -> Vec<String> {
+    memo_lock().get(host).cloned().unwrap_or_default()
+}
+
+/// 写入/更新一个 host 的候选（变化才写盘）。
+fn memo_put(host: &str, ips: Vec<String>) {
+    let mut g = memo_lock();
+    if g.get(host) == Some(&ips) {
+        return;
+    }
+    if g.len() >= MEMO_HOSTS_CAP && !g.contains_key(host) {
+        g.clear(); // 纯加速用途，满则整表重来
+    }
+    g.insert(host.to_string(), ips.into_iter().take(MEMO_IPS_CAP).collect());
+    drop(g);
+    save_routes_now();
+}
+
+/// 淘汰一个拨败 IP；剔空整条移除（变化才写盘）。
+fn memo_evict(host: &str, ip: &str) {
+    let mut g = memo_lock();
+    let Some(list) = g.get_mut(host) else { return };
+    let before = list.len();
+    list.retain(|x| x != ip);
+    if list.len() == before {
+        return;
+    }
+    if list.is_empty() {
+        g.remove(host);
+    }
+    drop(g);
+    save_routes_now();
+}
+
+/// 旧 settings.dnsMemo 一次性迁移：读 settings.json 的 dnsMemo 键并入 memo。
+/// 此后 settings 不再写该键（下次保存自然消失）。
+fn migrate_legacy_dns_memo() {
+    let Some(dir) = lock(&SERIAL_DIR).clone() else { return };
+    let path = dir.join("settings.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else { return };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
+    let Some(serde_json::Value::Object(map)) = v.get("dnsMemo") else { return };
+    let mut g = memo_lock();
+    let mut migrated = 0usize;
+    for (host, ips) in map {
+        if g.contains_key(host) {
+            continue; // memo 已有：以 routes.json 为准
+        }
+        let Some(list) = ips.as_array() else { continue };
+        let ips: Vec<String> = list
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .take(MEMO_IPS_CAP)
+            .collect();
+        if !ips.is_empty() {
+            g.insert(host.clone(), ips);
+            migrated += 1;
+        }
+    }
+    drop(g);
+    if migrated > 0 {
+        if let Some(l) = lock(&SERIAL_LOG).as_ref() {
+            l(&format!("[串发] settings.dnsMemo 迁移 {migrated} 条进 routes.json memo 段"));
+        }
+    }
+}
 
 fn write_routes_file(path: &Path) {
     let _guard = ROUTES_SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -203,6 +335,8 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     // （全按会话域对待），不因名单缺失重建抹掉手调节点。
     let healthy = parsed.as_ref().is_some_and(|(d, salvaged)| !*salvaged && !d.ips.is_empty());
 
+    // memo 与表健康无关：先取出（无论表坏不坏，解析出的记忆照单全收）。
+    let parsed_memo = parsed.as_ref().map(|(d, _)| d.memo.clone()).unwrap_or_default();
     let mut doc = if healthy {
         parsed.expect("healthy 已确认有解析结果").0
     } else {
@@ -225,8 +359,10 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
         TopoDoc {
             ips: seeds.ips,
             content: seeds.content,
+            memo: Vec::new(),
         }
     };
+    doc.memo = parsed_memo;
 
     let mut nodes = Vec::with_capacity(doc.ips.len());
     let mut dropped = 0usize;
@@ -253,7 +389,15 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     let need_write = !healthy || dropped > 0;
     route::install(nodes, doc.content);
     crate::robot::hands::serial_install(&last_ip);
-    // 只有读不到/内容坏才写盘；健康启动一个字节都不动。
+    // memo 播种：routes.json memo 段 + 旧 settings.dnsMemo 一次性迁移。
+    {
+        let mut g = memo_lock();
+        for (host, ips) in doc.memo {
+            g.insert(host, ips);
+        }
+    }
+    migrate_legacy_dns_memo();
+    // 只有读不到/内容坏才写盘；健康启动一个字节都不动（迁移落盘除外）。
     if need_write {
         write_routes_file(&path);
     }
@@ -398,6 +542,77 @@ pub fn report_failure(up: &crate::pool::ledger::H2Upstream, host: &str, fresh: b
     cursor_note(host, &up.ip, false);
     if let Some(row) = route::route_for(host) {
         edges::mark_stall(&up.ip, &row.key);
+    }
+}
+
+/// 表外域名失败上报：摘通道 + 淘汰该 IP 的 memo 记忆（下次建连 DoH 现取）。
+pub fn report_failure_by_name(up: &crate::pool::ledger::H2Upstream, host: &str) {
+    crate::pool::ledger::drop_h2_id(&up.ip, up.id);
+    memo_evict(host, &up.ip);
+}
+
+/// 通道获取总入口：路由表内走表内建连（竞速/串发），表外（镜像站）走 by-name。
+/// 返回 (通道, 是否本次新建)——fresh 仅用于失败归因。
+pub async fn channel_for(
+    host: &str,
+    log: &LogFn,
+) -> Result<(crate::pool::ledger::H2Upstream, bool), String> {
+    if route::dial_targets(host).is_some() {
+        get_or_build(host, log).await
+    } else {
+        get_or_build_by_name(host, log).await.map(|u| (u, true))
+    }
+}
+
+/// 表外域名（镜像站）通道统一入口：memo 记忆直取 → 建造锁去重 → robot by-name 建。
+pub async fn get_or_build_by_name(
+    host: &str,
+    log: &LogFn,
+) -> Result<crate::pool::ledger::H2Upstream, String> {
+    let mut ips = memo_ips(host);
+    if let Some(up) = (!ips.is_empty()).then(|| ledger::cached_h2_in(&ips)).flatten() {
+        return Ok(up);
+    }
+    // 建造锁去重：同 host 并发申请只放一个进拨号，等锁者骑现成的。
+    let gate = build_lock(host);
+    let deadline = Instant::now() + Duration::from_secs(BUILD_WAIT_SECS);
+    loop {
+        ips = memo_ips(host);
+        if let Some(up) = (!ips.is_empty()).then(|| ledger::cached_h2_in(&ips)).flatten() {
+            return Ok(up);
+        }
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s)"));
+        }
+        let _guard = match tokio::time::timeout(wait, gate.lock()).await {
+            Ok(g) => g,
+            Err(_) => return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s)")),
+        };
+        ips = memo_ips(host);
+        if let Some(up) = (!ips.is_empty()).then(|| ledger::cached_h2_in(&ips)).flatten() {
+            return Ok(up);
+        }
+        // 让 robot 建（memo 候选先拨，全灭 DoH 现取）；成败簿记回 memo。
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return Err(format!("{host} 建造总窗超时({BUILD_WAIT_SECS}s)"));
+        }
+        match tokio::time::timeout(remain, crate::robot::dial_by_name(host, &ips, log)).await {
+            Ok(Ok((up, used, failed))) => {
+                for ip in &failed {
+                    memo_evict(host, ip);
+                }
+                if ips.is_empty() || used != ips {
+                    memo_put(host, used);
+                }
+                return Ok(up);
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(format!("{host} 建造总窗超时({BUILD_WAIT_SECS}s), 串发后台继续"));
+            }
+        }
     }
 }
 

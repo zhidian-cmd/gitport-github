@@ -6,14 +6,13 @@ use super::TOTAL_DONE;
 use super::cache;
 use super::channel::{ChanRec, Registry};
 use super::ledger::Ledger;
-use crate::robot::h2_channel::H2Link;
+use crate::pool::ledger::H2Upstream;
 use crate::server::protocol::BoxBody;
-use crate::server::upstream::BROWSER_UA;
+use crate::server::upstream::{self, BROWSER_UA};
 use crate::util::LogFn;
 use bytes::Bytes;
 use futures_util::stream::FuturesUnordered;
 use http_body_util::BodyExt;
-use hyper::client::conn::http2::SendRequest;
 use std::future::Future;
 use std::io::Write;
 use std::pin::Pin;
@@ -27,23 +26,18 @@ pub(crate) const MAX_FAILURES: u32 = 5;
 
 /// 主循环的异步唤醒。
 pub(crate) enum Wake {
-    /// 拨号结果（通道 id, 代次, 来源下标, 连接）。
-    Conn(u32, u64, usize, Result<H2Link, String>),
-    /// 发请求结果（通道 id, 代次, 响应头；流句柄与响应体随带回）。
-    Sent(
-        u32,
-        u64,
-        Result<(SendRequest<BoxBody>, hyper::Response<hyper::body::Incoming>), String>,
-    ),
+    /// 取通道结果（通道 id, 代次, 来源下标, 池通道）。
+    Conn(u32, u64, usize, Result<H2Upstream, String>),
+    /// 发请求结果（通道 id, 代次, 响应）。
+    Sent(u32, u64, Result<hyper::Response<BoxBody>, String>),
     /// 一帧（通道 id, 代次, 响应体, 帧结果）；响应体带回以便再次注册。
-    Frame(u32, u64, hyper::body::Incoming, Option<Result<Bytes, hyper::Error>>),
+    Frame(u32, u64, BoxBody, Option<Result<Bytes, std::io::Error>>),
 }
 pub(crate) type WakeFuture = Pin<Box<dyn Future<Output = Wake> + Send>>;
 
-/// 确保通道有流可跑：有流句柄就发，工厂有活连接就克隆，都没有就拨（防同源双拨）。
+/// 确保通道有流可跑：有池通道就发，没有就向池子要（表内/表外统一入口）。
 pub(crate) fn pump_span(
     arc: &Arc<Mutex<ChanRec>>,
-    reg: &mut Registry,
     ledger: &Ledger,
     wakes: &mut FuturesUnordered<WakeFuture>,
     log: &LogFn,
@@ -56,18 +50,6 @@ pub(crate) fn pump_span(
         send_span(arc, ledger, wakes);
         return;
     }
-    // 工厂有活连接：克隆发送句柄即在连接上开一条新流（零成本）。
-    if let Some(link) = reg.sources[src].link.as_ref() {
-        arc.lock().unwrap().conn = Some(link.tx.clone());
-        send_span(arc, ledger, wakes);
-        return;
-    }
-    // 拨号在途：等 Conn 唤醒后统一补泵。
-    if reg.sources[src].dialing.is_some() {
-        return;
-    }
-    // 本通道去拨：拨号者 id 记入工厂，防同源并发双拨。
-    reg.sources[src].dialing = Some(id);
     let log2 = log.clone();
     wakes.push(Box::pin(async move {
         let r = super::probe::open_source(&dial_host, &log2).await;
@@ -75,7 +57,7 @@ pub(crate) fn pump_span(
     }));
 }
 
-/// 用现有流发本段的 Range 请求。发送区间问账本要：从游标续传到段终点。
+/// 用现有池通道发本段的 Range 请求。发送区间问账本要：从游标续传到段终点。
 pub(crate) fn send_span(
     arc: &Arc<Mutex<ChanRec>>,
     ledger: &Ledger,
@@ -83,14 +65,12 @@ pub(crate) fn send_span(
 ) {
     let (id, gen, conn, req);
     {
-        let mut g = arc.lock().unwrap();
-        let Some(c) = g.conn.take() else { return }; // 流句柄被别的 future 占用时跳过
+        let g = arc.lock().unwrap();
+        let Some(c) = g.conn.clone() else { return };
         let Some((_start, end, cursor)) = ledger.holder_span(g.id) else {
-            g.conn = Some(c);
             return;
         };
         if cursor >= end {
-            g.conn = Some(c);
             return;
         }
         match range_req(&g.url, cursor, end) {
@@ -100,22 +80,13 @@ pub(crate) fn send_span(
                 conn = c;
                 req = r;
             }
-            Err(_) => {
-                g.conn = Some(c);
-                return;
-            }
+            Err(_) => return,
         }
     }
     wakes.push(Box::pin(async move {
-        // ready/send_request 借走 &mut 句柄；返回后把句柄与响应体一起带回。
-        let mut tx = conn;
         let result = async {
-            tx.ready().await.map_err(|e| format!("流不可用: {e}"))?;
-            tokio::time::timeout(HEAD_BUDGET, tx.send_request(req))
-                .await
-                .map_err(|_| "响应头预算超时".to_string())?
-                .map(|resp| (tx, resp))
-                .map_err(|e| format!("请求失败: {e}"))
+            let (resp, _ms) = upstream::stream_on(&conn, &req, &None, HEAD_BUDGET).await?;
+            Ok(resp)
         }
         .await;
         Wake::Sent(id, gen, result)
@@ -154,8 +125,8 @@ pub(crate) fn on_frame(
     wakes: &mut FuturesUnordered<WakeFuture>,
     id: u32,
     gen: u64,
-    body: hyper::body::Incoming,
-    frame: Option<Result<Bytes, hyper::Error>>,
+    body: BoxBody,
+    frame: Option<Result<Bytes, std::io::Error>>,
     log: &LogFn,
 ) {
     let Some(arc) = reg.find(id) else { return };
@@ -201,15 +172,18 @@ pub(crate) fn on_frame(
             }
         }
         Some(Err(e)) => {
-            let (label, src) = {
+            let (label, conn, dial_host) = {
                 let mut g = arc.lock().unwrap();
-                g.conn = None;
-                (g.label.clone(), g.src)
+                (
+                    g.label.clone(),
+                    g.conn.take(),
+                    g.dial_host.clone(),
+                )
             };
-            // 流错误可能意味着连接已死：连工厂活连接一并清——活流不受影响
-            // （清连接只挡新流）；真死了下轮 pump 自然重拨。
-            if src < reg.sources.len() {
-                reg.sources[src].link = None;
+            // 流错误可能意味着通道已死：句柄弃用 + 上报池子摘通道；
+            // 下轮 pump 重新向池子要（真死了会重拨，活着只是流被重置）。
+            if let Some(up) = &conn {
+                crate::pool::report_failure_by_name(up, &dial_host);
             }
             (log)(&format!("[下载器] {label} 流错误: {e}"));
             retry_span(ledger, reg, &arc, wakes, id, log);
@@ -257,7 +231,7 @@ pub(crate) fn retry_span(
         return;
     }
     arc.lock().unwrap().body = None;
-    pump_span(arc, reg, ledger, wakes, log);
+    pump_span(arc, ledger, wakes, log);
 }
 
 /// 段失败：分片兜底截到账本游标（正常时两者本就相等），余量交回账本，通道移除。
@@ -274,10 +248,6 @@ pub(crate) fn fail_span(
     }
     if let Some((si, arc)) = reg.find_src(id) {
         reg.sources[si].fail_count += 1;
-        // 拨号者死了：清拨号旗，同源其他通道才有人接着拨。
-        if reg.sources[si].dialing == Some(id) {
-            reg.sources[si].dialing = None;
-        }
         (log)(&format!("[下载器] {} 弃段: {why}", arc.lock().unwrap().label));
     }
     reg.kill(id);

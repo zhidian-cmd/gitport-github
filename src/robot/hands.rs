@@ -441,6 +441,36 @@ pub async fn dial_one(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> 
     dial_one_inner(ip, tls_handshake).await
 }
 
+/// 拨一条带真 SNI 的 TLS（表外镜像域名专用：SNI=host，证书仍不校验）。
+/// ALPN 吃上下文默认（h2 优先）；协商结果核对由调用方做。
+pub async fn dial_one_sni(ip: &str, host: &str) -> std::io::Result<Dialed> {
+    let _permit = gate_acquire().await;
+    let addr = format!("{ip}:{}", dial_port());
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
+        TcpStream::connect(&addr),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP 拨号超时"))??;
+    let _ = tcp.set_nodelay(true);
+    let mut ssl = client_ssl()?;
+    ssl.set_hostname(host)
+        .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
+    Ok(Dialed::Tls(tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?))
+}
+
+/// 协商结果核对：必须是 h2（空 = 服务器无视 ALPN，按 h1 论，杀）。
+pub(crate) fn require_alpn_h2(tls: &BoringTls, ip: &str) -> Result<(), String> {
+    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
+    if proto != b"h2" {
+        return Err(format!(
+            "{ip} 协商出非 h2 协议: {:?}（固定 h2，该源出局）",
+            String::from_utf8_lossy(proto)
+        ));
+    }
+    Ok(())
+}
+
 /// ECH 拨号原语：TCP → 双信封 TLS，真名锁进加密内层，外层 SNI = 公钥公共名（GFW 只见外层）；
 /// 服务器拒收内层即作废钥匙重拉；不参与会话缓存。
 pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Result<Dialed> {

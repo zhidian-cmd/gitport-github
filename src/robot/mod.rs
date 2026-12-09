@@ -1,7 +1,6 @@
 //! 通道搭建机器人：竞速取最速、串发游标驻留；握手执行器与钥匙铺随行。
 //! 只管"造"，交付进池子收录；不查池、不分配。IP 测速（probe）也在此：借手拨号量延迟，回写登记处。
 
-pub mod h2_channel;
 pub mod hands;
 pub mod keys;
 pub mod probe;
@@ -648,6 +647,92 @@ pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String
         return race_build(host, log).await;
     }
     dial_h2_race(host, log).await
+}
+
+/// 表外域名建通道（镜像站）：真 SNI + 证书不校验 + 固定 h2，并发拨候选取最快。
+/// 先拨调用方给的候选 IP（池子 memo 记忆），全灭再 DoH 现取新 IP 重拨一轮。
+/// 返回 (入池通道, 本轮实际参拨的候选, 拨败 IP)——记忆簿记归池子。
+pub(crate) async fn dial_by_name(
+    host: &str,
+    ips: &[String],
+    log: &LogFn,
+) -> Result<(H2Upstream, Vec<String>, Vec<String>), String> {
+    // 先拨 memo 候选（若有）。
+    if !ips.is_empty() {
+        match dial_name_race(host, ips, log).await {
+            Ok((up, failed)) => return Ok((up, ips.to_vec(), failed)),
+            Err((failed, e)) => {
+                (log)(&format!("[建连] {host} 候选 {failed:?} 全灭: {e}"));
+            }
+        }
+    }
+    // 全灭 → DoH 四路现取（系统 DNS + 三家 DoH），封顶 8 个重拨一轮。
+    let fresh: Vec<String> = hands::resolve_quad(host, 443)
+        .await
+        .into_iter()
+        .map(|a| a.ip().to_string())
+        .take(8)
+        .collect();
+    if fresh.is_empty() {
+        return Err(format!("{host} 系统 DNS 与 DoH 均未给出可用地址"));
+    }
+    (log)(&format!("[建连] {host} DoH 现取 {} 个候选", fresh.len()));
+    match dial_name_race(host, &fresh, log).await {
+        Ok((up, failed)) => Ok((up, fresh, failed)),
+        Err((failed, e)) => {
+            (log)(&format!("[建连] {host} 候选 {failed:?} 全灭: {e}"));
+            Err(e)
+        }
+    }
+}
+
+/// 并发拨一组候选（真 SNI），首个建成的入池即胜；失败 IP 收集返回。
+async fn dial_name_race(
+    host: &str,
+    ips: &[String],
+    log: &LogFn,
+) -> Result<(H2Upstream, Vec<String>), (Vec<String>, String)> {
+    use futures_util::future::select_all;
+    let mut futs: Vec<_> = ips
+        .iter()
+        .map(|ip| {
+            let ip = ip.clone();
+            let host = host.to_string();
+            let log = log.clone();
+            Box::pin(async move {
+                let tls = hands::dial_one_sni(&ip, &host)
+                    .await
+                    .map_err(|e| (ip.clone(), format!("{ip} 拨号失败({e})")))?;
+                hands::require_alpn_h2(match &tls {
+                    hands::Dialed::Tls(t) => t,
+                    hands::Dialed::Plain(_) => unreachable!("dial_one_sni 恒 TLS"),
+                }, &ip).map_err(|e| (ip.clone(), e))?;
+                let up = h2_from_dialed(&host, tls, &ip, &log)
+                    .await
+                    .map_err(|e| (ip.clone(), format!("{ip} h2 失败({e})")))?;
+                Ok((ip, up))
+            })
+        })
+        .collect();
+    let mut failed: Vec<String> = Vec::new();
+    loop {
+        let (res, _idx, rest) = select_all(futs).await;
+        match res {
+            Ok((won_ip, up)) => {
+                (log)(&format!("[建连] {host} by-name 首胜 {won_ip}, 入池"));
+                let up = ledger::store_h2(&won_ip, up);
+                return Ok((up, failed));
+            }
+            Err((ip, e)) => {
+                (log)(&format!("[建连] {host} 候选 {ip} 拨号失败: {e}"));
+                failed.push(ip);
+                futs = rest;
+                if futs.is_empty() {
+                    return Err((failed, e));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

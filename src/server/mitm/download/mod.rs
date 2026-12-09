@@ -1,7 +1,8 @@
 //! 孤岛下载器：不挂代理总机、不转发浏览器 Range。
-//! ① 探路：每源建一条 h2 连接（工厂主连接），在其上开一条流发 128KB Range 抢
-//!    首字节——这一步只拿总大小，不评源快慢，真实快慢由起步后实测速度说话；
-//!    起步通道克隆主连接的发送句柄即零等待开流，拿到总大小即刻发车。
+//! ① 探路：每源向池子要一条通道（表内/表外统一入口），在其上开一条流发 128KB
+//!    Range 抢首字节——这一步只拿总大小，不评源快慢，真实快慢由起步后实测速度
+//!    说话；起步通道在同一池通道上开流，拿到总大小即刻发车。连接本体归池子
+//!    （按 host 记账、闲置焚毁），下载器只管自己的流与调度。
 //! ② 三步模型：起步按来源数均分大段（测速可靠）→ 修正每 tick 跑（min_ect 锚定：
 //!    全场最小 ect = 在途÷速度 取最小，豁免线 = 最小+0.8s，超线通道切到
 //!    pos+豁免线×速度，尾巴交出）→ 扩容按 UI 线程数 K 循环补满：每轮找
@@ -24,16 +25,14 @@ pub(crate) mod merge;
 pub(crate) mod probe;
 pub(crate) mod schedule;
 
-use crate::robot::h2_channel::H2Link;
-use crate::server::protocol::BoxBody;
-use crate::server::upstream::BROWSER_UA;
+use crate::pool::ledger::H2Upstream;
+use crate::server::upstream::{self, BROWSER_UA};
 use crate::util::LogFn;
 use channel::{Factory, Registry, SPEED_SERIES_LEN, first_byte_ttfb, sample_speed, spawn_chan};
 use drive::{
     Wake, WakeFuture, fail_span, on_frame, pump_span, register_frame, retry_span, send_span,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use hyper::client::conn::http2::SendRequest;
 use ledger::{Ledger, Tail};
 use schedule::{plan_cuts, plan_dispatch, deal_spans, Assignee};
 use serde::Serialize;
@@ -167,28 +166,22 @@ fn follow_allowed(base: &str, new: &str) -> bool {
 /// 通道若死守 github.com 只会拿到 302）。镜像若也 3xx 则视为该来源不可用，不在这里处理。
 async fn resolve_final(url: &str, log: &LogFn) -> String {
     let mut cur = url.to_string();
-    // 同 host 跳转复用同一条连接；换 host 或首次才建连。
-    // open_source 会遍历全部候选 IP，不再只押第一个。
-    let mut conn: Option<(String, H2Link)> = None;
+    // 同 host 跳转复用同一条池通道；换 host 或首次才取。
+    let mut conn: Option<(String, H2Upstream)> = None;
     for _ in 0..6 {
         let host = host_of(&cur);
         if conn.as_ref().map(|(h, _)| h != &host).unwrap_or(true) {
-            // 换 host：先放掉旧连接，再按新 host 重开。
+            // 换 host：先放掉旧通道，再按新 host 取。
             drop(conn.take());
             match probe::open_source(&host, log).await {
                 Ok(ch) => conn = Some((host.clone(), ch)),
                 Err(_) => return cur,
             }
         }
-        let ch = &mut conn.as_mut().unwrap().1;
-        let Ok(uri) = cur.parse::<http::Uri>() else {
-            return cur;
-        };
-        let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        let up = conn.as_ref().unwrap().1.clone();
         let req = match hyper::Request::builder()
             .method(http::Method::GET)
-            .uri(pq)
-            .header(http::header::HOST, &host)
+            .uri(&cur)
             .header(http::header::USER_AGENT, BROWSER_UA)
             .header(http::header::RANGE, "bytes=0-0")
             .body(crate::server::protocol::empty_body())
@@ -196,7 +189,7 @@ async fn resolve_final(url: &str, log: &LogFn) -> String {
             Ok(r) => r,
             Err(_) => return cur,
         };
-        let Ok(resp) = ch.send(req, HEAD_BUDGET).await else {
+        let Ok((resp, _ms)) = upstream::stream_on(&up, &req, &None, HEAD_BUDGET).await else {
             return cur;
         };
         if resp.status().is_redirection() {
@@ -324,34 +317,33 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     }
     mirrors.push(("直连".to_string(), direct_url));
 
-    // ① 工厂先建第一批连接（每源一条 h2：工厂主连接）。起步通道克隆它的发送
-    // 句柄即零等待开流，建连全部压在探路期并行备好——首字节一到即刻发车。
+    // ① 探路：每源向池子要一条通道（表内/表外统一入口），并行取——
+    // 探测流与起步通道都在同一条池通道上开流，首字节一到即刻发车。
     struct Built {
         label: String,
         dial_host: String,
         url: String,
         ip: String,
-        dial_ms: u64,
-        /// 工厂主连接（探测流与起步通道都在它上面开流）。
-        link: H2Link,
+        /// 池通道（探测与起步共用；连接本体归池子管）。
+        up: H2Upstream,
     }
-    // 各家并发建连：10 家里有几家超时时，不再串行叠加等待。
+    // 各家并发取通道：10 家里有几家超时时，不再串行叠加等待。
     let connects = futures_util::future::join_all(mirrors.iter().map(|(host, murl)| {
         let host = host.clone();
         let murl = murl.clone();
         let dial_host = host_of(&murl);
         let log = log.clone();
         async move {
-            let link = probe::open_source(&dial_host, &log).await;
-            (host, murl, dial_host, link)
+            let up = probe::open_source(&dial_host, &log).await;
+            (host, murl, dial_host, up)
         }
     }));
     let mut built: Vec<Built> = Vec::new();
-    for (host, murl, dial_host, link) in connects.await {
-        match link {
-            Ok(link) => {
+    for (host, murl, dial_host, up) in connects.await {
+        match up {
+            Ok(up) => {
                 let label = if host == "直连" {
-                    format!("直连 {}", link.ip)
+                    format!("直连 {}", up.ip)
                 } else {
                     host.clone()
                 };
@@ -359,9 +351,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     label,
                     dial_host,
                     url: murl,
-                    ip: link.ip.clone(),
-                    dial_ms: link.dial_ms,
-                    link,
+                    ip: up.ip.clone(),
+                    up,
                 });
             }
             Err(e) => (log)(&format!("[探路] {host} 建连失败: {e}")),
@@ -370,11 +361,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     if built.is_empty() {
         return Err("没有来源建连成功".to_string());
     }
-    // 探测流去抢首字节（克隆发送句柄）；主连接留在 built 里，探测结束原样进工厂。
-    let probe_chans: Vec<(u32, SendRequest<BoxBody>, String)> = built
+    // 探测流去抢首字节（池通道上开流）；探测完连接留在池子里继续服务。
+    let probe_chans: Vec<(u32, H2Upstream, String)> = built
         .iter()
         .enumerate()
-        .map(|(i, b)| (i as u32, b.link.tx.clone(), b.url.clone()))
+        .map(|(i, b)| (i as u32, b.up.clone(), b.url.clone()))
         .collect();
 
     // 并发探测：任一来源首帧先到，就用它的响应头拿总大小与首片；
@@ -417,7 +408,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         ledger.spans().len()
     ));
 
-    // ④ 建来源工厂字典，写入大字典 Registry（工厂持有探路期的主连接）。
+    // ④ 建来源工厂字典，写入大字典 Registry（连接本体归池子，工厂只管自己的流）。
     let factories: Vec<Factory> = built
         .into_iter()
         .enumerate()
@@ -426,9 +417,6 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             dial_host: b.dial_host,
             url: b.url,
             ip: b.ip,
-            dial_ms: b.dial_ms,
-            link: Some(b.link),
-            dialing: None,
             built_round: 0,
             ramp_ms: if i == first_src { probe_out.ttfb_ms } else { 0 },
             fail_count: 0,
@@ -456,9 +444,9 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     if let Some(n0) = reg.find(0).and_then(|a| a.lock().unwrap().head_bytes) {
         (log)(&format!("[下载器] 首片 {n0}B 已入账（不进速度采样）"));
     }
-    // 给每条有段的通道发首个 Range 请求（有工厂连接就克隆开流，没有才异步拨）。
+    // 给每条有段的通道发首个 Range 请求（有池通道就开流，没有才向池子要）。
     for arc in reg.all() {
-        pump_span(&arc, &mut reg, &ledger, &mut wakes, log);
+        pump_span(&arc, &ledger, &mut wakes, log);
     }
     set_status(|s| {
         s.stage = "下载中".to_string();
@@ -486,37 +474,20 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             Some(wake) = wakes.next() => {
                 match wake {
                     Wake::Conn(id, gen, src, result) => {
-                        // 清拨号旗：只认拨号者自己的结果（防误清后到者的在途拨号）。
-                        if src < reg.sources.len() && reg.sources[src].dialing == Some(id) {
-                            reg.sources[src].dialing = None;
-                        }
                         match result {
-                            Ok(link) => {
-                                if src >= reg.sources.len() {
-                                    drop(link);
-                                    continue;
-                                }
-                                // 连接进工厂（通道死了连接也是白赚的）；工厂已有活连接
-                                // 时丢弃多余（极少：拨号者死后他人补拨撞车）。
-                                if reg.sources[src].link.is_none() {
-                                    reg.sources[src].link = Some(link);
-                                } else {
-                                    drop(link);
-                                }
-                                // 通道活着且代次对：克隆发流。
-                                let alive = reg
+                            Ok(up) => {
+                                // 通道活着且代次对：挂池通道发流。
+                                if reg
                                     .find(id)
                                     .map(|a| a.lock().unwrap().gen == gen)
-                                    .unwrap_or(false);
-                                if alive {
+                                    .unwrap_or(false)
+                                {
                                     if let Some(arc) = reg.find(id) {
-                                        arc.lock().unwrap().conn = Some(
-                                            reg.sources[src].link.as_ref().unwrap().tx.clone(),
-                                        );
+                                        arc.lock().unwrap().conn = Some(up);
                                         send_span(&arc, &ledger, &mut wakes);
                                     }
                                 }
-                                // 同源其他无流通道补泵（有活连接的克隆即开流）。
+                                // 同源其他无流通道补泵（池内现成通道直取即用）。
                                 let to_pump: Vec<_> = reg
                                     .all()
                                     .into_iter()
@@ -526,7 +497,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                                     })
                                     .collect();
                                 for a in to_pump {
-                                    pump_span(&a, &mut reg, &ledger, &mut wakes, log);
+                                    pump_span(&a, &ledger, &mut wakes, log);
                                 }
                             }
                             Err(e) => {
@@ -535,7 +506,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                                     retry_span(&mut ledger, &mut reg, &arc, &mut wakes,
                                         id, &log);
                                 }
-                                // 同源其他无流通道补泵（拨号者可能已死，活着的得有人接着拨）。
+                                // 同源其他无流通道补泵（池子建造锁去重，等锁者骑现成的）。
                                 let to_pump: Vec<_> = reg
                                     .all()
                                     .into_iter()
@@ -545,22 +516,20 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                                     })
                                     .collect();
                                 for a in to_pump {
-                                    pump_span(&a, &mut reg, &ledger, &mut wakes, log);
+                                    pump_span(&a, &ledger, &mut wakes, log);
                                 }
                             }
                         }
                     }
                     Wake::Sent(id, gen, result) => {
                         if reg.find(id).map(|a| a.lock().unwrap().gen != gen).unwrap_or(true) {
-                            if let Ok((conn, _)) = result { let _ = conn; }
                             continue;
                         }
                         match result {
-                            Ok((conn, resp)) => {
+                            Ok(resp) => {
                                 let status = resp.status();
                                 if status != http::StatusCode::PARTIAL_CONTENT {
                                     let Some(arc) = reg.find(id) else {
-                                        let _ = conn;
                                         continue;
                                     };
                                     // 镜像同域跟跳：3xx 的 Location 是同 host/子域就改 URL 重发。
@@ -587,26 +556,26 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                                         }).is_some()
                                     } else { false };
                                     if jumped {
-                                        arc.lock().unwrap().conn = Some(conn);
                                         send_span(&arc, &ledger, &mut wakes);
                                     } else {
                                         fail_span(&mut ledger, &mut reg, id,
                                             &format!("期望 206 实得 {status}"), &log);
-                                        let _ = conn;
                                     }
                                 } else if let Some(arc) = reg.find(id) {
-                                    arc.lock().unwrap().conn = Some(conn);
                                     arc.lock().unwrap().body = Some(resp.into_body());
                                     register_frame(&arc, &mut wakes);
                                 }
                             }
                             Err(_e) => {
                                 if let Some(arc) = reg.find(id) {
-                                    // 开流失败可能意味着连接已死：连工厂活连接一并清
-                                    // （活流不受影响；真死了下轮 pump 自然重拨）。
-                                    let src = arc.lock().unwrap().src;
-                                    if src < reg.sources.len() {
-                                        reg.sources[src].link = None;
+                                    // 开流失败可能意味着通道已死：句柄弃用 + 上报池子摘通道；
+                                    // 下轮 pump 重新向池子要（真死了会重拨）。
+                                    let (up, dial_host) = {
+                                        let mut g = arc.lock().unwrap();
+                                        (g.conn.take(), g.dial_host.clone())
+                                    };
+                                    if let Some(up) = &up {
+                                        crate::pool::report_failure_by_name(up, &dial_host);
                                     }
                                     retry_span(&mut ledger, &mut reg, &arc, &mut wakes,
                                         id, &log);
@@ -719,7 +688,7 @@ fn reclaim_silent(ledger: &mut Ledger, reg: &mut Registry, log: &LogFn) {
         }
         let Some(given) = g.given_at else { continue };
         let src = g.src;
-        let grace_ms = ((reg.sources[src].dial_ms + reg.sources[src].ramp_ms) * 2).max(2000);
+        let grace_ms = (reg.sources[src].ramp_ms * 2).max(2000);
         if given.elapsed().as_millis() as u64 <= grace_ms {
             continue;
         }
@@ -797,8 +766,8 @@ fn expand(
         if rate <= 0.0 || ledger.holder_span(id).is_none() {
             continue;
         }
-        let dial = if reg.sources[src].link.is_some() { 0 } else { reg.sources[src].dial_ms };
-        let floor = schedule::expand_min_remain(dial, reg.sources[src].ramp_ms, rate);
+        // 池通道上开流零拨号成本：地板只含爬坡项。
+        let floor = schedule::expand_min_remain(0, reg.sources[src].ramp_ms, rate);
         min_accept = Some(min_accept.map_or(floor, |m: u64| m.min(floor)));
     }
     let Some(min_accept) = min_accept else { return };
@@ -900,8 +869,8 @@ fn dispatch_tail(
             }
             (n > 0).then(|| {
                 let est = sum / n as f64 / (1 + s.built_round) as f64;
-                let dial = if s.link.is_some() { 0 } else { s.dial_ms };
-                (si, est, s.ramp_ms, dial)
+                // 池通道上开流零拨号成本。
+                (si, est, s.ramp_ms, 0)
             })
         })
         .collect();
@@ -909,7 +878,7 @@ fn dispatch_tail(
         Some(Assignee::Chan(id)) if ledger.assign(start, id) => {
             start_span(ledger, reg, id, start);
             if let Some(arc) = reg.find(id) {
-                pump_span(&arc, reg, ledger, wakes, log);
+                pump_span(&arc, ledger, wakes, log);
             }
             true
         }
@@ -919,7 +888,7 @@ fn dispatch_tail(
             if ledger.assign(start, id) {
                 start_span(ledger, reg, id, start);
                 if let Some(arc) = reg.find(id) {
-                    pump_span(&arc, reg, ledger, wakes, log);
+                    pump_span(&arc, ledger, wakes, log);
                 }
                 true
             } else {
@@ -991,12 +960,11 @@ fn sample_all(reg: &Registry, ledger: &mut Ledger, log: &LogFn) {
             }
             g.zero_streak = new_streak;
             if first_stall {
-                // 零速冻结：余量交回账本，文件句柄与连接一并弃
-                // （半截响应的连接 hyper 复用不了，留着只会白重连一次）。
+                // 零速冻结：余量交回账本，文件句柄与流体一并弃。
+                // 池通道不动（连接健康，死的只是这条流；RST 上游自收）。
                 let tail = ledger.shrink(id, cursor);
                 g.file = None;
                 g.body = None;
-                g.conn = None;
                 let label = g.label.clone();
                 drop(g);
                 ledger.complete_span(id);

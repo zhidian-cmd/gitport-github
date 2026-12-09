@@ -244,7 +244,7 @@ sequenceDiagram
 3. **调度纯函数**（download/schedule.rs）：`plan_cuts`（min_ect+0.8 切尾）、`plan_dispatch`（三方派发）、`deal_spans`（起步均分）、`expand_min_remain`（扩容地板）不碰网不碰盘，全部单测钉死。
 4. **三套停滞回收**，各管一段：**涓流**（有速度但极慢）→ min_ect 切尾削到极小份，尾交快通道；**吐过后卡死**（整拍 0 字节）→ 零速冻结，段交回、流句柄弃用；**从头沉默**（首字节迟迟不来）→ 静默回收，弃段+记失败，反复沉默的源自动封印。
 
-通道层是 h2 流模型（robot/h2_channel.rs）：每源**一条 h2 连接**挂工厂（H2Link，Drop 断连接），通道=连接上的流（发送句柄克隆，开流零成本）；发送错误连接可疑才整条清掉重拨，活流不受影响。固定 h2：ALPN 吃上下文默认（h2 优先）不单独压，协商结果非 h2（含空）即该源出局；窗口流/连接两级顶格 2^31−1（同池子）。Range 请求用绝对 URI（h2 的 :authority 从 URI 取）。
+通道层归池子：下载器的通道=池通道上的流——探路期 `pool::channel_for` 取通道（表内走竞速/串发，表外镜像走 `get_or_build_by_name`：memo 记忆直拨 + DoH 现取，真 SNI + 固定 h2），发请求走 `upstream::stream_on`（返回 `Response<BoxBody>`，底下是裸 h2 栈还是 hyper 对下载器不可见）。流错误上报池子摘通道，下轮重取（真死会重拨）；零速冻结只弃流不弃通道（连接健康）。Range 请求用绝对 URI（h2 的 :authority 从 URI 取）。memo 运行记忆（表外域名 → 候选 IP）落 routes.json `memo` 段，host 为键一行一 host。
 
 派发是三方竞价，尾巴给谁由 ect（期望完成时间）决定：
 
