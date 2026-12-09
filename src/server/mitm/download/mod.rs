@@ -347,15 +347,20 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     // 新任务计数清零（上一任务的残留在此清掉，首片落盘后再写入真值）。
     TOTAL_DONE.store(0, Ordering::Relaxed);
     // 独立显示采样：任务诞生的第一毫秒即启动——探测期如实显示 0（状态行"探测
-    // 大小"在说这件事），首字节落地速度立即爬升。100ms 一拍，速度 = 全程平均
-    // （已落盘÷经过秒数，含探测耗时）；进度在总大小已知后才开始算。
+    // 大小"在说这件事），首字节落地速度立即爬升。100ms 一拍，速度 = 相邻两拍
+    // 差值 ÷ 实际经过时间，与首包胜出同口径，不再被开头探测等待摊薄。
     // 跟调度 tick 解耦；run() 任何 return 随 Drop 掐掉。
     let _ui = UiSampler(tokio::spawn(async move {
-        let t0 = Instant::now();
+        let mut prev = TOTAL_DONE.load(Ordering::Relaxed);
+        let mut at = Instant::now();
         loop {
             tokio::time::sleep(UI_TICK).await;
+            let now_at = Instant::now();
+            let elapsed = now_at.duration_since(at).as_secs_f64();
             let now = TOTAL_DONE.load(Ordering::Relaxed);
-            let speed = (now as f64 / t0.elapsed().as_secs_f64().max(0.25)) as u64;
+            let speed = (now.saturating_sub(prev) as f64 / elapsed.max(0.001)) as u64;
+            prev = now;
+            at = now_at;
             set_status(|s| {
                 s.speed = speed;
                 s.done = now;
