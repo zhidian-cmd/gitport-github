@@ -27,6 +27,8 @@ struct SettingsState {
     download_path: Mutex<String>,
     /// 浏览器下载转交后是否弹出进度页（关=静默，文件照落保存目录）。
     download_popup: std::sync::atomic::AtomicBool,
+    /// 镜像站 DNS 记忆：主机 → IP 列表（拨号直用，失败就地淘汰）。
+    dns_memo: Mutex<HashMap<String, Vec<String>>>,
     win_rect: Mutex<[i32; 4]>,
     proxy_backup: Mutex<String>,
     // 最后写入的 PAC URL，用于区分自身残留。
@@ -94,6 +96,7 @@ fn state() -> &'static SettingsState {
         download_threads: std::sync::atomic::AtomicU32::new(0),
         download_path: Mutex::new(String::new()),
         download_popup: std::sync::atomic::AtomicBool::new(true),
+        dns_memo: Mutex::new(HashMap::new()),
         win_rect: Mutex::new([0; 4]),
         proxy_backup: Mutex::new(String::new()),
         last_pac: Mutex::new(String::new()),
@@ -162,6 +165,60 @@ pub fn download_popup() -> bool {
 
 pub fn set_download_popup(on: bool) -> Result<(), String> {
     set_flag(&state().download_popup, on)
+}
+
+/// 镜像站 DNS 记忆：主机 → IP 列表（无记忆返回空）。
+pub fn dns_memo_ips(host: &str) -> Vec<String> {
+    crate::util::lock(&state().dns_memo)
+        .get(host)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// 写入/更新一个镜像站的记忆 IP（无变化不写盘；写盘失败回滚内存）。
+pub fn set_dns_memo_ips(host: &str, ips: Vec<String>) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut map = crate::util::lock(&state().dns_memo);
+    let prev = map.insert(host.to_string(), ips.clone());
+    if prev.as_ref() == Some(&ips) {
+        return Ok(());
+    }
+    drop(map);
+    if let Err(e) = save_locked() {
+        let mut map = crate::util::lock(&state().dns_memo);
+        match prev {
+            Some(p) => map.insert(host.to_string(), p),
+            None => map.remove(host),
+        };
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 从记忆里淘汰一个拨号失败的 IP；列表剔空则整条移除。无变化不写盘。
+pub fn dns_memo_evict_ip(host: &str, ip: &str) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut map = crate::util::lock(&state().dns_memo);
+    let Some(list) = map.get_mut(host) else {
+        return Ok(());
+    };
+    let before = list.len();
+    list.retain(|x| x != ip);
+    if list.len() == before {
+        return Ok(());
+    }
+    let snapshot = list.clone();
+    if snapshot.is_empty() {
+        map.remove(host);
+    }
+    drop(map);
+    if let Err(e) = save_locked() {
+        if !snapshot.is_empty() {
+            crate::util::lock(&state().dns_memo).insert(host.to_string(), snapshot);
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// 线程数写入（0=自动），settings.json 持久化。
@@ -671,6 +728,9 @@ struct SettingsFile {
     /// 浏览器下载转交后是否弹出进度页（camelCase 落盘为 downloadPopup）。
     #[serde(deserialize_with = "lenient")]
     download_popup: bool,
+    /// 镜像站 DNS 记忆（camelCase 落盘为 dnsMemo）。
+    #[serde(deserialize_with = "lenient")]
+    dns_memo: HashMap<String, Vec<String>>,
     #[serde(deserialize_with = "lenient")]
     proxy_backup: String,
     /// git 代理原值备份（http\u{1}https 两段），恢复后清空。
@@ -788,6 +848,7 @@ fn apply(v: SettingsFile) {
     state()
         .download_popup
         .store(v.download_popup, std::sync::atomic::Ordering::Relaxed);
+    *crate::util::lock(&state().dns_memo) = v.dns_memo;
     *crate::util::lock(&state().worker_mirrors) = v.worker_mirrors;
 }
 
@@ -817,6 +878,7 @@ fn save_locked() -> Result<(), String> {
         download_threads: s.download_threads.load(std::sync::atomic::Ordering::Relaxed),
         download_path: crate::util::lock(&s.download_path).clone(),
         download_popup: s.download_popup.load(std::sync::atomic::Ordering::Relaxed),
+        dns_memo: crate::util::lock(&s.dns_memo).clone(),
         proxy_backup: crate::util::lock(&s.proxy_backup).clone(),
         git_proxy_backup: crate::util::lock(&s.git_proxy_backup).clone(),
         last_pac: crate::util::lock(&s.last_pac).clone(),

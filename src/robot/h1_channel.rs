@@ -147,9 +147,12 @@ pub async fn open_at(ip: &str, log: &LogFn) -> Result<H1Channel, String> {
     })
 }
 
-/// 表外域名：系统 DNS 解析后真名建通道（需 SNI，CF 多租户靠它选站点）。
+/// 表外域名：镜像站走 DNS 记忆直拨（并发取最快），其余四路解析现拨。
 pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H1Channel, String> {
-    // 先查缓存：TTL 内同一 host 不再问系统 DNS（补拨/扩容建连不再刷屏询问）。
+    if worker_mirror_host(host) {
+        return open_mirror(host, log).await;
+    }
+    // 非镜像：四路并发解析（系统 DNS + 三家 DoH），5 分钟内存缓存，串行拨。
     let cached = match dns_cache().lock().unwrap().get(host) {
         Some((at, addrs)) if at.elapsed() < DNS_TTL => Some(addrs.clone()),
         _ => None,
@@ -157,11 +160,9 @@ pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H1Channel, String> 
     let addrs = match cached {
         Some(a) => a,
         None => {
-            let a = hands::resolve(host, 443)
-                .await
-                .map_err(|e| format!("{host} 系统 DNS 解析失败: {e}"))?;
+            let a = hands::resolve_quad(host, 443).await;
             if a.is_empty() {
-                return Err(format!("{host} 系统 DNS 解析为空"));
+                return Err(format!("{host} 系统 DNS 与 DoH 均未给出可用地址"));
             }
             dns_cache()
                 .lock()
@@ -171,18 +172,18 @@ pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H1Channel, String> 
         }
     };
     let t0 = Instant::now();
-    let mut ssl = hands::client_ssl().map_err(|e| format!("TLS 上下文失败: {e}"))?;
+    let mut ssl = hands::client_ssl().map_err(|e| format!("{host} TLS 上下文失败: {e}"))?;
     ssl.set_hostname(host)
-        .map_err(|e| format!("SNI 设置失败: {e}"))?;
+        .map_err(|e| format!("{host} SNI 设置失败: {e}"))?;
     ssl.set_alpn_protos(b"\x08http/1.1")
-        .map_err(|e| format!("ALPN 配置失败: {e}"))?;
+        .map_err(|e| format!("{host} ALPN 配置失败: {e}"))?;
     let tcp = tokio::time::timeout(
         Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
         TcpStream::connect(&addrs[..]),
     )
     .await
-    .map_err(|_| format!("{host} 系统 DNS 拨号超时"))?
-    .map_err(|e| format!("{host} 系统 DNS 连接失败: {e}"))?;
+    .map_err(|_| format!("{host} 候选地址拨号超时"))?
+    .map_err(|e| format!("{host} 候选地址连接失败: {e}"))?;
     let _ = tcp.set_nodelay(true);
     // 记真实连上的 IP（不是域名），补拨/日志都用它。
     let peer_ip = tcp
@@ -191,11 +192,11 @@ pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H1Channel, String> 
         .unwrap_or_else(|_| host.to_string());
     let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
         .await
-        .map_err(|e| format!("{host} 系统 DNS 拨号: {e}"))?;
+        .map_err(|e| format!("{host} 拨号: {e}"))?;
     let dial_ms = t0.elapsed().as_millis() as u64;
     let (inner, mut driver) = tokio::time::timeout(
         Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
-        hyper::client::conn::http1::handshake(TokioIo::new(hands::Dialed::Tls(tls))),
+        hyper::client::conn::http1::handshake(TokioIo::new(tls)),
     )
     .await
     .map_err(|_| format!("{host} h1.1 握手超时"))?
@@ -209,12 +210,143 @@ pub async fn open_by_name(host: &str, log: &LogFn) -> Result<H1Channel, String> 
         }
         drop(driver);
     });
-    (log)(&format!("[h1通道] {host} 走系统 DNS 建连 {dial_ms}ms ({peer_ip})"));
+    (log)(&format!("[h1通道] {host} 建连 {dial_ms}ms ({peer_ip})"));
     Ok(H1Channel {
         ip: peer_ip,
         dial_ms,
         inner,
         close,
+    })
+}
+
+/// 镜像站：settings 记忆直拨（并发取最快），失败剔除+四路刷新，再不行报错。
+async fn open_mirror(host: &str, log: &LogFn) -> Result<H1Channel, String> {
+    let memo = crate::settings::dns_memo_ips(host);
+    if !memo.is_empty() {
+        match dial_race(host, &memo, log.clone()).await {
+            Ok(ch) => return Ok(ch),
+            Err(failed) => {
+                (log)(&format!(
+                    "[下载器] {host} 记忆 IP 拨号失败 {failed:?}，剔除后刷新"
+                ));
+                for ip in &failed {
+                    let _ = crate::settings::dns_memo_evict_ip(host, ip);
+                }
+            }
+        }
+    }
+    // 四路并发解析（系统 DNS + 三家 DoH）→ 记忆落盘（封顶 8 个）→ 再拨。
+    let ips: Vec<String> = hands::resolve_quad_str(host).await.into_iter().take(8).collect();
+    if ips.is_empty() {
+        return Err(format!("{host} 系统 DNS 与 DoH 均未给出可用地址"));
+    }
+    let _ = crate::settings::set_dns_memo_ips(host, ips.clone());
+    (log)(&format!("[下载器] {host} 解析记忆落盘 {} 个 IP", ips.len()));
+    dial_race(host, &ips, log.clone())
+        .await
+        .map_err(|_| format!("{host} 全部候选 IP 拨号均失败"))
+}
+
+/// 并发拨一组 IP（SNI=host，证书校验同现状），最快成功胜；失败 IP 收集返回。
+async fn dial_race(
+    host: &str,
+    ips: &[String],
+    log: LogFn,
+) -> Result<H1Channel, Vec<String>> {
+    use futures_util::future::select_all;
+    let mut futs: Vec<_> = ips
+        .iter()
+        .map(|ip| {
+            let ip = ip.clone();
+            let host = host.to_string();
+            let log = log.clone();
+            Box::pin(async move { let r = dial_addr(&host, &ip, &log).await; (ip, r) })
+        })
+        .collect();
+    let mut failed: Vec<String> = Vec::new();
+    loop {
+        let ((ip, res), _idx, rest) = select_all(futs).await;
+        match res {
+            Ok(ch) => return Ok(ch),
+            Err(e) => {
+                (log)(&format!("[h1通道] {host} 候选 {ip} 拨号失败: {e}"));
+                failed.push(ip);
+                futs = rest;
+                if futs.is_empty() {
+                    return Err(failed);
+                }
+            }
+        }
+    }
+}
+
+/// 单 IP 建连：TCP → TLS(SNI=host，证书校验) → h1 握手 → H1Channel。
+async fn dial_addr(host: &str, ip: &str, log: &LogFn) -> Result<H1Channel, String> {
+    let t0 = Instant::now();
+    let mut ssl = hands::client_ssl().map_err(|e| format!("{ip} TLS 上下文失败: {e}"))?;
+    ssl.set_hostname(host)
+        .map_err(|e| format!("{ip} SNI 设置失败: {e}"))?;
+    ssl.set_alpn_protos(b"\x08http/1.1")
+        .map_err(|e| format!("{ip} ALPN 配置失败: {e}"))?;
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
+        TcpStream::connect((ip, 443)),
+    )
+    .await
+    .map_err(|_| format!("{ip} TCP 拨号超时"))?
+    .map_err(|e| format!("{ip} TCP 连接失败: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    let tls = hands::tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
+        .await
+        .map_err(|e| format!("{ip} TLS 握手: {e}"))?;
+    let dial_ms = t0.elapsed().as_millis() as u64;
+    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
+    if !proto.is_empty() && proto != b"http/1.1" {
+        return Err(format!(
+            "{ip} 协商出非 h1 协议: {:?}",
+            String::from_utf8_lossy(proto)
+        ));
+    }
+    let (inner, mut driver) = tokio::time::timeout(
+        Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
+        hyper::client::conn::http1::handshake(TokioIo::new(tls)),
+    )
+    .await
+    .map_err(|_| format!("{ip} h1.1 握手超时"))?
+    .map_err(|e| format!("{ip} h1.1 握手失败: {e}"))?;
+    let close = Arc::new(tokio::sync::Notify::new());
+    let close2 = close.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = close2.notified() => {}
+            _ = &mut driver => {}
+        }
+        drop(driver);
+    });
+    (log)(&format!("[h1通道] {host} 建连 {dial_ms}ms ({ip})"));
+    Ok(H1Channel {
+        ip: ip.to_string(),
+        dial_ms,
+        inner,
+        close,
+    })
+}
+
+/// 是否镜像注册表内启用中的主机（DNS 记忆只落这些）。
+fn worker_mirror_host(host: &str) -> bool {
+    crate::settings::worker_mirrors().iter().any(|w| {
+        w.on
+            && !w.invalid && {
+                let h = w
+                    .url
+                    .split_once("://")
+                    .map(|(_, r)| r)
+                    .unwrap_or(&w.url)
+                    .split('/')
+                    .next()
+                    .unwrap_or("");
+                h.eq_ignore_ascii_case(host)
+            }
     })
 }
 

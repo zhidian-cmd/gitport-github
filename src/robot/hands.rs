@@ -262,6 +262,133 @@ pub(crate) async fn resolve(host: &str, port: u16) -> std::io::Result<Vec<std::n
     }
 }
 
+// ---- DoH（DNS over HTTPS，JSON API）----
+// 表外域名解析不再单吊系统 DNS：并发问系统 DNS + 三家 DoH，去重合并。
+// JSON API（application/dns-json）免二进制协议，serde_json 直接解析，零新依赖。
+
+/// (直连 IP, SNI/Host, 查询路径)——直连 IP 免 DNS；SNI 用各家真域名。
+const DOH_PROVIDERS: &[(&str, &str, &str)] = &[
+    ("223.5.5.5", "dns.alidns.com", "/resolve"),
+    ("119.29.29.29", "dot.dnspod.cn", "/dns-query"),
+    ("1.1.1.1", "cloudflare-dns.com", "/resolve"),
+];
+
+/// DoH 查询/收体预算。
+const DOH_BUDGET: Duration = Duration::from_millis(2500);
+
+/// DoH JSON 单源查询：A 记录（type 1）→ IPv4 列表。
+async fn doh_json(
+    ip: &str,
+    sni: &str,
+    path: &str,
+    name: &str,
+) -> Result<Vec<std::net::IpAddr>, String> {
+    use http_body_util::BodyExt;
+    let mut ssl = client_ssl().map_err(|e| format!("DoH {ip} TLS 上下文失败: {e}"))?;
+    ssl.set_hostname(sni)
+        .map_err(|e| format!("DoH {ip} SNI 失败: {e}"))?;
+    let tcp = tokio::time::timeout(
+        Duration::from_millis(crate::config::TCP_CONNECT_TIMEOUT_MS),
+        TcpStream::connect((ip, 443)),
+    )
+    .await
+    .map_err(|_| format!("DoH {ip} 连接超时"))?
+    .map_err(|e| format!("DoH {ip} 连接失败: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
+        .await
+        .map_err(|e| format!("DoH {ip} TLS 握手: {e}"))?;
+    let req = hyper::Request::builder()
+        .method(http::Method::GET)
+        .uri(format!("{path}?name={name}&type=1"))
+        .header("host", sni)
+        .header("accept", "application/dns-json")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .map_err(|e| format!("DoH {ip} 请求构造失败: {e}"))?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
+        .await
+        .map_err(|e| format!("DoH {ip} h1 握手失败: {e}"))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let resp = tokio::time::timeout(DOH_BUDGET, sender.send_request(req))
+        .await
+        .map_err(|_| format!("DoH {ip} 应答超时"))?
+        .map_err(|e| format!("DoH {ip} 请求失败: {e}"))?;
+    let body = tokio::time::timeout(DOH_BUDGET, resp.into_body().collect())
+        .await
+        .map_err(|_| format!("DoH {ip} 收体超时"))?
+        .map_err(|e| format!("DoH {ip} 收体失败: {e}"))?
+        .to_bytes();
+    parse_doh_json(&body)
+}
+
+/// 解析 DoH JSON 应答：Answer[] 里取 type==1（A 记录）。
+fn parse_doh_json(body: &[u8]) -> Result<Vec<std::net::IpAddr>, String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("DoH 应答非 JSON: {e}"))?;
+    let mut out = Vec::new();
+    if let Some(list) = v.get("Answer").and_then(|a| a.as_array()) {
+        for a in list {
+            if a.get("type").and_then(|t| t.as_i64()) == Some(1) {
+                if let Some(s) = a.get("data").and_then(|d| d.as_str()) {
+                    if let Ok(ip) = s.parse::<std::net::IpAddr>() {
+                        out.push(ip);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 多源合并：bogon 过滤 + 按 IP 去重（顺序=来源先后）。
+fn merge_addrs(sources: Vec<Vec<std::net::IpAddr>>) -> Vec<std::net::IpAddr> {
+    let mut out: Vec<std::net::IpAddr> = Vec::new();
+    for src in sources {
+        for ip in src {
+            if bogon_addr(ip) || out.contains(&ip) {
+                continue;
+            }
+            out.push(ip);
+        }
+    }
+    out
+}
+
+/// 四路并发解析（系统 DNS + 三家 DoH）：去重合并为 SocketAddr 列表。
+pub(crate) async fn resolve_quad(host: &str, port: u16) -> Vec<std::net::SocketAddr> {
+    use futures_util::future::join_all;
+    let mut futs: Vec<
+        std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<std::net::IpAddr>, String>> + Send>,
+        >,
+    > = vec![Box::pin(async move {
+        resolve(host, port)
+            .await
+            .map_err(|e| format!("系统 DNS: {e}"))
+            .map(|list| list.into_iter().map(|a| a.ip()).collect())
+    })];
+    for &(ip, sni, path) in DOH_PROVIDERS {
+        futs.push(Box::pin(async move { doh_json(ip, sni, path, host).await }));
+    }
+    let results = join_all(futs).await;
+    let merged = merge_addrs(results.into_iter().filter_map(|r| r.ok()).collect());
+    merged
+        .into_iter()
+        .map(|ip| std::net::SocketAddr::new(ip, port as u16))
+        .collect()
+}
+
+/// 同 resolve_quad，返回字符串 IP（镜像记忆落盘用）。
+pub(crate) async fn resolve_quad_str(host: &str) -> Vec<String> {
+    resolve_quad(host, 443)
+        .await
+        .into_iter()
+        .map(|a| a.ip().to_string())
+        .collect()
+}
+
 /// 拨号端口：生产恒 443；测试可覆盖。
 #[cfg(not(test))]
 fn dial_port() -> u16 {
