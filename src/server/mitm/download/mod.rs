@@ -477,6 +477,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut no_progress_rounds = 0u32;
     let mut last_done = 0u64;
+    // 修正只跑一次：起跑闸门过线后的第一拍执行，之后不再反复切（反复切是碎段循环的源头）。
+    let mut rebalanced = false;
     loop {
         tokio::select! {
             Some(wake) = wakes.next() => {
@@ -602,7 +604,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                         ));
                     }
                 }
-                // 起跑闸门：爬坡期的速度是慢启动假象，不修；过线后每拍永久修正。
+                // 起跑闸门：爬坡期的速度是慢启动假象，不修；过线后修正跑一次即收工。
                 // 上限 3s：拖过 3s 还没首字节的按僵尸论处，静默回收会收走它。
                 let max_ttfb = reg
                     .all()
@@ -611,9 +613,10 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     .max()
                     .unwrap_or(0);
                 let gate_ms = 1500u64 + max_ttfb.min(3000);
-                if t0_run.elapsed().as_millis() as u64 >= gate_ms {
-                    // 规则① 修正：切尾（账本缩段即全部，不碰文件）。
+                if !rebalanced && t0_run.elapsed().as_millis() as u64 >= gate_ms {
+                    // 规则① 修正：切尾（账本缩段即全部，不碰文件）——整个任务只修这一次。
                     rebalance(&mut ledger, &mut reg, &mut wakes, max_chans, log);
+                    rebalanced = true;
                 }
                 // 规则② 扩容：循环切最臃肿补满 K；不受闸门限制（等样本本来就是它的前置）。
                 expand(&mut ledger, &mut reg, &mut wakes, max_chans, log);
