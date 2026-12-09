@@ -159,6 +159,8 @@ pub(crate) fn on_frame(
                     g.ever_out = true;
                     // 首帧实测回写源级爬坡：切尾/扩容/派发的爬坡项从此是真实值。
                     reg.sources[g.src].ramp_ms = t;
+                    // 有进展即清零：恢复"连续失败才封印"的本意，源吐了字节就恢复参选资格。
+                    reg.sources[g.src].fail_count = 0;
                 }
             }
             drop(g);
