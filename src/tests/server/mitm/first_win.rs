@@ -51,6 +51,14 @@ fn total_from_content_length() {
         .unwrap();
     assert_eq!(total_of(&resp), 57408);
 
+    let partial = hyper::Response::builder()
+        .status(206)
+        .header("content-range", "bytes 0-57407/57408")
+        .header("content-length", "57408")
+        .body(())
+        .unwrap();
+    assert_eq!(total_of(&partial), 57408);
+
     let chunked = hyper::Response::builder().status(200).body(()).unwrap();
     assert_eq!(total_of(&chunked), 0);
 }

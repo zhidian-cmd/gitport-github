@@ -40,8 +40,21 @@ fn has_token(url: &str) -> bool {
     })
 }
 
-/// 从响应头读总长；分块传输没有这个头，读不到就返回 0（进度只显示字节数）。
+/// 请求带一个超大固定 Range（end 远超任何文件大小）：各家要么回 200+Content-Length、
+/// 要么回 206+Content-Range，响应头都带总长，体照常给整文件。一个请求同时拿总长和体。
+const RANGE_END: u64 = 1_000_000_000;
+
+/// 从响应头读总长：206 看 Content-Range 的 `/总长`，200 看 Content-Length；都没有返回 0。
 fn total_of<B>(resp: &hyper::Response<B>) -> u64 {
+    if let Some(cr) = resp
+        .headers()
+        .get(http::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(total) = cr.rsplit('/').next().and_then(|s| s.parse::<u64>().ok()) {
+            return total;
+        }
+    }
     resp.headers()
         .get(http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -76,6 +89,7 @@ async fn race(chans: Vec<(usize, H2Upstream, String)>, log: &LogFn) -> Result<Fi
                 .method(http::Method::GET)
                 .uri(&url)
                 .header(http::header::USER_AGENT, BROWSER_UA)
+                .header(http::header::RANGE, format!("bytes=0-{RANGE_END}"))
                 .body(crate::server::protocol::empty_body())
             {
                 Ok(r) => r,
