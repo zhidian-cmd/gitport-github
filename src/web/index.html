@@ -121,8 +121,7 @@
             <input id="dlPath" class="text-input dl-dir" type="text" autocomplete="off" spellcheck="false" placeholder="D:\下载" />
             <button class="btn" id="dlPick" type="button">选择</button>
             <label for="dlThreads" class="dl-label">线程</label>
-            <input id="dlThreads" class="text-input dl-threads" type="number" min="1" max="32"
-                   placeholder="自动" title="并发通道上限，留空 = 自动，最大 32" />
+            <select id="dlThreads" class="text-input dl-threads" title="并发通道上限，最大 32"></select>
           </div>
           <div class="dl-start-row">
             <button class="btn primary" id="dlStart">开始下载</button>

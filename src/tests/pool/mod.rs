@@ -28,23 +28,6 @@ fn target_ips(host: &str) -> Vec<String> {
 }
 
 #[test]
-fn breakers_open_set_clear_by_host() {
-    // Breaker 行为由 SERIAL_COOL 覆盖验证。
-    let raw = "raw.githubusercontent.com";
-    let camo = "camo.githubusercontent.com";
-    assert!(!crate::robot::SERIAL_COOL.open(raw));
-    crate::robot::SERIAL_COOL.set(raw);
-    assert!(crate::robot::SERIAL_COOL.open(raw));
-    assert!(
-        !crate::robot::SERIAL_COOL.open(camo),
-        "冷却按 host 记账，不得串到同池其他域"
-    );
-    crate::robot::SERIAL_COOL.clear(raw);
-    assert!(!crate::robot::SERIAL_COOL.open(raw));
-}
-
-
-#[test]
 fn bad_route_row_does_not_wipe_table() {
     // 单条写坏只丢那一条，其余节点原样保留；原文件先备份。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -523,10 +506,6 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         crate::robot::hands::cursor_of("github.com").as_deref(),
         Some("127.0.0.2"),
         "成功必须驻留记号(下次从它起步)"
-    );
-    assert!(
-        crate::robot::hands::dial_cooling("127.0.0.1"),
-        "TCP 层失败应进死亡退避表"
     );
 
     // 第二次：从驻留记号起步，直接拿 127.0.0.2（不再先撞被拒的那条）。

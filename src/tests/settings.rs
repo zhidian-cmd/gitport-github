@@ -8,6 +8,33 @@ fn normalize_dir_collapses_separators() {
     assert_eq!(normalize_dir("  "), "");
 }
 
+/// 事故回归：旧档（downloadThreads:32 + 含手加镜像）parse 往返不得丢线程数与镜像。
+#[test]
+fn parse_keeps_download_threads_and_mirrors() {
+    let raw = r#"{
+  "closeToTray": true,
+  "mitm": true,
+  "winRect": [523, 388, 1784, 1271],
+  "githubPAC": true,
+  "downloadThreads": 32,
+  "downloadPath": "D:\\下载\\Programs",
+  "downloadPopup": true,
+  "downloadDoneHideWindow": true,
+  "proxyBackup": "",
+  "gitProxyBackup": "",
+  "lastPac": "http://127.0.0.1:7811/proxy.pac",
+  "lastIp": {"github.com": "20.205.243.166"},
+  "workerMirrors": [
+    {"url": "https://gh-proxy.org", "on": true, "template": "", "invalid": false},
+    {"url": "https://github.187920.xyz", "on": false, "template": "{mirror}/{url}", "invalid": false}
+  ]
+}"#;
+    let f = parse(raw);
+    assert_eq!(f.download_threads, 32, "线程数不得在解析中丢失");
+    assert_eq!(f.worker_mirrors.len(), 2, "镜像条目不得丢失");
+    assert!(f.worker_mirrors.iter().any(|m| m.url.contains("187920")));
+}
+
 /// 备份判定：别家同形态 PAC 要备份，last_pac 与正要写的不算。
 #[test]
 fn should_backup_foreign_pac_shapes() {

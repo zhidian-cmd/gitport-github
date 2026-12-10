@@ -240,6 +240,15 @@ pub fn route_for(host: &str) -> Option<Hit> {
 
 /// 查询管线：host → 邻接节点展开 IP → 滤黑边 → 去重；None = 不在表，Some(空) = 全黑。
 pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
+    dial_targets_inner(host, true)
+}
+
+/// 垫底候选：不滤黑边（421/风控冷却正常路径绕开，候选被滤空时兜底全试一遍）。
+pub fn dial_targets_all(host: &str) -> Option<Vec<NodeIp>> {
+    dial_targets_inner(host, false)
+}
+
+fn dial_targets_inner(host: &str, filter_cooling: bool) -> Option<Vec<NodeIp>> {
     let topo = lock(&TABLE).as_ref()?.clone();
     let row_idx = route_for(host)?.idx;
     let key = &topo.rows[row_idx].key;
@@ -248,7 +257,7 @@ pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
     for &ni in topo.host_index.get(key).into_iter().flatten() {
         let node = &topo.nodes[ni];
         let ip = &node.ip;
-        if !seen.insert(ip.as_str()) || edges::is_bad(ip, key) {
+        if !seen.insert(ip.as_str()) || (filter_cooling && edges::is_bad(ip, key)) {
             continue;
         }
         out.push(NodeIp {

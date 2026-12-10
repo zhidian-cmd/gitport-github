@@ -278,6 +278,17 @@ $('dlStart').onclick = async () => {
 /* URL 框悬停 ×：一键清空并聚焦，方便贴下一条。 */
 $('dlUrlClear').onclick = () => { $('dlUrl').value = ''; $('dlUrl').focus(); };
 
+/* 线程数下拉（8/16/32，禁手输）：选中即保存；旧档缺值或不在档位上落成 16。 */
+{
+  const sel = $('dlThreads');
+  for (const v of [8, 16, 32]) sel.add(new Option(String(v), String(v)));
+  sel.onchange = async () => {
+    const threads = parseInt(sel.value, 10) || 16;
+    try { await postJSON('/api/settings/downloadThreads', {threads}); }
+    catch (e) { toast('线程数保存失败: ' + e); }
+  };
+}
+
 async function toggleMitm(on) {
   const r = await postJSON('/api/mitm', {on});
   if (!r.ok) alert('操作失败: ' + (r.error || ''));
@@ -300,7 +311,16 @@ function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
   // 下载区回填上次的保存目录与线程数。
   if ($('dlPath') && s.downloadPath) $('dlPath').value = s.downloadPath;
-  if ($('dlThreads') && s.downloadThreads > 0) $('dlThreads').value = s.downloadThreads;
+  if ($('dlThreads')) {
+    const allowed = ['8', '16', '32'];
+    if (allowed.includes(String(s.downloadThreads))) {
+      $('dlThreads').value = String(s.downloadThreads);
+    } else {
+      // 旧档 0(自动) 或档位外的值：落成 16 并存盘，一次性迁移。
+      $('dlThreads').value = '16';
+      postJSON('/api/settings/downloadThreads', {threads: 16});
+    }
+  }
   renderMirrors();
 }
 /* 一次 /api/settings 喂两边：开关回显 + 镜像列表（启动与切页都不再拉两次） */

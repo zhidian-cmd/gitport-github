@@ -111,6 +111,10 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             axum::routing::post(api_download_done_hide),
         )
         .route(
+            "/api/settings/downloadThreads",
+            axum::routing::post(api_download_threads),
+        )
+        .route(
             "/api/settings/workerMirrors",
             axum::routing::post(api_worker_mirrors),
         )
@@ -583,6 +587,18 @@ async fn api_download_popup(axum::Json(body): axum::Json<OnBody>) -> Response {
 /// 浏览器转交的下载完成后自动收窗（缩回托盘）。
 async fn api_download_done_hide(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_download_done_hide_window(body.on))
+}
+
+#[derive(Deserialize)]
+struct ThreadsBody {
+    /// 0 = 自动。
+    threads: u32,
+}
+
+/// 下载线程数（下拉选中即存，不必等开始下载）。
+async fn api_download_threads(axum::Json(body): axum::Json<ThreadsBody>) -> Response {
+    let t = body.threads.min(crate::server::mitm::download::MAX_K as u32);
+    on_flag_response(settings::set_download_threads(t))
 }
 
 async fn api_github_pac(

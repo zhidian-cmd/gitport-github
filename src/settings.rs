@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Networking::WinInet::{
     PROXY_TYPE_AUTO_PROXY_URL, PROXY_TYPE_DIRECT, PROXY_TYPE_PROXY,
@@ -65,6 +66,8 @@ fn default_worker_mirrors() -> Vec<WorkerMirror> {
 /// 注意：持 state() 守卫期间不得再调任何读设置的函数（同线程锁不可重入）。
 static SETTINGS: OnceLock<Mutex<SettingsFile>> = OnceLock::new();
 static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// 启动读 settings.json 失败即置位：本会话设置层拒绝写入，宁可不保存也不拿缺省值覆盖用户文件。
+static LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn state() -> std::sync::MutexGuard<'static, SettingsFile> {
     // load 前的兜底初值：downloadPopup 默认开、镜像表铺内置 10 家（与旧版逐字段初始化一致）。
@@ -105,7 +108,7 @@ pub fn set_github_pac(on: bool) -> Result<(), String> {
     save_with_rollback(|| state().github_pac, |v| state().github_pac = v, on)
 }
 
-/// 下载器通道数上限（0=自动按文件大小，封顶 16）；settings.json 手改生效。
+/// 下载器通道数上限（旧档 0=按文件大小自动，UI 档位 8/16/32 封顶 32）；settings.json 手改生效。
 pub fn download_threads() -> u32 {
     state().download_threads
 }
@@ -674,8 +677,22 @@ fn salvage_str_field(raw: &str, key: &str) -> Option<String> {
         .ok()
 }
 
+/// 读 settings.json：新旧实例退出交接窗口可能短暂共享冲突，重试 5×200ms；NotFound 立即返回（全新安装路径）。
+fn read_settings_with_retry() -> std::io::Result<String> {
+    let mut last: Option<std::io::Error> = None;
+    for _ in 0..5 {
+        match std::fs::read_to_string(settings_path()) {
+            Ok(s) => return Ok(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("读取失败")))
+}
+
 pub fn load() {
-    match std::fs::read_to_string(settings_path()) {
+    match read_settings_with_retry() {
         Ok(raw) => {
             // serde_json 不认 UTF-8 BOM。
             let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -709,7 +726,14 @@ pub fn load() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             save_logged();
         }
-        Err(_) => {}
+        // 读失败绝不静默（否则内存缺省值会在后续保存时整包顶掉用户文件）：
+        // 置拒绝写标志，本会话设置层只读不写，crash.log 留痕。
+        Err(e) => {
+            LOAD_FAILED.store(true, Ordering::Relaxed);
+            crate::logger::crash(&format!(
+                "[设置] settings.json 读取失败({e}), 本会话设置层拒绝写入, 保护磁盘文件不被缺省值覆盖"
+            ));
+        }
     }
     heal_stale_proxy();
     // git 残留自愈：启动时清掉故障退出的代理/CA 键。
@@ -747,6 +771,9 @@ fn save() -> Result<(), String> {
 
 /// 调用方已持 SAVE_LOCK 时用此函数，锁不可重入。
 fn save_locked() -> Result<(), String> {
+    if LOAD_FAILED.load(Ordering::Relaxed) {
+        return Err("settings.json 读取失败, 本会话拒绝覆盖写".into());
+    }
     let json = serde_json::to_string_pretty(&*state()).map_err(|e| e.to_string())?;
     let p = settings_path();
     crate::fsx::write_atomic(&p, json.as_bytes()).map_err(|e| e.to_string())?;

@@ -1,6 +1,6 @@
 //! 机器人模块测试：类别判定与单通道文案。
 
-use super::{host_class, single_channel_reason, Breaker, dial_order, HostClass};
+use super::{host_class, single_channel_reason, dial_order, HostClass};
 
 /// 单通道日志须区分「串发规则」与「候选不足」。
 #[test]
@@ -74,25 +74,6 @@ fn host_classes_split_race_and_session() {
     }
     // raw.github.com 归串发域，raw.githubusercontent.com 归竞速域。
     assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Race);
-}
-
-/// 熔断：过期条目惰性清除；活条目保留。
-#[test]
-fn breaker_expired_entry_lazily_removed() {
-    // ttl=0：open 必须判 false 并惰性清除过期条目。
-    let b = Breaker::new(0);
-    b.set("expired.example");
-    assert!(!b.open("expired.example"), "过期条目不得判熔断中");
-    assert!(b.lock().is_empty(), "过期条目应被惰性清除");
-    let live = Breaker::new(600);
-    live.set("live.example");
-    assert!(live.open("live.example"));
-    assert!(
-        live.lock().contains_key("live.example"),
-        "活条目应保留在表里"
-    );
-    live.clear("live.example");
-    assert!(!live.open("live.example"));
 }
 
 /// 拨号顺序：游标 IP 优先；其余按实测延迟升序；未测的垫底并保持表序。

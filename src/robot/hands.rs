@@ -323,11 +323,8 @@ use crate::pool::route;
 use crate::util::lock;
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
 
 pub(crate) struct SerialTab {
-    /// TCP 死亡退避 60→300→1800s，拨号成功清除。
-    pub(super) dead: HashMap<String, (Instant, u32)>,
     /// 串发路由（会话域+其他低频域）各一个游标；内容域不记；表序冻结不随游标重排。
     pub(super) cursor: HashMap<String, String>,
 }
@@ -337,7 +334,6 @@ static SERIAL: Mutex<Option<SerialTab>> = Mutex::new(None);
 /// 串发表安装（启动 bootstrap；池子 serial_load 装完路由表后调用）。
 pub(crate) fn serial_install(last_ip: &[(String, String)]) {
     let mut tab = SerialTab {
-        dead: HashMap::new(),
         cursor: HashMap::new(),
     };
     // 游标圈预写空记号，settings.last_ip 非空值覆盖（表外键丢弃）。
@@ -352,7 +348,7 @@ pub(crate) fn serial_install(last_ip: &[(String, String)]) {
     *lock(&SERIAL) = Some(tab);
 }
 
-/// 结果回写游标：成功驻留/失败前移/零写盘；内容域不记游标但清死亡退避与 421/超时短冷却。
+/// 结果回写游标：成功驻留/失败前移/零写盘；内容域不记游标但清 421/超时短冷却。
 pub fn cursor_note(host: &str, ip: &str, ok: bool) {
     let Some(row) = route::route_for(host) else {
         return;
@@ -368,7 +364,6 @@ pub fn cursor_note(host: &str, ip: &str, ok: bool) {
     let mut g = lock(&SERIAL);
     let Some(t) = g.as_mut() else { return };
     if ok {
-        t.dead.remove(ip);
         if track {
             t.cursor.insert(key, ip.to_string());
         }
@@ -429,29 +424,6 @@ pub(crate) fn release_dial(ip: &str) {
     lock(&DIAL_CLAIMS).remove(ip);
 }
 
-/// IP 级死亡退避（全局共享）：TCP/h2 失败即退避，60/300/1800s 递增、自动过期。
-pub fn note_dead(ip: &str) {
-    let mut g = lock(&SERIAL);
-    if let Some(t) = g.as_mut() {
-        let n = t.dead.get(ip).map(|(_, n)| *n).unwrap_or(0) + 1;
-        let secs = match n {
-            1 => 60,
-            2 => 300,
-            _ => 1800,
-        };
-        t.dead
-            .insert(ip.to_string(), (Instant::now() + Duration::from_secs(secs), n));
-    }
-}
-
-/// 清除死亡退避：IP 建连成功即清除。
-pub(crate) fn clear_dead(ip: &str) {
-    let mut g = lock(&SERIAL);
-    if let Some(t) = g.as_mut() {
-        t.dead.remove(ip);
-    }
-}
-
 /// 清空内存游标（IP 测速后用；SERIAL.cursor 为权威，settings.json 为副本）。
 pub fn clear_cursors() {
     let mut g = lock(&SERIAL);
@@ -460,23 +432,9 @@ pub fn clear_cursors() {
     }
 }
 
-/// 是否在死亡冷却：IP 粒度，竞速与外部预检共用此口径。
-pub fn dial_cooling(ip: &str) -> bool {
-    let g = lock(&SERIAL);
-    let Some(t) = g.as_ref() else { return false };
-    let now = Instant::now();
-    t.dead.get(ip).is_some_and(|(until, _)| now < *until)
-}
-
-/// 竞速候选准备：滤死亡冷却，表序输出。
+/// 竞速候选准备：表序输出（失败靠游标换下一个，不做死亡退避）。
 pub(crate) fn dial_candidates(host: &str) -> Vec<route::NodeIp> {
-    let targets = route::dial_targets(host).unwrap_or_default();
-    let alive: Vec<route::NodeIp> = targets
-        .iter()
-        .filter(|t| !dial_cooling(&t.ip))
-        .cloned()
-        .collect();
-    alive
+    route::dial_targets(host).unwrap_or_default()
 }
 
 #[cfg(test)]

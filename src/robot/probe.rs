@@ -3,8 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use super::hands::{self as dial, clear_cursors, clear_dead, note_dead};
-use super::msg_is_tcp_dead;
+use super::hands::{self as dial, clear_cursors};
 use crate::pool::route;
 use crate::util::{lock, LogFn};
 
@@ -65,18 +64,12 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
                     ));
                 }
                 route::set_latency(&t.ip, ms);
-                // 成功即清死亡退避。
-                clear_dead(&t.ip);
                 ok += 1;
                 rows.push(format!("{} 通，{}ms", t.ip, ms));
                 (log)(&format!("[IP 测速] {} 通，{}ms", t.ip, ms));
             }
             Err(e) => {
                 route::set_latency(&t.ip, 0);
-                // TCP 失败进死亡退避（60s 起递增）；TLS 失败只把 latency 置 0。
-                if msg_is_tcp_dead(&e) {
-                    note_dead(&t.ip);
-                }
                 fail += 1;
                 rows.push(format!("{} 不通（{e}）", t.ip));
                 (log)(&format!("[IP 测速] {} 不通（{e}）", t.ip));

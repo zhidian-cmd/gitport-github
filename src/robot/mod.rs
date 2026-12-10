@@ -15,60 +15,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// 熔断：按 host 记账，过期惰性清除，硬顶防沉淀。
-pub struct Breaker {
-    ttl_secs: u64,
-    map: std::sync::OnceLock<Mutex<HashMap<String, Instant>>>,
-}
-impl Breaker {
-    pub const fn new(ttl_secs: u64) -> Self {
-        Self {
-            ttl_secs,
-            map: std::sync::OnceLock::new(),
-        }
-    }
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
-        self.map
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-    }
-    pub fn open(&self, host: &str) -> bool {
-        let mut m = self.lock();
-        match m.get(host) {
-            Some(until) if Instant::now() < *until => true,
-            Some(_) => {
-                m.remove(host);
-                false
-            }
-            None => false,
-        }
-    }
-    pub fn set(&self, host: &str) {
-        let mut m = self.lock();
-        const HARD_CAP: usize = 4096;
-        if m.len() >= HARD_CAP {
-            let now = Instant::now();
-            m.retain(|_, until| now < *until);
-            if m.len() >= HARD_CAP {
-                m.clear();
-            }
-        }
-        m.insert(
-            host.to_string(),
-            Instant::now() + Duration::from_secs(self.ttl_secs),
-        );
-    }
-    /// 测试专用清账。
-    #[cfg(test)]
-    pub fn clear(&self, host: &str) {
-        self.lock().remove(host);
-    }
-}
-
-/// 串发全灭冷却 30s：全灭后直接走兜底。
-pub static SERIAL_COOL: Breaker = Breaker::new(30);
-
 /// 候选全被其他 host 认领：调用方稍候重查池；真拨失败不走此码。
 pub const ERR_ALL_CLAIMED: &str = "建连候选全被其他 host 认领";
 
@@ -178,28 +124,33 @@ fn brief_err(msg: &str) -> String {
     }
 }
 
-/// 圈式串发：游标起步逐个试，成功驻留/失败前移/全灭冷却 30s。
+/// 圈式串发：游标起步逐个试，成功驻留/失败前移；候选试完全败才报错。
 pub async fn serial_dial_skip(
     req: DialSkip<'_>,
     log: Option<&LogFn>,
 ) -> Result<(Dialed, String), String> {
-    use hands::{claim_dial, cursor_advance, cursor_commit, cursor_for, dial_cooling, dial_one,
-        dial_one_ech, note_dead, release_dial};
+    use hands::{claim_dial, cursor_advance, cursor_commit, cursor_for, dial_one,
+        dial_one_ech, release_dial};
     let DialSkip {
         host,
         tls_handshake,
     } = req;
-    if SERIAL_COOL.open(host) {
-        return Err("串发冷却中(全灭后 30s 内), 快速失败".to_string());
-    }
     let Some(row) = route::route_for(host) else {
         return Err(format!("域名不在路由表({host})"));
     };
     let key = row.key.clone();
     // 与 cursor_note 同闸：内容域不记游标，退回串发也不写孤儿游标。
     let track = !row.content;
-    let circle = route::dial_targets(host).unwrap_or_default();
-    let total_candidates = circle.len();
+    let mut circle = route::dial_targets(host).unwrap_or_default();
+    if circle.is_empty() {
+        // 候选全在边冷却（421/风控/超时）：垫底全试一遍，绝不秒拒浏览器。
+        circle = route::dial_targets_all(host).unwrap_or_default();
+        if !circle.is_empty() {
+            if let Some(l) = log {
+                l(&format!("[串发] {host} 候选全在冷却, 垫底全试 {} 个", circle.len()));
+            }
+        }
+    }
     if circle.is_empty() {
         return Err(format!("路由 [{key}] 没有可用候选 IP({host})"));
     }
@@ -208,18 +159,10 @@ pub async fn serial_dial_skip(
 
     let mut last_err: Option<String> = None;
     let mut tried = 0usize;
-    let mut dead_skipped = 0usize;
-    let mut claimed_skipped = 0usize;
     for (oi, &ci) in order.iter().enumerate() {
         let p = &circle[ci];
-        // 死亡退避：TCP/h2 失败与 TLS 握手超时都记 IP 粒度。
-        if dial_cooling(&p.ip) {
-            dead_skipped += 1;
-            continue;
-        }
         // TLS 拨号走全局认领（同 IP 至多一条腿）；TCP 隧道腿不认领。
         if tls_handshake && !claim_dial(&p.ip) {
-            claimed_skipped += 1;
             continue;
         }
         tried += 1;
@@ -265,19 +208,6 @@ pub async fn serial_dial_skip(
                     let next = &circle[order[(oi + 1) % n]];
                     cursor_advance(&key, &next.ip);
                 }
-                // TCP 失败进死亡退避；TLS 失败只前移。
-                let msg = e.to_string();
-                let tcp_level = msg_is_tcp_dead(&e);
-                if tcp_level {
-                    note_dead(&p.ip);
-                }
-                // TLS 握手超时 = 节点级死亡退避。
-                let timed_out = e.kind() == std::io::ErrorKind::TimedOut
-                    || msg.contains("超时")
-                    || msg.to_lowercase().contains("timed out");
-                if tls_handshake && !tcp_level && timed_out {
-                    note_dead(&p.ip);
-                }
                 continue;
             }
         }
@@ -285,19 +215,12 @@ pub async fn serial_dial_skip(
 
     if tried == 0 {
         // 一条腿都没轮到拨 = 候选全被认领：哨兵让调用方稍候重查池。
-        if claimed_skipped > 0 {
-            return Err(ERR_ALL_CLAIMED.to_string());
-        }
-        return Err(format!(
-            "[{key}] {host} 无可拨候选: 共 {total_candidates} 个, \
-             {dead_skipped} 个死亡冷却"
-        ));
+        return Err(ERR_ALL_CLAIMED.to_string());
     }
-    // 绕表全灭：冷却 30s 快速失败（镜像只归下载门，普通流量无镜像兜底）。
-    SERIAL_COOL.set(host);
+    // 绕表全灭：如实报错（下一请求会从头重试全部候选，不设冷却窗口）。
     if let Some(log) = log {
         log(&format!(
-            "[串发] {host} [{key}] 全灭({tried} 试 / {dead_skipped} 冷却中, 累计 {:?}), 冷却 30s 快速失败",
+            "[串发] {host} [{key}] 全灭({tried} 试, 累计 {:?})",
             last_err.as_deref().unwrap_or("未知")
         ));
     }
@@ -309,11 +232,14 @@ pub async fn serial_dial_skip(
 
 /// 内容域 TCP 竞速（仅 MITM 关隧道用）：并发拨 TCP，首个通的开管；不认领、不错峰、不建池；会话域不进。
 pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
-    use hands::{dial_candidates, dial_one, note_dead};
-    if SERIAL_COOL.open(host) {
-        return Err("串发冷却中(全灭后 30s 内), 走兜底".to_string());
-    }
+    use hands::{dial_candidates, dial_one};
     let cands = dial_candidates(host);
+    let cands = if cands.is_empty() {
+        // 候选全在边冷却：垫底全试一遍，绝不秒拒浏览器。
+        route::dial_targets_all(host).unwrap_or_default()
+    } else {
+        cands
+    };
     if cands.is_empty() {
         return Err(format!("{host} 候选 IP 全部在边冷却中, 走兜底"));
     }
@@ -326,10 +252,6 @@ pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
                     let _ = tx2.send(Ok((conn, node.ip.clone()))).await;
                 }
                 Err(e) => {
-                    // TCP 失败进死亡退避（同串发判据）。
-                    if msg_is_tcp_dead(&e) {
-                        note_dead(&node.ip);
-                    }
                     let _ = tx2.send(Err(format!("{} 拨号失败({e})", node.ip))).await;
                 }
             }
@@ -343,20 +265,10 @@ pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
             Some(Ok((conn, ip))) => return Ok((conn, ip)),
             Some(Err(e)) => last = Some(e),
             None => {
-                // 全灭冷却 30s（MITM 关模式无镜像豁免，直落系统 DNS）。
-                SERIAL_COOL.set(host);
                 return Err(last.unwrap_or_else(|| format!("{host} TCP 竞速全败")));
             }
         }
     }
-}
-
-/// TCP 层失败判据（同串发）：IP 对谁都死才进死亡退避。
-pub(crate) fn msg_is_tcp_dead(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::ConnectionRefused
-        || e.kind() == std::io::ErrorKind::ConnectionReset
-        || e.kind() == std::io::ErrorKind::ConnectionAborted
-        || e.to_string().starts_with("TCP")
 }
 
 /* ---------- h2 通道诞生 ---------- */
@@ -417,7 +329,7 @@ pub async fn h2_from_dialed(
 
 /// 单通道拨号：串发选 IP → boring 握手（SNI 骗墙，证书按锚点校验）→ h2。
 pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    use hands::{cursor_note, note_dead};
+    use hands::cursor_note;
     let t_dial = std::time::Instant::now();
     let (conn_io, ip) = serial_dial_skip(
         DialSkip {
@@ -434,19 +346,17 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, Strin
         cursor_note(host, &ip, false);
     }
     let t_h2 = std::time::Instant::now();
-    // h2 谈不成 = IP 建不成通道，进全局死亡退避。
-    let up = h2_from_dialed(host, conn_io, &ip, log)
-        .await
-        .map_err(|e| {
-            note_dead(&ip);
-            e
-        })?;
+    let up = h2_from_dialed(host, conn_io, &ip, log).await?;
     let h2_ms = t_h2.elapsed().as_millis();
     // 先入库再交付：调用方拿到池里那条；别人已建好则丢弃自己拨的。
     let up = ledger::store_h2(&ip, up);
-    // 分段计时落一行（拨号 vs h2 握手）。
+    // 分段计时落一行（拨号 vs h2 握手）；ECH 腿按候选实况打标，不冒充无SNI。
+    let via_ech = route::dial_targets(host)
+        .and_then(|ts| ts.iter().find(|p| p.ip == ip).and_then(|p| p.ech.clone()))
+        .is_some();
     (log)(&format!(
-        "[上游] {host} <- {ip} (无SNI直连, h2, 拨{dial_ms}ms+握手{h2_ms}ms)"
+        "[上游] {host} <- {ip} ({}, h2, 拨{dial_ms}ms+握手{h2_ms}ms)",
+        if via_ech { "ECH 双信封" } else { "无SNI直连" }
     ));
     Ok(up)
 }
@@ -497,7 +407,6 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
             let up = match h2_from_dialed(&host2, conn, &node.ip, &log2).await {
                 Ok(u) => u,
                 Err(e) => {
-                    hands::note_dead(&node.ip);
                     let _ = tx2.send(Err(format!("{} h2 失败({e})", node.ip))).await;
                     return;
                 }
@@ -603,13 +512,21 @@ async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
     Ok(won)
 }
 
-/// 建连统一入口：串发全灭冷却中快速失败，调用方走兜底。
+/// 建连统一入口：表内候选试完全败才报错，调用方走兜底。
 pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    if SERIAL_COOL.open(host) {
-        return Err("串发冷却中(全灭后 30s 内), 走兜底".to_string());
-    }
-    let targets =
+    let mut targets =
         route::dial_targets(host).ok_or_else(|| format!("域名不在路由表({host})"))?;
+    if targets.is_empty() {
+        // 候选全在边冷却（421/风控/超时）：垫底全试一遍，绝不秒拒。
+        targets = route::dial_targets_all(host)
+            .ok_or_else(|| format!("域名不在路由表({host})"))?;
+        if !targets.is_empty() {
+            (log)(&format!(
+                "[建连] {host} 候选全在冷却, 垫底全试 {} 个",
+                targets.len()
+            ));
+        }
+    }
     if targets.is_empty() {
         return Err(format!("{host} 候选 IP 全部在边冷却中, 走 fallback"));
     }
