@@ -250,22 +250,14 @@ impl Service<Uri> for MirrorConnector {
         })
     }
 }
-const MIRROR_POOL_MAX_IDLE: usize = 4;
-const MIRROR_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
-
 static MIRROR_CLIENT: std::sync::OnceLock<LegacyClient<MirrorConnector, BoxBody>> =
     std::sync::OnceLock::new();
 
 /// 镜像腿共享客户端（进程内单例）：ALPN 出 h2 时 legacy 自动切 h2 驱动，连接多路复用。
+/// 默认 builder：5 发一次性探测用不上池调优（idle 连接随进程生命周期，量小无害）。
 pub fn mirror_client(log: &LogFn) -> &'static LegacyClient<MirrorConnector, BoxBody> {
     MIRROR_CLIENT.get_or_init(|| {
-        let mut b = LegacyClient::builder(TokioExecutor::new());
-        b.pool_max_idle_per_host(MIRROR_POOL_MAX_IDLE)
-            .pool_idle_timeout(MIRROR_POOL_IDLE)
-            // pool_idle_timeout 须配 pool_timer 才生效。
-            .pool_timer(hyper_util::rt::TokioTimer::new())
-            .retry_canceled_requests(true);
-        b.build(MirrorConnector { log: log.clone() })
+        LegacyClient::builder(TokioExecutor::new()).build(MirrorConnector { log: log.clone() })
     })
 }
 pub const MAX_REPLAY_BODY: usize = 1024 * 1024;
