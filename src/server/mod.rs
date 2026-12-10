@@ -463,7 +463,7 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
         };
     }
     // 表外 / 非 443：系统 DNS 来源（统一解析入口，带内网保险）。
-    let addrs = crate::robot::hands::resolve(host, port)
+    let addrs = crate::robot::resolve::system(host, port)
         .await
         .map_err(|e| e.to_string())?;
     let tcp = tokio::time::timeout(

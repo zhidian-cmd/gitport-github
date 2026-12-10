@@ -106,10 +106,6 @@ fn is_our_pac_port_agnostic() {
     assert!(!is_our_pac("http://127.0.0.1:7811/proxy.pac?x=1"));
 }
 
-fn keys(pairs: &[(String, String)]) -> Vec<&str> {
-    pairs.iter().map(|(k, _)| k.as_str()).collect()
-}
-
 /// 路由表未装载时游标原样保留。
 #[test]
 fn last_ip_preserved_before_routes_load() {
@@ -135,10 +131,7 @@ fn last_ip_preserved_before_routes_load() {
         "路由表未装载时应原样保留"
     );
 
-    // 数组形态同样保留；整段缺失 = 空表。
-    let arr = parse(r#"{"lastIp":[["edge/io","1.2.3.4"]]}"#);
-    assert_eq!(keys(arr.last_ip.marks()), ["edge/io"]);
-    assert_eq!(arr.last_ip.marks()[0].1, "1.2.3.4");
+    // 整段缺失 = 空表。
     let none = parse(r#"{"mitm":true}"#);
     assert!(none.mitm);
     assert!(none.last_ip.marks().is_empty());
@@ -255,7 +248,7 @@ fn worker_mirrors_roundtrip() {
     assert!(v3.mitm);
 }
 
-/// 手写注册表要认：只写 URL、snake_case 键名、省略 on、无数组括号。
+/// 手写注册表要认：数组里只写 URL、省略 on；裸值/类型错只丢该段。
 #[test]
 fn worker_mirrors_accepts_handwritten_forms() {
     let v = parse(r#"{"workerMirrors":["https://only-url.example"]}"#);
@@ -263,18 +256,11 @@ fn worker_mirrors_accepts_handwritten_forms() {
     assert_eq!(v.worker_mirrors[0].url, "https://only-url.example");
     assert!(v.worker_mirrors[0].on, "只写 URL 应默认启用");
 
-    let v = parse(r#"{"worker_mirrors":["https://snake.example"]}"#);
-    assert_eq!(
-        v.worker_mirrors.first().map(|m| m.url.as_str()),
-        Some("https://snake.example"),
-        "snake_case 键名也要认"
-    );
-
     let v = parse(r#"{"workerMirrors":[{"url":"https://no-on.example"}]}"#);
     assert!(v.worker_mirrors[0].on, "手写省略 on 应默认启用");
 
     let v = parse(r#"{"workerMirrors":"https://one.example"}"#);
-    assert_eq!(v.worker_mirrors.len(), 1, "单条忘了数组括号也收");
+    assert!(v.worker_mirrors.is_empty(), "裸字符串不成数组不认");
 
     let v = parse(r#"{"workerMirrors":123,"mitm":true}"#);
     assert!(v.worker_mirrors.is_empty(), "类型不对只丢这一段");
@@ -294,12 +280,6 @@ fn salvage_recovers_git_proxy_backup_from_broken_json() {
         super::salvage_str_field(&raw, "gitProxyBackup").as_deref(),
         Some(backup.as_str()),
         "键序在后/转义分隔符都要能捞"
-    );
-    assert_eq!(
-        super::salvage_str_field(r#"{"git_proxy_backup":"http://snake:1"}"#, "git_proxy_backup")
-            .as_deref(),
-        Some("http://snake:1"),
-        "snake_case 兼容写法也认"
     );
 }
 

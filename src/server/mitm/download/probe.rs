@@ -9,7 +9,7 @@
 use super::HEAD_BUDGET;
 use crate::pool::ledger::H2Upstream;
 use crate::server::protocol::BoxBody;
-use crate::server::upstream::{self, BROWSER_UA};
+use crate::server::upstream::{self};
 use crate::util::LogFn;
 use http_body_util::BodyExt;
 use std::time::{Duration, Instant};
@@ -28,23 +28,9 @@ pub struct ProbeOut {
     pub head: Vec<u8>,
 }
 
-/// 探测事件。
-enum PEvent {
-    /// 首帧到达：(来源下标, 相对发出请求的毫秒, 总大小)。
-    First(u32, u64, u64),
-    /// 首帧记完：(来源下标, 总大小, 实际首片(=首帧))。
-    Done(u32, u64, Vec<u8>),
-}
-
 /// 构造 0-{首片目标-1} 的 Range 请求（绝对 URI + UA；h2 的 :authority 从 URI 取）。
 fn probe_req(url: &str) -> Result<hyper::Request<BoxBody>, String> {
-    hyper::Request::builder()
-        .method(http::Method::GET)
-        .uri(url)
-        .header(http::header::USER_AGENT, BROWSER_UA)
-        .header(http::header::RANGE, format!("bytes=0-{}", PROBE_LEN - 1))
-        .body(crate::server::protocol::empty_body())
-        .map_err(|e| format!("请求构造失败: {e}"))
+    super::range_req(url, 0, PROBE_LEN).map_err(|e| format!("请求构造失败: {e}"))
 }
 
 /// 从 Content-Range 读总大小。
@@ -73,7 +59,7 @@ pub async fn first_head(
         return Err("探路没有可用连接".to_string());
     }
     let n = chans.len();
-    let (tx, mut rx) = mpsc::channel::<PEvent>(n * 2);
+    let (tx, mut rx) = mpsc::channel::<(u32, u64, u64, Vec<u8>)>(n);
     let mut handles: Vec<(u32, tokio::task::JoinHandle<()>)> = Vec::new();
 
     for (idx, up, url) in chans {
@@ -93,6 +79,7 @@ pub async fn first_head(
             }
             let mut body = resp.into_body();
             let mut buf: Vec<u8> = Vec::new();
+            let mut ttfb = 0u64;
             let deadline = Instant::now() + BODY_BUDGET;
             loop {
                 // 只等首帧：总大小在响应头里早已到手，大部队只差首帧的长度就能切段起步。
@@ -106,9 +93,8 @@ pub async fn first_head(
                         if d.is_empty() {
                             continue;
                         }
-                        let ttfb = t0.elapsed().as_millis() as u64;
-                        let _ = tx.send(PEvent::First(idx, ttfb, total)).await;
-                        // 首帧整帧记下，立刻收手掐流——多收一帧都是让大部队白等。
+                        // 首帧整帧记下，立刻收手——多收一帧都是让大部队白等。
+                        ttfb = t0.elapsed().as_millis() as u64;
                         buf.extend_from_slice(d);
                         break;
                     }
@@ -116,37 +102,31 @@ pub async fn first_head(
                     Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
                 }
             }
-            let _ = tx.send(PEvent::Done(idx, total, buf)).await;
+            // 一次上报：(来源, 首字节毫秒, 总大小, 首片)；空首片 = 该源没等到帧。
+            let _ = tx.send((idx, ttfb, total, buf)).await;
         });
         handles.push((idx, h));
     }
     drop(tx);
 
-    // 第一个首帧到达者供出总大小与首片。
-    let (first_src, ttfb_ms, total) = loop {
+    // 首个拿到首帧的源供总大小与首片；其余探测流就地掐（连接不受影响）。
+    let (first_src, ttfb_ms, total, head) = loop {
         match rx.recv().await {
-            Some(PEvent::First(idx, t, tot)) => break (idx, t, tot),
-            Some(PEvent::Done(..)) => continue,
-            None => return Err("所有来源都没拿到首帧".to_string()),
-        }
-    };
-    // 等首响应源的首帧记完拿首片；其余探测流就地掐（连接不受影响）。
-    loop {
-        match rx.recv().await {
-            Some(PEvent::Done(idx, _tot, head)) if idx == first_src => {
+            Some((idx, t, tot, head)) if !head.is_empty() => {
                 for (i, h) in &handles {
-                    if *i != first_src {
+                    if *i != idx {
                         h.abort();
                     }
                 }
                 (log)(&format!(
-                    "[探路] 首响应源 {first_src} (首字节 {ttfb_ms}ms, 首片 {}B, 总 {total}B)",
+                    "[探路] 首响应源 {idx} (首字节 {t}ms, 首片 {}B, 总 {tot}B)",
                     head.len()
                 ));
-                return Ok(ProbeOut { total, first_src, ttfb_ms, head });
+                break (idx, t, tot, head);
             }
-            Some(_) => continue,
-            None => return Err("首响应源收体未完成".to_string()),
+            Some(_) => continue, // 没等到首帧的源
+            None => return Err("所有来源都没拿到首帧".to_string()),
         }
-    }
+    };
+    Ok(ProbeOut { total, first_src, ttfb_ms, head })
 }

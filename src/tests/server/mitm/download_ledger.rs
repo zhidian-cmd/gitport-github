@@ -26,13 +26,11 @@ fn seed_and_basic_accounting() {
     let mut l = Ledger::new(head, total);
     check_coverage(&l, head, total);
     assert_eq!(l.done(), head);
-    assert_eq!(l.remaining(), total - head);
 
     // 起步均分注入后仍全覆盖。
     l.seed(vec![(head, head + 5 * MB), (head + 5 * MB, total)]);
     check_coverage(&l, head, total);
     assert_eq!(l.done(), head);
-    assert_eq!(l.remaining(), total - head);
         assert!(!l.is_complete());
 }
 
@@ -45,7 +43,6 @@ fn assign_written_complete_cycle() {
     // 分批写入,游标推进。
     l.written(7, 0, 3 * MB);
     assert_eq!(l.done(), 3 * MB);
-    assert_eq!(l.remaining(), 7 * MB);
 
     // 段完成:游标到终点,释放持有。
     l.written(7, 0, 7 * MB);
@@ -84,7 +81,7 @@ fn shrink_cuts_tail_back_to_unowned() {
     // 切尾:终点缩到 6MB,尾巴 [6,10) 变无主(账本暂只覆盖 [0,6))。
     let tail = l.shrink(1, 6 * MB);
     assert_eq!((tail.start, tail.end), (6 * MB, 10 * MB));
-    assert_eq!(l.remaining(), 8 * MB, "尾巴没丢,只是换了主人候选");
+    assert_eq!(l.done(), 2 * MB, "尾巴没丢,只是换了主人候选");
 
     // 尾巴插回账本后恢复全覆盖,可派发。
     l.insert_unowned(tail.start, tail.end);

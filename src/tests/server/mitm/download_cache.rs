@@ -27,7 +27,7 @@ fn merge_concats_parts_in_start_order() {
     std::fs::write(part_path(0), b"AAAA").unwrap();
     std::fs::write(part_path(4), b"BB").unwrap();
     let target = cache_dir().join("merged.bin");
-    let n = merge(&target).expect("合并");
+    let n = merge(&target, 6).expect("合并");
     assert_eq!(n, 6);
     assert_eq!(std::fs::read(&target).unwrap(), b"AAAABB");
     let _ = std::fs::remove_dir_all(cache_dir());

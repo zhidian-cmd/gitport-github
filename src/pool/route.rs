@@ -341,11 +341,11 @@ pub fn cursor_keys() -> Vec<String> {
         .collect()
 }
 
-/// PAC 用：(走代理的裸域名, 直连的具体 host)；github 族全走代理，直连列表恒空。
-pub fn pac_lists() -> (Vec<String>, Vec<String>) {
+/// PAC 用：走代理的裸域名名单；github 族全走代理（直连列表恒空，已删）。
+pub fn pac_lists() -> Vec<String> {
     let g = lock(&TABLE);
     let Some(t) = g.as_ref() else {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     };
     let mut proxy = Vec::new();
     for r in t.rows.iter() {
@@ -353,7 +353,7 @@ pub fn pac_lists() -> (Vec<String>, Vec<String>) {
             proxy.push(r.bare.clone());
         }
     }
-    (proxy, Vec::new())
+    proxy
 }
 
 /// 落盘用 content 名单快照（运行时表，手改 routes.json 后重启即生效）。

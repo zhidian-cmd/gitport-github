@@ -8,7 +8,7 @@ use super::channel::{ChanRec, Registry};
 use super::ledger::Ledger;
 use crate::pool::ledger::H2Upstream;
 use crate::server::protocol::BoxBody;
-use crate::server::upstream::{self, BROWSER_UA};
+use crate::server::upstream::{self};
 use crate::util::LogFn;
 use bytes::Bytes;
 use futures_util::stream::FuturesUnordered;
@@ -26,8 +26,8 @@ pub(crate) const MAX_FAILURES: u32 = 5;
 
 /// 主循环的异步唤醒。
 pub(crate) enum Wake {
-    /// 取通道结果（通道 id, 代次, 来源下标, 池通道）。
-    Conn(u32, u64, usize, Result<H2Upstream, String>),
+    /// 取通道结果（通道 id, 代次, 池通道）。
+    Conn(u32, u64, Result<H2Upstream, String>),
     /// 发请求结果（通道 id, 代次, 响应）。
     Sent(u32, u64, Result<hyper::Response<BoxBody>, String>),
     /// 一帧（通道 id, 代次, 响应体, 帧结果）；响应体带回以便再次注册。
@@ -45,14 +45,14 @@ pub(crate) fn pump_span(
     wakes: &mut FuturesUnordered<WakeFuture>,
     log: &LogFn,
 ) {
-    let (id, gen, src, dial_host) = {
+    let (id, gen, dial_host) = {
         let g = arc.lock().unwrap();
-        (g.id, g.gen, g.src, g.dial_host.clone())
+        (g.id, g.gen, g.dial_host.clone())
     };
     let log2 = log.clone();
     wakes.push(Box::pin(async move {
         let r = super::probe::open_source(&dial_host, &log2).await;
-        Wake::Conn(id, gen, src, r)
+        Wake::Conn(id, gen, r)
     }));
 }
 
@@ -72,7 +72,7 @@ pub(crate) fn send_span(
         if cursor >= end {
             return;
         }
-        match range_req(&g.url, cursor, end) {
+        match super::range_req(&g.url, cursor, end) {
             Ok(r) => {
                 id = g.id;
                 gen = g.gen;
@@ -244,16 +244,4 @@ pub(crate) fn fail_span(
         (log)(&format!("[下载器] {} 弃段: {why}", arc.lock().unwrap().label));
     }
     super::channel::retire_chan(reg, id);
-}
-
-/// 构造一个 Range 请求（绝对 URI + UA + Range）。
-/// h2 客户端从 URI 取 :scheme/:authority/:path——直接用绝对 URL，不拆 origin-form。
-fn range_req(url: &str, from: u64, to: u64) -> Result<hyper::Request<BoxBody>, String> {
-    hyper::Request::builder()
-        .method(http::Method::GET)
-        .uri(url)
-        .header(http::header::USER_AGENT, BROWSER_UA)
-        .header(http::header::RANGE, format!("bytes={from}-{}", to.saturating_sub(1)))
-        .body(crate::server::protocol::empty_body())
-        .map_err(|e| e.to_string())
 }

@@ -310,7 +310,7 @@ const TRASH_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" s
 function renderMirrors() {
   $('mirrorRows').innerHTML = MIRRORS.length
     ? MIRRORS.map((m, i) => mirrorRow(m, i)).join('')
-    : '<div class="pool-empty">暂无镜像</div>';
+    : '<div>暂无镜像</div>';
 }
 
 function mirrorRow(m, i) {

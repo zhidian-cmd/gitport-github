@@ -20,7 +20,6 @@ pub(crate) mod channel;
 pub(crate) mod drive;
 pub(crate) mod first_win;
 pub(crate) mod ledger;
-pub(crate) mod merge;
 pub(crate) mod probe;
 pub(crate) mod schedule;
 
@@ -33,7 +32,7 @@ use drive::{
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use ledger::{Ledger, Tail};
-use schedule::{plan_cuts, plan_dispatch, deal_spans, Assignee};
+use schedule::{plan_cuts, plan_dispatch, deal_spans};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -101,12 +100,34 @@ fn status_slot() -> &'static Mutex<DownloadStatus> {
 /// 总落盘字节（含首片）——恒等于账本 done，独立采样任务读它算速度与进度。
 pub(crate) static TOTAL_DONE: AtomicU64 = AtomicU64::new(0);
 
-/// run() 存活期间挂着显示采样任务，任何 return 都随 Drop 掐掉，跨任务不残留。
-struct UiSampler(tokio::task::JoinHandle<()>);
-impl Drop for UiSampler {
+/// run() 存活期间挂着采样任务，任何 return 都随 Drop 掐掉，跨任务不残留。
+/// UI 进度采样与首包胜出共用同一份守卫与循环。
+pub(crate) struct SamplerGuard(tokio::task::JoinHandle<()>);
+impl Drop for SamplerGuard {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// 速度采样（与首包胜出同口径）：100ms 一拍读 TOTAL_DONE，
+/// 速度 = 相邻两拍差值 ÷ 实际经过时间；每拍回调 (速度, 当前字节)。
+pub(crate) fn spawn_speed_sampler(
+    mut on_tick: impl FnMut(u64, u64) + Send + 'static,
+) -> SamplerGuard {
+    SamplerGuard(tokio::spawn(async move {
+        let mut prev = TOTAL_DONE.load(Ordering::Relaxed);
+        let mut at = Instant::now();
+        loop {
+            tokio::time::sleep(UI_TICK).await;
+            let now_at = Instant::now();
+            let elapsed = now_at.duration_since(at).as_secs_f64();
+            let now = TOTAL_DONE.load(Ordering::Relaxed);
+            let speed = (now.saturating_sub(prev) as f64 / elapsed.max(0.001)) as u64;
+            prev = now;
+            at = now_at;
+            on_tick(speed, now);
+        }
+    }))
 }
 
 /// 查当前下载进度。
@@ -172,6 +193,65 @@ fn resolve_location(base: &str, loc: &str) -> String {
     loc.to_string()
 }
 
+/// 构造一个 GET+Range 请求（绝对 URI + UA + Range）。
+/// h2 客户端从 URI 取 :scheme/:authority/:path——直接用绝对 URL，不拆 origin-form。
+/// 下载器全部 Range 请求（续传/探测/首包胜出/0-0 探路）由此一处出。
+pub(crate) fn range_req(
+    url: &str,
+    from: u64,
+    to: u64,
+) -> Result<hyper::Request<crate::server::protocol::BoxBody>, String> {
+    hyper::Request::builder()
+        .method(http::Method::GET)
+        .uri(url)
+        .header(http::header::USER_AGENT, BROWSER_UA)
+        .header(http::header::RANGE, format!("bytes={from}-{}", to.saturating_sub(1)))
+        .body(crate::server::protocol::empty_body())
+        .map_err(|e| e.to_string())
+}
+
+/// 下载器与首包胜出共用来源清单+探路：镜像注册表（on/未标红）→ 直连跟跳
+/// （github.com release → release-assets，不跟跳只会拿到 302）→ 每源并发向池子
+/// 要一条通道（表内/表外统一入口）。返回 (基础label, url, dial_host, 连接)。
+/// with_mirrors=false 只直连（带 token 的私有包不给镜像）；follow_log=false 不记跟跳行。
+pub(crate) async fn collect_sources(
+    url: &str,
+    with_mirrors: bool,
+    follow_log: bool,
+    log: &LogFn,
+) -> Vec<(String, String, String, Result<H2Upstream, String>)> {
+    let mut sources: Vec<(String, String)> = if with_mirrors {
+        crate::settings::worker_mirrors()
+            .into_iter()
+            .filter(|w| w.on && !w.invalid)
+            .map(|w| (host_of(&w.url), mirror_url(&w.url, &w.template, url)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let direct_url = resolve_final(url, log).await;
+    if follow_log && direct_url != url {
+        (log)(&format!(
+            "[下载器] 直连跟跳: {} -> {}",
+            host_of(url),
+            host_of(&direct_url)
+        ));
+    }
+    sources.push(("直连".to_string(), direct_url));
+    // 各家并发取通道：10 家里有几家超时时，不再串行叠加等待。
+    futures_util::future::join_all(sources.iter().map(|(host, murl)| {
+        let host = host.clone();
+        let murl = murl.clone();
+        let dial_host = host_of(&murl);
+        let log = log.clone();
+        async move {
+            let up = probe::open_source(&dial_host, &log).await;
+            (host, murl, dial_host, up)
+        }
+    }))
+    .await
+}
+
 /// 跟跳只许同 host 或它的子域，防镜像把请求带到任意域。
 fn follow_allowed(base: &str, new: &str) -> bool {
     new == base || new.ends_with(&format!(".{base}"))
@@ -194,13 +274,7 @@ async fn resolve_final(url: &str, log: &LogFn) -> String {
             }
         }
         let up = conn.as_ref().unwrap().1.clone();
-        let req = match hyper::Request::builder()
-            .method(http::Method::GET)
-            .uri(&cur)
-            .header(http::header::USER_AGENT, BROWSER_UA)
-            .header(http::header::RANGE, "bytes=0-0")
-            .body(crate::server::protocol::empty_body())
-        {
+        let req = match range_req(&cur, 0, 1) {
             Ok(r) => r,
             Err(_) => return cur,
         };
@@ -350,45 +424,17 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     // 大小"在说这件事），首字节落地速度立即爬升。100ms 一拍，速度 = 相邻两拍
     // 差值 ÷ 实际经过时间，与首包胜出同口径，不再被开头探测等待摊薄。
     // 跟调度 tick 解耦；run() 任何 return 随 Drop 掐掉。
-    let _ui = UiSampler(tokio::spawn(async move {
-        let mut prev = TOTAL_DONE.load(Ordering::Relaxed);
-        let mut at = Instant::now();
-        loop {
-            tokio::time::sleep(UI_TICK).await;
-            let now_at = Instant::now();
-            let elapsed = now_at.duration_since(at).as_secs_f64();
-            let now = TOTAL_DONE.load(Ordering::Relaxed);
-            let speed = (now.saturating_sub(prev) as f64 / elapsed.max(0.001)) as u64;
-            prev = now;
-            at = now_at;
-            set_status(|s| {
-                s.speed = speed;
-                s.done = now;
-                if s.total > 0 {
-                    s.percent = now as f64 / s.total as f64 * 100.0;
-                }
-            });
-        }
-    }));
-    // ① 来源清单 + 探路。
-    let mut mirrors: Vec<(String, String)> = crate::settings::worker_mirrors()
-        .into_iter()
-        .filter(|w| w.on && !w.invalid)
-        .map(|w| (host_of(&w.url), mirror_url(&w.url, &w.template, url)))
-        .collect();
-    // 直连先跟跳到最终地址（github.com release → release-assets），否则直连只会拿到 302。
-    let direct_url = resolve_final(url, log).await;
-    if direct_url != url {
-        (log)(&format!(
-            "[下载器] 直连跟跳: {} -> {}",
-            host_of(url),
-            host_of(&direct_url)
-        ));
-    }
-    mirrors.push(("直连".to_string(), direct_url));
-
-    // ① 探路：每源向池子要一条通道（表内/表外统一入口），并行取——
-    // 探测流与起步通道都在同一条池通道上开流，首字节一到即刻发车。
+    let _ui = spawn_speed_sampler(|speed, now| {
+        set_status(|s| {
+            s.speed = speed;
+            s.done = now;
+            if s.total > 0 {
+                s.percent = now as f64 / s.total as f64 * 100.0;
+            }
+        });
+    });
+    // ① 来源清单 + 探路（镜像注册表 + 直连跟跳，各源并发要通道）。
+    let connects = collect_sources(url, true, true, log).await;
     struct Built {
         label: String,
         dial_host: String,
@@ -396,19 +442,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         /// 池通道（探测与起步共用；连接本体归池子管）。
         up: H2Upstream,
     }
-    // 各家并发取通道：10 家里有几家超时时，不再串行叠加等待。
-    let connects = futures_util::future::join_all(mirrors.iter().map(|(host, murl)| {
-        let host = host.clone();
-        let murl = murl.clone();
-        let dial_host = host_of(&murl);
-        let log = log.clone();
-        async move {
-            let up = probe::open_source(&dial_host, &log).await;
-            (host, murl, dial_host, up)
-        }
-    }));
     let mut built: Vec<Built> = Vec::new();
-    for (host, murl, dial_host, up) in connects.await {
+    for (host, murl, dial_host, up) in connects {
         match up {
             Ok(up) => {
                 let label = if host == "直连" {
@@ -464,12 +499,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     // 段与来源按天然顺序对齐，不额外重排——首响应者与源快慢无关。
     let order: Vec<usize> = (0..built.len()).collect();
     let n0 = order.len().min(max_chans);
-    ledger.seed(
-        deal_spans(head.len() as u64, total, n0 as u32)
-            .into_iter()
-            .map(|s| (s.start, s.end))
-            .collect(),
-    );
+    ledger.seed(deal_spans(head.len() as u64, total, n0 as u32));
     (log)(&format!(
         "[下载器] 总 {total}B, 首片 {}B, 起步均分 {} 段 (K={max_chans})",
         head.len(),
@@ -505,15 +535,12 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         // 工厂主连接探路期已备好：起步通道克隆发送句柄即开流，零等待零重拨。
         let id = spawn_chan(&mut reg, si);
         if si == first_src {
-            reg.find(id).unwrap().lock().unwrap().head_bytes = Some(head.len() as u64);
+            (log)(&format!("[下载器] 首片 {}B 已入账（不进速度采样）", head.len()));
         }
         assert!(ledger.assign(*start, id), "起步指派失败");
-        start_span(&mut ledger, &mut reg, id, *start);
+        start_span(&mut ledger, &mut reg, id, *start)?;
         let gen = reg.find(id).unwrap().lock().unwrap().gen;
         schedule_sample(id, gen, &reg, &mut wakes);
-    }
-    if let Some(n0) = reg.find(0).and_then(|a| a.lock().unwrap().head_bytes) {
-        (log)(&format!("[下载器] 首片 {n0}B 已入账（不进速度采样）"));
     }
     // 给每条有段的流发首个 Range 请求（host 交给池子 channel_for 现取连接开流）。
     for arc in reg.all() {
@@ -539,7 +566,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         tokio::select! {
             Some(wake) = wakes.next() => {
                 match wake {
-                    Wake::Conn(id, gen, _src, result) => {
+                    Wake::Conn(id, gen, result) => {
                         // 连接回来直接用：每条流自己发起取连接、自己收结果（建造锁去重），
                         // 不再挂到流上、也不必给同源补泵——后建的流从池子直接取现成的。
                         match result {
@@ -680,10 +707,9 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         }
     }
 
-    // ⑥ 收尾：账本清零、所有 pending 已结清，直接校验合并。
-    // 合并前先自检分片首尾相接、总长吻合，精确报错不写半个坏文件。
-    cache::verify_parts(total)?;
-    let written = cache::merge(&full_path)?;
+    // ⑥ 收尾：账本清零、所有 pending 已结清，直接校验合并（缺口/重叠/总长
+    // 不符在动目标文件前精确报错，不写半个坏文件）。
+    let written = cache::merge(&full_path, total)?;
     if written != total {
         return Err(format!("合并大小 {written} != 总大小 {total}"));
     }
@@ -914,11 +940,16 @@ fn dispatch_tail(
         })
         .collect();
     match plan_dispatch(piece, &queue, &build) {
-        Some(Assignee::Build(si)) if reg.len() < k => {
+        Some(si) if reg.len() < k => {
             reg.sources[si].built_round += 1;
             let id = spawn_chan(reg, si);
             if ledger.assign(start, id) {
-                start_span(ledger, reg, id, start);
+                if start_span(ledger, reg, id, start).is_err() {
+                    // 开分片失败：段退回无主、通道回收（同指派失败分支）。
+                    ledger.release(id);
+                    reg.kill(id);
+                    return false;
+                }
                 if let Some(arc) = reg.find(id) {
                     let gen = arc.lock().unwrap().gen;
                     schedule_sample(id, gen, reg, wakes);
@@ -930,18 +961,17 @@ fn dispatch_tail(
                 false
             }
         }
-        // Queue 或指派失败：尾巴留账本不动——在跑的流完成后的同一唤醒里自然接走。
+        // 排队赢/无候选 或指派失败：尾巴留账本不动——在跑的流完成后的同一唤醒里自然接走。
         _ => false,
     }
 }
 
 /// 给通道指派一段：打开分片文件、游标对齐磁盘、重置测速记账。
-fn start_span(ledger: &mut Ledger, reg: &Registry, id: u32, start: u64) {
-    let Some(arc) = reg.find(id) else { return };
-    let (f, have) = match cache::open_part_append(start) {
-        Ok(v) => v,
-        Err(_) => (cache::open_part_append(start).ok().map(|(f, _)| f).unwrap(), 0),
-    };
+/// 打开失败上抛（说得清的错，不再重试同一次 IO 后 unwrap 恐慌）。
+fn start_span(ledger: &mut Ledger, reg: &Registry, id: u32, start: u64) -> Result<(), String> {
+    let Some(arc) = reg.find(id) else { return Ok(()) };
+    let (f, have) =
+        cache::open_part_append(start).map_err(|e| format!("分片文件打开失败: {e}"))?;
     // 游标一次对齐到磁盘已有长度：从此账本是唯一真值，通道不存区间。
     ledger.resume(id, start, have);
     let mut g = arc.lock().unwrap();
@@ -956,6 +986,7 @@ fn start_span(ledger: &mut Ledger, reg: &Registry, id: u32, start: u64) {
     g.reconnects = 0;
     g.body = None;
     g.file = Some(f);
+    Ok(())
 }
 
 /// 给一条流挂测速定时器：每 500ms 到点发 Sample(id, gen)，主循环只算这一条。

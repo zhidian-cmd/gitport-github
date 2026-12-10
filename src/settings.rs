@@ -40,7 +40,7 @@ struct SettingsState {
 }
 
 /// 自定义镜像：url 反代地址、on 是否进链、template 用法模板（空=前缀拼接）。
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct WorkerMirror {
     pub url: String,
@@ -144,13 +144,11 @@ pub fn download_path() -> String {
 
 /// 保存下载目录（UI 选择或手填后调用）。
 pub fn set_download_path(p: String) -> Result<(), String> {
-    let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let prev = std::mem::replace(&mut *crate::util::lock(&state().download_path), p);
-    if let Err(e) = save_locked() {
-        *crate::util::lock(&state().download_path) = prev;
-        return Err(e);
-    }
-    Ok(())
+    save_with_rollback(
+        || crate::util::lock(&state().download_path).clone(),
+        |v| *crate::util::lock(&state().download_path) = v,
+        p,
+    )
 }
 
 /// 浏览器下载转交后是否弹出进度页（关=静默，文件照落保存目录）。
@@ -491,8 +489,8 @@ pub fn set_window_rect(l: i32, t: i32, w: i32, h: i32) -> Result<(), String> {
 }
 
 /// 开关统一写法：存内存+落盘；落盘失败仅当当前值仍为本次写入时回滚（防覆盖并发写入）。
-/// 布尔（set_flag）与数值（set_download_threads）共用同一套换值/落盘/回滚不变量。
-fn save_with_rollback<T: Copy + PartialEq>(
+/// 布尔（set_flag）、数值（set_download_threads）与字符串（set_download_path）共用同一不变量。
+fn save_with_rollback<T: Clone + PartialEq>(
     get: impl Fn() -> T,
     set: impl Fn(T),
     val: T,
@@ -500,7 +498,7 @@ fn save_with_rollback<T: Copy + PartialEq>(
     // 改内存与写盘须持同一把锁。
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let prev = get();
-    set(val);
+    set(val.clone());
     if let Err(e) = save_locked() {
         if get() == val {
             set(prev);
@@ -572,16 +570,7 @@ impl Serialize for LastIpTable {
 
 impl<'de> Deserialize<'de> for LastIpTable {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Shape {
-            Map(HashMap<String, String>),
-            List(Vec<(String, String)>),
-        }
-        Ok(match Shape::deserialize(d)? {
-            Shape::Map(map) => Self::from_marks(map),
-            Shape::List(list) => Self::from_marks(list),
-        })
+        Ok(Self::from_marks(HashMap::<String, String>::deserialize(d)?))
     }
 }
 
@@ -595,7 +584,7 @@ where
     Ok(T::deserialize(raw).unwrap_or_default())
 }
 
-/// 镜像注册表容错：字符串/对象/数组都认，整段写坏只丢该段。
+/// 镜像注册表容错：数组元素字符串/对象都认，整段写坏只丢该段。
 fn lenient_mirrors<'de, D>(d: D) -> Result<Vec<WorkerMirror>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -606,17 +595,7 @@ where
         Url(String),
         Full(WorkerMirror),
     }
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany {
-        Many(Vec<One>),
-        One(One),
-    }
-    let list: Vec<One> = match OneOrMany::deserialize(d) {
-        Ok(OneOrMany::Many(l)) => l,
-        Ok(OneOrMany::One(one)) => vec![one],
-        Err(_) => Vec::new(),
-    };
+    let list: Vec<One> = Vec::<One>::deserialize(d).unwrap_or_default();
     Ok(list
         .into_iter()
         .filter_map(|one| {
@@ -673,11 +652,8 @@ struct SettingsFile {
     last_pac: String, // 最后写入的 PAC URL，用于识别自身残留
     #[serde(deserialize_with = "lenient")]
     last_ip: LastIpTable, // 串发游标，恒全量键位、规范序
-    /// 镜像注册表：settings.json 永久记录；camelCase/snake_case 都认。
-    #[serde(
-        alias = "worker_mirrors",
-        deserialize_with = "lenient_mirrors"
-    )]
+    /// 镜像注册表：settings.json 永久记录。
+    #[serde(deserialize_with = "lenient_mirrors")]
     worker_mirrors: Vec<WorkerMirror>,
 }
 
@@ -685,25 +661,17 @@ fn settings_path() -> PathBuf {
     exe_dir().join("settings.json")
 }
 
-/// 坏 JSON 捞回：按 key:value 找字符串值，截断/缺引号/转义失败返回 None。
+/// 坏 JSON 捞回：按 key:value 找到值起点，交给 serde_json 流式解析器解一个 String
+/// （转义解码自带；截断/非字符串/缺字段一律 None，绝不编造）。
 fn salvage_str_field(raw: &str, key: &str) -> Option<String> {
     let pat = format!("\"{key}\"");
     let rest = &raw[raw.find(&pat)? + pat.len()..];
     let colon = rest.find(':')?;
-    let val = rest[colon + 1..].trim_start().strip_prefix('"')?;
-    let mut end = None;
-    let mut esc = false;
-    for (i, c) in val.char_indices() {
-        if esc {
-            esc = false;
-        } else if c == '\\' {
-            esc = true;
-        } else if c == '"' {
-            end = Some(i);
-            break;
-        }
-    }
-    serde_json::from_str::<String>(&format!("\"{}\"", &val[..end?])).ok()
+    let val = rest[colon + 1..].trim_start();
+    serde_json::Deserializer::from_str(val)
+        .into_iter::<String>()
+        .next()?
+        .ok()
 }
 
 pub fn load() {
@@ -720,7 +688,6 @@ pub fn load() {
                     // 从坏 JSON 捞回 gitProxyBackup 以便走还原。
                     let v = SettingsFile {
                         git_proxy_backup: salvage_str_field(raw, "gitProxyBackup")
-                            .or_else(|| salvage_str_field(raw, "git_proxy_backup"))
                             .unwrap_or_default(),
                         ..SettingsFile::default()
                     };
@@ -1217,70 +1184,40 @@ fn git_load_entries() -> Result<Vec<GitEntry>, String> {
 }
 
 /// 按字节清理：只删目标键且值是我们写的整行，其余字节原样；仅 git_map() 失败时兜底。
+/// 行识别复用 git_parse_line（与读取方 git_map 同一道工序）；解析不了的行原样保留。
 fn git_byte_scrub(path: &Path) -> Result<bool, String> {
     let raw = std::fs::read(path).map_err(|e| format!("读 .gitconfig 失败({e})"))?;
     let ours = git_proxy_url();
     let ca_str = exe_dir().join("ca.crt").to_string_lossy().to_string();
     let mut out: Vec<u8> = Vec::with_capacity(raw.len());
     let mut touched = false;
-    // 当前段：None=段外；Some((section, 可选 subsection))，键名拼法同 git_pairs。
+    // 当前段：None=段外；键名拼法同 git_split_key（section 小写，subsection 原样）。
     let mut section: Option<(String, Option<String>)> = None;
 
-    let mut start = 0usize;
-    while start < raw.len() {
-        let end = raw[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|p| start + p + 1)
-            .unwrap_or(raw.len());
-        let line = &raw[start..end]; // 含行尾，命中时整行丢弃
-        start = end;
-
-        // lossy 仅用于识别，不用于重写字节。
+    for line in raw.split_inclusive(|&b| b == b'\n') {
+        // lossy 仅用于识别，不用于重写字节；非 UTF-8/坏格式行一律原样保留。
         let body = String::from_utf8_lossy(line);
-        let t = body.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            let inner = t[1..t.len() - 1].trim();
-            let (sec, sub) = match inner.split_once('"') {
-                Some((s, rest)) => (
-                    s.trim().to_ascii_lowercase(),
-                    Some(
-                        rest.trim_end_matches('"')
-                            .replace("\\\"", "\"")
-                            .replace("\\\\", "\\"),
-                    ),
-                ),
-                None => (inner.to_ascii_lowercase(), None),
-            };
-            section = Some((sec, sub));
-            out.extend_from_slice(line);
-            continue;
-        }
-        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
-            out.extend_from_slice(line);
-            continue;
-        }
-        let Some((k, v)) = t.split_once('=') else {
-            out.extend_from_slice(line);
-            continue;
-        };
-        let key = k.trim().to_ascii_lowercase();
-        let mut value = v.trim();
-        if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-            value = &value[1..value.len() - 1];
-        }
-        let full = match &section {
-            Some((s, Some(sub))) => format!("{s}.{sub}.{key}"),
-            Some((s, None)) => format!("{s}.{key}"),
-            None => String::new(),
-        };
-        let unescaped = git_unescape(value).unwrap_or_else(|_| value.to_string());
-        let ours_line = (GIT_PROXY_KEYS.contains(&full.as_str()) && unescaped == ours)
-            || (GIT_CA_KEYS.contains(&full.as_str()) && unescaped == ca_str);
-        if ours_line {
-            touched = true; // 丢整行
-        } else {
-            out.extend_from_slice(line);
+        let body = body.trim_end_matches(['\n', '\r']);
+        match git_parse_line(body) {
+            Ok(GitLine::Section { section: s, sub }) => {
+                section = Some((s, sub));
+                out.extend_from_slice(line);
+            }
+            Ok(GitLine::Pair { key, value, .. }) => {
+                let full = match &section {
+                    Some((s, Some(sub))) => format!("{s}.{sub}.{key}"),
+                    Some((s, None)) => format!("{s}.{key}"),
+                    None => String::new(),
+                };
+                let ours_line = (GIT_PROXY_KEYS.contains(&full.as_str()) && value == ours)
+                    || (GIT_CA_KEYS.contains(&full.as_str()) && value == ca_str);
+                if ours_line {
+                    touched = true; // 丢整行
+                } else {
+                    out.extend_from_slice(line);
+                }
+            }
+            _ => out.extend_from_slice(line),
         }
     }
     if touched {
@@ -1453,14 +1390,10 @@ pub fn set_last_ips(marks: Vec<(String, String)>) {
 }
 
 pub fn autostart_enabled() -> bool {
-    let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_READ)
-    else {
-        return false;
-    };
-    let Ok(v) = key.get_value::<String, _>(RUN_VALUE) else {
-        return false;
-    };
-    autostart_exe_exists(&v)
+    autostart_state()
+        .ok()
+        .filter(|v| !v.is_empty())
+        .is_some_and(|v| autostart_exe_exists(&v))
 }
 
 fn parse_exe_path(cmdline: &str) -> Option<&str> {

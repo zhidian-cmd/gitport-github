@@ -32,18 +32,10 @@ fn memo_key(path: &str, query: Option<&str>) -> String {
 /// 跳转落点须为已知头像域（user-images/private-user-images/avatars.*.githubusercontent.com）。
 fn is_avatar_target(location: &str) -> bool {
     let host = location
-        .strip_prefix("https://")
-        .or_else(|| location.strip_prefix("http://"))
-        .and_then(|rest| rest.split(['/', '?', '#']).next())
-        .unwrap_or("");
-    let host = host
-        .rsplit('@')
-        .next()
-        .unwrap_or(host) // 剥 userinfo
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(|u| u.host().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
     host == "user-images.githubusercontent.com"
         || host == "private-user-images.githubusercontent.com"
         || (host.starts_with("avatars") && host.ends_with(".githubusercontent.com"))

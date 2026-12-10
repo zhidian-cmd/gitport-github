@@ -2,7 +2,6 @@
 //! 只管"造"，交付进池子收录；不查池、不分配。IP 测速（probe）也在此：借手拨号量延迟，回写登记处。
 
 pub mod hands;
-pub mod keys;
 pub mod probe;
 pub mod resolve;
 
@@ -478,7 +477,6 @@ pub(crate) async fn h2_dial(
 }
 
 /// 竞速腿带实测 dial_ms，胜者当场交付并收录池子。
-#[derive(Clone)]
 pub(crate) struct RaceLeg {
     pub ip: String,
     pub dial_ms: u64,

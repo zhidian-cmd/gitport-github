@@ -4,17 +4,16 @@
 use bytes::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
 
-/// 解码后的条目：规范化响应头 + 体（状态码恒 200——decode 对非 200 直接报错，不存常量）。
+/// 解码后的条目：规范化响应头 + 体（只收 200——写入侧恒 200，状态码不落盘）。
 pub(super) struct DiskEntry {
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body: Bytes,
 }
 
 /// 编码单条目；headers 与盘上 json 数组一一对应。
-pub(super) fn encode(key: &str, status: u16, headers: &[Vec<String>], body: &[u8]) -> Vec<u8> {
+pub(super) fn encode(key: &str, headers: &[Vec<String>], body: &[u8]) -> Vec<u8> {
     let header = serde_json::json!({
         "key": key,
-        "status": status,
         "headers": headers,
     });
     let hbytes = serde_json::to_vec(&header).expect("JSON 序列化不会失败");
@@ -25,7 +24,7 @@ pub(super) fn encode(key: &str, status: u16, headers: &[Vec<String>], body: &[u8
     buf
 }
 
-/// 解码单条目：校验长度/截断/元数据/键/状态。
+/// 解码单条目：校验长度/截断/元数据/键。
 pub(super) fn decode(raw: &[u8], want_key: &str) -> Result<DiskEntry, &'static str> {
     if raw.len() < 4 {
         return Err("文件过短");
@@ -38,13 +37,6 @@ pub(super) fn decode(raw: &[u8], want_key: &str) -> Result<DiskEntry, &'static s
     let header: serde_json::Value = serde_json::from_slice(&raw[4..end]).map_err(|_| "元数据损坏")?;
     if header.get("key").and_then(|k| k.as_str()) != Some(want_key) {
         return Err("哈希碰撞"); // 不服务错页
-    }
-    let Some(st) = header.get("status").and_then(|v| v.as_u64()) else {
-        return Err("状态码损坏");
-    };
-    let status = u16::try_from(st).map_err(|_| "状态码损坏")?;
-    if status != 200 {
-        return Err("条目非 200"); // 拦截页/304：当 miss
     }
     let Some(arr) = header.get("headers").and_then(|v| v.as_array()) else {
         return Err("头部字段损坏");
@@ -68,4 +60,17 @@ pub(super) fn decode(raw: &[u8], want_key: &str) -> Result<DiskEntry, &'static s
         headers,
         body: Bytes::copy_from_slice(&raw[end..]),
     })
+}
+
+/// 只读盘上条目的 key 字段（清点/失效用），不碰体；格式与 encode 同源。
+pub(super) fn read_key(p: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(p).ok()?;
+    let mut len_buf = [0u8; 4];
+    f.read_exact(&mut len_buf).ok()?;
+    let hlen = u32::from_be_bytes(len_buf) as usize;
+    let mut hbuf = vec![0u8; hlen];
+    f.read_exact(&mut hbuf).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&hbuf).ok()?;
+    v.get("key")?.as_str().map(str::to_string)
 }

@@ -36,8 +36,6 @@ pub(crate) struct ChanRec {
     pub(crate) dial_host: String,
     /// 首字节到达（相对被给出时刻，毫秒）。
     pub(crate) ttfb_ms: Option<u64>,
-    /// 首片 n0（仅赢家首条通道）。
-    pub(crate) head_bytes: Option<u64>,
     /// 每时刻平滑速度，最新在尾，外部一律取最新。
     pub(crate) speeds: VecDeque<f64>,
     /// 被给出时刻（TTFB 基准）。
@@ -161,7 +159,6 @@ pub(crate) fn spawn_chan(reg: &mut Registry, src: usize) -> u32 {
         url,
         dial_host,
         ttfb_ms: None,
-        head_bytes: None,
         speeds: VecDeque::new(),
         given_at: None,
         written: 0,

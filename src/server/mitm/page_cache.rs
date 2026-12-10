@@ -14,8 +14,6 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 /// 唯一缓存域：github.com。
 const CACHE_HOST: &str = "github.com";
 
-/// 骨架缓存上限 5MB，满则整盘重来。
-const PAGE_CACHE_MAX_BYTES: u64 = 1 * 1024 * 1024;
 const PAGE_CACHE_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const WORKER_CHANNEL_CAP: usize = 64; // 任务筐上限，满则丢弃
 
@@ -78,7 +76,6 @@ enum CacheMsg {
     Save {
         key: String,
         bytes: Bytes,
-        status: u16,
         hdrs: Vec<Vec<String>>,
     },
     /// 写操作后标过期 keep 快照（SWR）。
@@ -113,8 +110,8 @@ pub(super) fn cache_take<B>(
     req: &hyper::Request<B>,
     host: &str,
 ) -> Option<axum::response::Response<BoxBody>> {
-    if host != CACHE_HOST || req.method() != Method::GET || !cache_eligible(req, host) {
-        return None; // 直通场景走上游
+    if !cache_eligible(req, host) {
+        return None; // 直通场景走上游（准入已含 host+GET+no-cache 判定）
     }
     let path = req
         .uri()
@@ -137,16 +134,7 @@ pub(super) fn cache_take<B>(
                     fmt_size(body.len())
                 ));
             }
-            let pairs: Vec<_> = hdrs
-                .iter()
-                .filter_map(|pair| {
-                    Some((
-                        hyper::header::HeaderName::from_bytes(pair[0].as_bytes()).ok()?,
-                        hyper::header::HeaderValue::from_str(&pair[1]).ok()?,
-                    ))
-                })
-                .collect();
-            return Some(rebuild_cached_response(status, &pairs, body, "xhr"));
+            return Some(response_from_strings(status, &hdrs, body, Some("xhr")));
         }
     }
 
@@ -179,7 +167,7 @@ pub(super) fn cache_take<B>(
         (log)(&format!("[缓存] 页面快照过期, 交旧 + 后台重拉 {path}"));
         spawn_page_refetch(log, host, &key, &path, cookies);
     }
-    Some(rebuild_cached_response(StatusCode::OK.as_u16(), &hdrs, body, "hit"))
+    Some(rebuild_cached_response(StatusCode::OK.as_u16(), &hdrs, body, Some("hit")))
 }
 
 /// 大小显示：小正文按字节。
@@ -333,7 +321,7 @@ pub(super) async fn cache_put(
     // ② keep 骨架：仅首页 HTML，7 天跨会话。
     if keep_route(path, &ct_lower) && !soft_html {
         // 编码档按响应实际编码定。
-        return collect_and_submit_keep(log, req.uri(), host, false, resp).await;
+        return collect_and_submit_keep(log, req.uri(), host, resp).await;
     }
 
     // ③ XHR 内存缓存：搜索页整页 + 数据正文 + 软导航片段 15 分钟。
@@ -456,13 +444,8 @@ fn worker_loop(log: LogFn, rx: mpsc::Receiver<CacheTask>) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let dir = &task.dir;
             match task.msg {
-                CacheMsg::Save {
-                    key,
-                    bytes,
-                    status,
-                    hdrs,
-                } => {
-                    if let Err(e) = persist_page_entry_blocking(dir, &key, &bytes, status, &hdrs) {
+                CacheMsg::Save { key, bytes, hdrs } => {
+                    if let Err(e) = persist_page_entry_blocking(dir, &key, &bytes, &hdrs) {
                         (log)(&format!("[缓存] 后台写盘失败({e})，{key} 本次不缓存"));
                     }
                 }
@@ -479,25 +462,12 @@ fn worker_loop(log: LogFn, rx: mpsc::Receiver<CacheTask>) {
     }
 }
 
-/// 清盘 keep（超 5MB 整盘重来）并返回条目数；顺带删 pages/ 残留。
-fn wipe_pages(dir: &std::path::Path) -> usize {
-    let n = std::fs::read_dir(dir.join("keep"))
-        .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
-        .unwrap_or(0);
-    let _ = std::fs::remove_dir_all(dir.join("keep"));
-    let _ = std::fs::remove_dir_all(dir.join("tmp"));
-    let _ = std::fs::remove_dir_all(dir.join("pages"));
-    let _ = std::fs::create_dir_all(dir.join("keep"));
-    BYTES_SINCE_WIPE.store(0, Ordering::Relaxed);
-    n
-}
-
-/// 由 (status, 头, 体) 重建命中响应。
+/// 由 (status, 头, 体) 重建命中响应；tag=Some 时打 x-gitport-cache 标。
 fn rebuild_cached_response(
     status: u16,
     headers: &[(hyper::header::HeaderName, hyper::header::HeaderValue)],
     body: Bytes,
-    tag: &str,
+    tag: Option<&str>,
 ) -> axum::response::Response<BoxBody> {
     let mut hdrmap = hyper::HeaderMap::new();
     for (k, v) in headers {
@@ -508,11 +478,33 @@ fn rebuild_cached_response(
         .body(protocol::full_body(body))
         .unwrap();
     *resp.headers_mut() = hdrmap;
-    resp.headers_mut().insert(
-        "x-gitport-cache",
-        hyper::header::HeaderValue::from_str(tag).unwrap(),
-    );
+    if let Some(tag) = tag {
+        resp.headers_mut().insert(
+            "x-gitport-cache",
+            hyper::header::HeaderValue::from_str(tag).unwrap(),
+        );
+    }
     resp
+}
+
+/// 由 (status, 字符串头对, 体) 重建响应：坏头对跳过。tag 语义同上。
+/// XHR 内存命中与 shard 分段回放共用；字符串头对是缓存元数据的落盘/内存格式。
+pub(super) fn response_from_strings(
+    status: u16,
+    hdrs: &[Vec<String>],
+    body: Bytes,
+    tag: Option<&str>,
+) -> axum::response::Response<BoxBody> {
+    let pairs: Vec<_> = hdrs
+        .iter()
+        .filter_map(|pair| {
+            Some((
+                hyper::header::HeaderName::from_bytes(pair[0].as_bytes()).ok()?,
+                hyper::header::HeaderValue::from_str(&pair[1]).ok()?,
+            ))
+        })
+        .collect();
+    rebuild_cached_response(status, &pairs, body, tag)
 }
 
 /// 回放适配：客户端解得压缩就原样回放，解不了现解压交明文；解压失败当 miss。
@@ -605,11 +597,6 @@ fn session_fingerprint(cookies: Option<&str>) -> String {
         Some(sess) => format!("-cs{}", page_file_name(sess)),
         None => "-cloggedout".into(),
     }
-}
-
-/// 拒存日志用：键去掉 "GET host" 前缀，露出路径+查询。
-fn dbg_path(key: &str) -> &str {
-    key.split_once(' ').map(|(_, rest)| rest).unwrap_or(key)
 }
 
 /// keep 骨架键 = 方法 + host + 路径查询 + 变体；编码不分桶，回放按客户端解压能力适配。
@@ -905,13 +892,7 @@ fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: 
                 continue;
             }
             // ④ 覆盖入库，mtime 复新。
-            match write_entry_file(
-                &page_cache_dir(),
-                &key,
-                &bytes,
-                http::StatusCode::OK.as_u16(),
-                &hdrs,
-            ) {
+            match write_entry_file(&page_cache_dir(), &key, &bytes, &hdrs) {
                 Ok(_) => (log)(&format!(
                     "[缓存] 页面重拉完成, 快照已更新 (尝试 {attempt} 次)"
                 )),
@@ -927,13 +908,10 @@ fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: 
 #[cfg(test)]
 fn page_cache_get(key: &str) -> Option<axum::response::Response<BoxBody>> {
     let (hdrs, body) = load_disk_entry(key)?;
-    Some(rebuild_cached_response(StatusCode::OK.as_u16(), &hdrs, body, "hit"))
+    Some(rebuild_cached_response(StatusCode::OK.as_u16(), &hdrs, body, Some("hit")))
 }
 
 // ---------- 内部：容量管理 ----------
-
-/// 攒够 1MB 整盘重来（首页骨架量很小，1MB 足够，也顺带清掉旧残留）。
-static BYTES_SINCE_WIPE: AtomicU64 = AtomicU64::new(0);
 
 /// 清掉过期 keep（mtime 超过 7 天）；未过期的不动。写 keep 时顺带跑，免旧文件长期堆积。
 fn sweep_expired_keep(dir: &std::path::Path) {
@@ -958,47 +936,19 @@ fn sweep_expired_keep(dir: &std::path::Path) {
     }
 }
 
-fn maybe_wipe_on_growth(dir: &std::path::Path, written: usize) {
-    let pending = BYTES_SINCE_WIPE.fetch_add(written as u64, Ordering::Relaxed) + written as u64;
-    if pending >= PAGE_CACHE_MAX_BYTES {
-        // 并发越线只让一个去清。
-        if BYTES_SINCE_WIPE
-            .compare_exchange(pending, 0, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        {
-            wipe_pages(dir);
-        }
-    }
-}
-
-/// 条目落盘：tmp 写 + rename 原子覆盖。
+/// 条目落盘：原子覆盖（fsx::write_atomic：唯一名 tmp + rename，断电不留半截）。
 fn write_entry_file(
     dir: &std::path::Path,
     key: &str,
     body: &[u8],
-    status: u16,
     hdrs: &[Vec<String>],
 ) -> Result<(), String> {
-    let buf = super::entry::encode(key, status, hdrs, body);
-    // 记账口径 = 实际写入量；写前顺带清过期 keep。
+    let buf = super::entry::encode(key, hdrs, body);
+    // 写前顺带清过期 keep（7 天 mtime），免旧文件堆积。
     sweep_expired_keep(dir);
-    maybe_wipe_on_growth(dir, buf.len());
     let pages = entry_dir(dir);
-    let tmp = dir.join("tmp");
     std::fs::create_dir_all(&pages).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    // 纳秒时钟防重入。
-    let uniq = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = tmp.join(format!("{}.{uniq:x}", page_file_name(key)));
-    std::fs::write(&tmp_path, &buf).map_err(|e| e.to_string())?;
-    let final_path = pages.join(page_file_name(key));
-    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        e.to_string()
-    })
+    crate::fsx::write_atomic(&pages.join(page_file_name(key)), &buf).map_err(|e| e.to_string())
 }
 
 /// 页面缓存落盘统一入口（全量格式）。
@@ -1006,13 +956,12 @@ fn persist_page_entry_blocking(
     dir: &std::path::Path,
     key: &str,
     bytes: &[u8],
-    status: u16,
     hdrs: &[Vec<String>],
 ) -> Result<(), String> {
     if !ensure_cache_dir_with_acl(dir) {
         return Err("缓存目录创建失败".to_string());
     }
-    write_entry_file(dir, key, bytes, status, hdrs)
+    write_entry_file(dir, key, bytes, hdrs)
 }
 
 /// no-store 不落盘；private 不拒（已按会话分钥匙）。
@@ -1054,7 +1003,6 @@ async fn collect_and_submit_keep(
     log: &LogFn,
     uri: &http::Uri,
     host: &str,
-    search_page: bool,
     resp: axum::response::Response<BoxBody>,
 ) -> axum::response::Response<BoxBody> {
     let (mut parts, body) = resp.into_parts();
@@ -1101,23 +1049,14 @@ async fn collect_and_submit_keep(
             // 门检与重拉共用同一套。
             let reject = skeleton_reject_reason(&key, &bytes, enc, &parts.headers);
             if reject.is_none() {
-                let status = parts.status.as_u16();
                 worker_send(
                     CacheMsg::Save {
                         key: key.to_string(),
                         bytes: bytes.clone(), // Bytes 浅克隆，跨线程零拷贝
-                        status,
                         hdrs: cache_hdrs,
                     },
                     log,
                 );
-            } else if search_page {
-                // 拒存落日志。
-                (log)(&format!(
-                    "[缓存] 拒存 {} ({})",
-                    dbg_path(&key),
-                    reject.unwrap_or("未知原因")
-                ));
             }
             let mut rebuilt = hyper::Response::builder()
                 .status(parts.status)
@@ -1127,12 +1066,6 @@ async fn collect_and_submit_keep(
             rebuilt
         }
         Err(_) => {
-            if search_page {
-                (log)(&format!(
-                    "[缓存] 拒存 {} (正文收集失败: 上游流中断)",
-                    uri.path()
-                ));
-            }
             // 收集失败回 502。
             hyper::Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
@@ -1170,7 +1103,7 @@ fn invalidate_prefix_blocking(dir: &std::path::Path, host: &str, path: &str) -> 
     };
     for e in rd.flatten() {
         let p = e.path();
-        let Some(key) = read_page_key(&p) else {
+        let Some(key) = super::entry::read_key(&p) else {
             continue;
         };
         if !prefixes.iter().any(|pre| key.starts_with(pre)) {
@@ -1180,19 +1113,6 @@ fn invalidate_prefix_blocking(dir: &std::path::Path, host: &str, path: &str) -> 
         marked += 1;
     }
     marked
-}
-
-/// 只读页面文件 header 段取 key。
-fn read_page_key(p: &std::path::Path) -> Option<String> {
-    use std::io::Read as _;
-    let mut f = std::fs::File::open(p).ok()?;
-    let mut len_buf = [0u8; 4];
-    f.read_exact(&mut len_buf).ok()?;
-    let hlen = u32::from_be_bytes(len_buf) as usize;
-    let mut hbuf = vec![0u8; hlen];
-    f.read_exact(&mut hbuf).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&hbuf).ok()?;
-    v.get("key")?.as_str().map(str::to_string)
 }
 
 /// 写后失效入口：只投消息。
@@ -1209,7 +1129,6 @@ pub(super) fn invalidate_after_write(log: &LogFn, host: &str, path: &str) {
 /// 清空缓存（测试专用）。
 #[cfg(test)]
 fn page_cache_clear() {
-    BYTES_SINCE_WIPE.store(0, Ordering::Relaxed);
     lock(&XHR_CACHE).clear();
     XHR_BYTES.store(0, Ordering::Relaxed);
     let dir = page_cache_dir();

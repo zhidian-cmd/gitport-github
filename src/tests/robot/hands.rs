@@ -10,35 +10,6 @@ fn tmp_seq() -> usize {
     TMP_SEQ.fetch_add(1, Ordering::SeqCst)
 }
 
-#[test]
-fn merge_addrs_dedupes_and_filters_bogon() {
-    let p = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
-    // 顺序=来源先后：系统 DNS 的先来先占，后续来源只补新面。
-    let out = merge_addrs(vec![
-        vec![p("104.16.1.1"), p("104.16.1.2")],
-        vec![p("104.16.1.1"), p("10.0.0.5"), p("104.16.1.3")],
-        vec![p("104.16.1.1")],
-    ]);
-    assert_eq!(
-        out,
-        vec![p("104.16.1.1"), p("104.16.1.2"), p("104.16.1.3")],
-        "去重 + 内网/保留地址拒收"
-    );
-    assert!(merge_addrs(vec![]).is_empty(), "全灭返回空");
-}
-
-#[test]
-fn parse_doh_json_extracts_a_records() {
-    // 只取 type==1 的 A 记录；AAAA/畸形条目忽略；无 Answer = 空。
-    let body = br#"{"Status":0,"Answer":[
-        {"name":"a.com","type":28,"data":"::1"},
-        {"name":"a.com","type":1,"data":"1.2.3.4"},
-        {"name":"a.com","type":1,"data":"not-an-ip"}]}"#;
-    let out = parse_doh_json(body).unwrap();
-    assert_eq!(out, vec!["1.2.3.4".parse::<std::net::IpAddr>().unwrap()]);
-    assert!(parse_doh_json(br#"{"Status":2}"#).unwrap().is_empty());
-}
-
 const OFFICIAL_HOST: &str = "foobar.com";
 
 pub(crate) fn boring_test_dir() -> Option<std::path::PathBuf> {

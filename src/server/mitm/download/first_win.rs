@@ -5,10 +5,9 @@
 use super::HEAD_BUDGET;
 use crate::pool::ledger::H2Upstream;
 use crate::server::protocol::BoxBody;
-use crate::server::upstream::{self, BROWSER_UA};
+use crate::server::upstream;
 use crate::util::LogFn;
 use bytes::Bytes;
-use futures_util::future::join_all;
 use http_body_util::BodyExt;
 use std::io::Write as _;
 use std::sync::atomic::Ordering;
@@ -19,16 +18,6 @@ use tokio::sync::mpsc;
 const FIRST_FRAME_BUDGET: Duration = Duration::from_secs(12);
 /// 赢家半路断，整条重来几次。
 const MAX_ATTEMPTS: u32 = 2;
-/// 显示采样周期。
-const SAMPLE_TICK: Duration = Duration::from_millis(100);
-
-/// 速度采样任务守卫：run() 任何 return 随 Drop 掐掉，不留残余任务继续刷速度。
-struct SamplerGuard(tokio::task::JoinHandle<()>);
-impl Drop for SamplerGuard {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
 
 /// 抢赢的源：数据 + 总长 + 服务器给的文件名 + 首帧 + 余下的体。
 struct First {
@@ -96,13 +85,7 @@ async fn race(chans: Vec<(usize, H2Upstream, String)>, log: &LogFn) -> Result<Fi
         let tx = tx.clone();
         let log = log.clone();
         handles.push(tokio::spawn(async move {
-            let req = match hyper::Request::builder()
-                .method(http::Method::GET)
-                .uri(&url)
-                .header(http::header::USER_AGENT, BROWSER_UA)
-                .header(http::header::RANGE, format!("bytes=0-{RANGE_END}"))
-                .body(crate::server::protocol::empty_body())
-            {
+            let req = match super::range_req(&url, 0, RANGE_END + 1) {
                 Ok(r) => r,
                 Err(e) => {
                     (log)(&format!("[首包胜出] 源{src} 请求构造失败: {e}"));
@@ -178,59 +161,20 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
     super::TOTAL_DONE.store(0, Ordering::Relaxed);
     // 独立速度采样：每 100ms 读一次总落盘字节，差值 ÷ 实际经过时间。
     // 字节不涨速度就归零，不再被一大帧撑出的旧值顶在半空。
-    let _sampler = SamplerGuard(tokio::spawn(async move {
-        let mut prev = super::TOTAL_DONE.load(Ordering::Relaxed);
-        let mut at = Instant::now();
-        loop {
-            tokio::time::sleep(SAMPLE_TICK).await;
-            let now_at = Instant::now();
-            let elapsed = now_at.duration_since(at).as_secs_f64();
-            let now = super::TOTAL_DONE.load(Ordering::Relaxed);
-            let speed = (now.saturating_sub(prev) as f64 / elapsed.max(0.001)) as u64;
-            prev = now;
-            at = now_at;
-            super::set_status(|s| s.speed = speed);
-        }
-    }));
+    let _sampler = super::spawn_speed_sampler(|speed, _| super::set_status(|s| s.speed = speed));
 
-    // 源清单：带 token 的私有包只走直连，token 不给镜像。
+    // 源清单 + 探路：带 token 的私有包只走直连（不给镜像），其余走公共入口。
     let token = has_token(url);
-    let mut sources: Vec<(String, String)> = if token {
-        Vec::new()
-    } else {
-        crate::settings::worker_mirrors()
-            .into_iter()
-            .filter(|w| w.on && !w.invalid)
-            .map(|w| {
-                (
-                    super::host_of(&w.url),
-                    super::mirror_url(&w.url, &w.template, url),
-                )
-            })
-            .collect()
-    };
-    let direct_url = super::resolve_final(url, log).await;
-    sources.push(("直连".to_string(), direct_url));
-    if token {
-        (log)("[首包胜出] 链接带 token, 只走直连");
-    }
-
-    // 每源取一条池连接：有的话直接复用，没有才拨。
-    let connects = join_all(sources.iter().map(|(label, murl)| {
-        let dial_host = super::host_of(murl);
-        let log = log.clone();
-        async move {
-            let up = super::probe::open_source(&dial_host, &log).await;
-            (label.clone(), murl.clone(), up)
-        }
-    }))
-    .await;
+    let connects = super::collect_sources(url, !token, false, log).await;
     let mut built: Vec<(String, String, H2Upstream)> = Vec::new();
-    for (label, murl, up) in connects {
+    for (label, murl, _dial, up) in connects {
         match up {
             Ok(up) => built.push((label, murl, up)),
             Err(e) => (log)(&format!("[首包胜出] {label} 建连失败: {e}")),
         }
+    }
+    if token {
+        (log)("[首包胜出] 链接带 token, 只走直连");
     }
     if built.is_empty() {
         return Err("没有来源建连成功".to_string());

@@ -95,7 +95,6 @@ fn rate_reads_series_newest_only() {
         url: String::new(),
         dial_host: String::new(),
         ttfb_ms: Some(1),
-        head_bytes: None,
         speeds: VecDeque::from(vec![100.0, 250.0, 500.0]),
         given_at: None,
         written: 0,

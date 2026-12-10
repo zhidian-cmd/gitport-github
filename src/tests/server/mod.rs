@@ -245,13 +245,13 @@ fn bogon_filter_blocks_loopback_and_private_ranges() {
         "fd00::9",
         "ff02::1",
     ] {
-        assert!(crate::robot::hands::bogon_addr(p(bad)), "{bad} 必须判为保留地址");
+        assert!(crate::robot::resolve::bogon_addr(p(bad)), "{bad} 必须判为保留地址");
     }
     // v4-mapped 内网地址折回 v4 判，不因 v6 形状漏过。
-    assert!(crate::robot::hands::bogon_addr(p("::ffff:127.0.0.1")));
-    assert!(crate::robot::hands::bogon_addr(p("::ffff:10.0.0.5")));
+    assert!(crate::robot::resolve::bogon_addr(p("::ffff:127.0.0.1")));
+    assert!(crate::robot::resolve::bogon_addr(p("::ffff:10.0.0.5")));
     for ok in ["140.82.121.3", "185.199.110.133", "2606:50c0:8000::153"] {
-        assert!(!crate::robot::hands::bogon_addr(p(ok)), "{ok} 是合法 GitHub 边缘地址");
+        assert!(!crate::robot::resolve::bogon_addr(p(ok)), "{ok} 是合法 GitHub 边缘地址");
     }
 }
 
@@ -274,7 +274,7 @@ fn bogon_filter_blocks_cgnat_and_reserved_ranges() {
         "2002:0a00:0001::1",           // 6to4 内嵌 10.0.0.1
         "2001:0:808:808:0:0:80ff:fffe", // Teredo 客户端内嵌 127.0.0.1
     ] {
-        assert!(crate::robot::hands::bogon_addr(p(bad)), "{bad} 必须判为内网/保留地址");
+        assert!(crate::robot::resolve::bogon_addr(p(bad)), "{bad} 必须判为内网/保留地址");
     }
     for ok in [
         "8.8.8.8",
@@ -282,7 +282,7 @@ fn bogon_filter_blocks_cgnat_and_reserved_ranges() {
         "185.199.110.133",
         "2606:50c0:8000::153",
     ] {
-        assert!(!crate::robot::hands::bogon_addr(p(ok)), "{ok} 是合法公网地址");
+        assert!(!crate::robot::resolve::bogon_addr(p(ok)), "{ok} 是合法公网地址");
     }
 }
 

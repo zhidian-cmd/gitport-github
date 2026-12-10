@@ -79,19 +79,32 @@ pub fn existing_parts() -> Vec<(u64, u64)> {
     out
 }
 
-/// 连续性检查（预检与合并共用）：分片必须从 0 起首尾相接；返回拼接总长。
+/// 起点推进校验：start 必须恰等于期望游标（缺口/重叠即 Err）。cache 与 shard_fetch 拼装共用。
+pub(crate) fn check_sequential(start: u64, expect: u64) -> Result<(), String> {
+    if start != expect {
+        return Err(format!(
+            "分片不连续: 期望起点 {expect}, 实得 {start} (缺口 {}, 重叠 {})",
+            start.saturating_sub(expect),
+            expect.saturating_sub(start)
+        ));
+    }
+    Ok(())
+}
+
+/// 连续性检查（合并自检用）：分片必须从 0 起首尾相接；返回拼接总长。
 fn contiguous_len(parts: &[(u64, u64)]) -> Result<u64, String> {
     let mut expect = 0u64;
     for (start, len) in parts {
-        super::merge::check_sequential(*start, expect)?;
+        check_sequential(*start, expect)?;
         expect += len;
     }
     Ok(expect)
 }
 
-/// 合并前自检：分片首尾相接、且总长恰为 total。
-/// 在动目标文件之前把缺口/重叠精确报出来，不写半个坏文件。
-pub fn verify_parts(total: u64) -> Result<(), String> {
+/// 合并：所有片按起点排序拼进目标文件，返回最终大小。
+/// 动目标文件之前先自检（首尾相接 + 总长恰为 total），缺口/重叠/总长不符
+/// 精确报出来，不写半个坏文件。
+pub fn merge(target: &Path, total: u64) -> Result<u64, String> {
     let parts = existing_parts();
     if parts.is_empty() {
         return Err("没有可合并的分片".to_string());
@@ -103,17 +116,6 @@ pub fn verify_parts(total: u64) -> Result<(), String> {
             total.abs_diff(got)
         ));
     }
-    Ok(())
-}
-
-/// 合并：所有片按起点排序拼进目标文件，返回最终大小。
-/// 分片必须从 0 起首尾相接，有缺口/重叠直接报错，不静默拼出坏文件。
-pub fn merge(target: &Path) -> Result<u64, String> {
-    let parts = existing_parts();
-    if parts.is_empty() {
-        return Err("没有可合并的分片".to_string());
-    }
-    contiguous_len(&parts).map_err(|e| format!("分片不连续: {e}"))?;
     let mut out = File::create(target).map_err(|e| format!("创建目标文件失败: {e}"))?;
     let mut written = 0u64;
     for (start, _len) in parts {

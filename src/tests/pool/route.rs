@@ -137,15 +137,14 @@ fn classification_is_hardcoded() {
     assert!(is_managed("docs.github.com"));
 }
 
-/// PAC 名单：全部路由行走代理，直连列表恒空（github 族没有直连行）。
+/// PAC 名单：全部路由行走代理（直连列表已删，github 族没有直连行）。
 #[test]
 fn pac_lists_proxy_only() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::pool::install_seed_routes();
-    let (proxy, direct) = pac_lists();
-    assert!(direct.is_empty(), "直连列表恒空");
+    let proxy = pac_lists();
     assert!(
         proxy.contains(&"githubusercontent.com".to_string()),
         "裸键进代理名单: {proxy:?}"

@@ -49,6 +49,11 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
     let obj = root.as_object()?;
     let mut doc = TopoDoc::default();
     let mut salvaged = false;
+    let say = |msg: String| {
+        if let Some(l) = log {
+            l(&msg);
+        }
+    };
 
     // ips：节点实测数据。
     if let Some(ips) = obj.get("ips") {
@@ -56,9 +61,7 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
             Ok(v) => doc.ips = v,
             Err(e) => {
                 salvaged = true;
-                if let Some(l) = log {
-                    l(&format!("[串发] routes.json ips 段写坏({e}), 该段丢弃"));
-                }
+                say(format!("[串发] routes.json ips 段写坏({e}), 该段丢弃"));
             }
         }
     }
@@ -74,32 +77,24 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
                             Some(host) => {
                                 if doc.content.iter().any(|c| c == host) {
                                     salvaged = true;
-                                    if let Some(l) = log {
-                                        l(&format!("[串发] routes[content] 重复域名 {host}, 该行丢弃"));
-                                    }
+                                    say(format!("[串发] routes[content] 重复域名 {host}, 该行丢弃"));
                                     continue;
                                 }
                                 doc.content.push(host.to_string());
                             }
                             None => {
                                 salvaged = true;
-                                if let Some(l) = log {
-                                    l(&format!("[串发] routes[content] 有空域名, 该行丢弃"));
-                                }
+                                say("[串发] routes[content] 有空域名, 该行丢弃".into());
                             }
                         }
                     }
                 } else {
                     salvaged = true;
-                    if let Some(l) = log {
-                        l("[串发] routes[content] 格式不对, 该段丢弃");
-                    }
+                    say("[串发] routes[content] 格式不对, 该段丢弃".into());
                 }
             } else {
                 // 旧分组 session/download、扁平键、其他手写段：一律停读不炸。
-                if let Some(l) = log {
-                    l(&format!("[串发] routes.json routes[{key}] 段已停读(行由 ips 段自动派生)"));
-                }
+                say(format!("[串发] routes.json routes[{key}] 段已停读(行由 ips 段自动派生)"));
             }
         }
     }
@@ -114,9 +109,7 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
             }
             let Some(list) = ips.as_array() else {
                 salvaged = true;
-                if let Some(l) = log {
-                    l(&format!("[串发] memo[{host}] 格式不对, 该行丢弃"));
-                }
+                say(format!("[串发] memo[{host}] 格式不对, 该行丢弃"));
                 continue;
             };
             let ips: Vec<String> = list
@@ -137,9 +130,7 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
     // 镜像唯一真源是 settings.workerMirrors 注册表，一律停读。
     for k in obj.keys() {
         if k.starts_with("mirrors") {
-            if let Some(l) = log {
-                l(&format!("[串发] routes.json {k} 段已停读(旧格式), 镜像按注册表重建"));
-            }
+            say(format!("[串发] routes.json {k} 段已停读(旧格式), 镜像按注册表重建"));
         }
     }
     // 测速值兼容：顶层旧键 {ip: ms} 迁移到节点标量（IpSpec.latency）；新布局自带节点标量。
@@ -265,39 +256,6 @@ fn memo_evict(host: &str, ip: &str) {
     save_routes_now();
 }
 
-/// 旧 settings.dnsMemo 一次性迁移：读 settings.json 的 dnsMemo 键并入 memo。
-/// 此后 settings 不再写该键（下次保存自然消失）。
-fn migrate_legacy_dns_memo() {
-    let Some(dir) = lock(&SERIAL_DIR).clone() else { return };
-    let path = dir.join("settings.json");
-    let Ok(raw) = std::fs::read_to_string(&path) else { return };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
-    let Some(serde_json::Value::Object(map)) = v.get("dnsMemo") else { return };
-    let mut g = memo_lock();
-    let mut migrated = 0usize;
-    for (host, ips) in map {
-        if g.contains_key(host) {
-            continue; // memo 已有：以 routes.json 为准
-        }
-        let Some(list) = ips.as_array() else { continue };
-        let ips: Vec<String> = list
-            .iter()
-            .filter_map(|x| x.as_str().map(str::to_string))
-            .take(MEMO_IPS_CAP)
-            .collect();
-        if !ips.is_empty() {
-            g.insert(host.clone(), ips);
-            migrated += 1;
-        }
-    }
-    drop(g);
-    if migrated > 0 {
-        if let Some(l) = lock(&SERIAL_LOG).as_ref() {
-            l(&format!("[串发] settings.dnsMemo 迁移 {migrated} 条进 routes.json memo 段"));
-        }
-    }
-}
-
 fn write_routes_file(path: &Path) {
     let _guard = ROUTES_SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let data = encode_routes();
@@ -389,15 +347,14 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     let need_write = !healthy || dropped > 0;
     route::install(nodes, doc.content);
     crate::robot::hands::serial_install(&last_ip);
-    // memo 播种：routes.json memo 段 + 旧 settings.dnsMemo 一次性迁移。
+    // memo 播种：routes.json memo 段。
     {
         let mut g = memo_lock();
         for (host, ips) in doc.memo {
             g.insert(host, ips);
         }
     }
-    migrate_legacy_dns_memo();
-    // 只有读不到/内容坏才写盘；健康启动一个字节都不动（迁移落盘除外）。
+    // 只有读不到/内容坏才写盘；健康启动一个字节都不动。
     if need_write {
         write_routes_file(&path);
     }

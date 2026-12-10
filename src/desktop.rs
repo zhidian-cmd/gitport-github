@@ -82,41 +82,6 @@ fn tray_send(ev: AppEvent) {
     }
 }
 
-/// 当前进程完整性级别；低于 shell 时 Shell_NotifyIcon 会被 UIPI 拒（err=5）。
-unsafe fn current_il() -> u32 {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Security::{
-        GetSidSubAuthority, GetTokenInformation, TokenIntegrityLevel, SID_AND_ATTRIBUTES,
-        TOKEN_QUERY,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    unsafe {
-        let mut tok = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
-            return 0;
-        }
-        let mut need = 0u32;
-        let _ = GetTokenInformation(tok, TokenIntegrityLevel, None, 0, &mut need);
-        if need == 0 {
-            return 0;
-        }
-        let mut buf = vec![0u8; need as usize];
-        if GetTokenInformation(
-            tok,
-            TokenIntegrityLevel,
-            Some(buf.as_mut_ptr() as *mut _),
-            need,
-            &mut need,
-        )
-        .is_err()
-        {
-            return 0;
-        }
-        let sa = &*(buf.as_ptr() as *const SID_AND_ATTRIBUTES);
-        *GetSidSubAuthority(sa.Sid, 0)
-    }
-}
-
 /// 挂图标，返回 (成功, GetLastError)。
 unsafe fn tray_add(
     hwnd: windows::Win32::Foundation::HWND,
@@ -159,18 +124,16 @@ fn tray_self_check(
     hwnd: windows::Win32::Foundation::HWND,
     hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
 ) -> Option<String> {
-    let probe = tray_rect(hwnd);
-    if !probe.starts_with("GetRect 失败") {
+    if tray_rect(hwnd).is_ok() {
         return None;
     }
     tray_delete(hwnd);
     let (ok, err) = unsafe { tray_add(hwnd, hicon) };
     if ok {
-        let again = tray_rect(hwnd);
-        if !again.starts_with("GetRect 失败") {
-            return None;
+        match tray_rect(hwnd) {
+            Ok(_) => return None,
+            Err(e) => return Some(format!("重加后仍查不到: {e}")),
         }
-        return Some(format!("重加后仍查不到: {again}"));
     }
     use windows::Win32::UI::WindowsAndMessaging::SetTimer;
     let _ = unsafe { SetTimer(Some(hwnd), TRAY_RETRY_TIMER, 2000, None) };
@@ -178,7 +141,9 @@ fn tray_self_check(
 }
 
 /// 问系统要图标矩形：拿到才算真进了通知区。
-fn tray_rect(hwnd: windows::Win32::Foundation::HWND) -> String {
+fn tray_rect(
+    hwnd: windows::Win32::Foundation::HWND,
+) -> Result<(i32, i32), String> {
     use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
     let id = NOTIFYICONIDENTIFIER {
         cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
@@ -187,8 +152,8 @@ fn tray_rect(hwnd: windows::Win32::Foundation::HWND) -> String {
         guidItem: Default::default(),
     };
     match unsafe { Shell_NotifyIconGetRect(&id) } {
-        Ok(r) => format!("已入通知区 ({}, {})", r.left, r.top),
-        Err(e) => format!("GetRect 失败 {e}"),
+        Ok(r) => Ok((r.left, r.top)),
+        Err(e) => Err(format!("GetRect 失败 {e}")),
     }
 }
 
@@ -390,7 +355,13 @@ fn spawn_tray(
                     // 等 200ms 再反查真实位置。
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     match tray_self_check(hwnd, hicon) {
-                        None => note(format!("[启动] 托盘: {}", tray_rect(hwnd))),
+                        None => {
+                            let msg = match tray_rect(hwnd) {
+                                Ok((x, y)) => format!("已入通知区 ({x}, {y})"),
+                                Err(e) => e,
+                            };
+                            note(format!("[启动] 托盘: {msg}"));
+                        }
                         Some(why) => {
                             note(format!("[启动] 托盘: 自检未通过 —— {why}, 后台重试中"));
                             SetTimer(Some(hwnd), TRAY_RETRY_TIMER, 2000, None);
@@ -398,8 +369,7 @@ fn spawn_tray(
                     }
                 } else {
                     note(format!(
-                        "[启动] 托盘: 注册失败 err={err} (进程完整性 {}), 后台重试中{}",
-                        current_il(),
+                        "[启动] 托盘: 注册失败 err={err}, 后台重试中{}",
                         if err == 5 { "；若 WebView2 也报拒绝访问, 检查 exe 目录是否被设了完整性标签(icacls 看 Mandatory Label)" } else { "" }
                     ));
                     // shell 未就绪交定时器每 2s 重挂。
@@ -438,19 +408,21 @@ static SINGLE_MUTEX: Mutex<Option<SingleMutexHandle>> = Mutex::new(None);
 static EVENT_PROXY: std::sync::OnceLock<tao::event_loop::EventLoopProxy<AppEvent>> =
     std::sync::OnceLock::new();
 
-pub fn show_via_proxy() -> bool {
+/// 向主事件循环投递事件；事件循环未起（false）调用方自行兜底。
+fn proxy_send(ev: AppEvent) -> bool {
     EVENT_PROXY
         .get()
-        .map(|p| p.send_event(AppEvent::ShowWindow).is_ok())
+        .map(|p| p.send_event(ev).is_ok())
         .unwrap_or(false)
+}
+
+pub fn show_via_proxy() -> bool {
+    proxy_send(AppEvent::ShowWindow)
 }
 
 /// 浏览器下载转交的弹窗：开托盘里的 GitPort 窗口并让页面切到下载页。
 pub fn show_download_via_proxy() -> bool {
-    EVENT_PROXY
-        .get()
-        .map(|p| p.send_event(AppEvent::ShowDownload).is_ok())
-        .unwrap_or(false)
+    proxy_send(AppEvent::ShowDownload)
 }
 
 /// 界面已死（WebView2 失败且窗口没了）的实例必须让位。
@@ -459,9 +431,7 @@ pub fn ui_dead() -> bool {
 }
 
 pub fn quit_via_proxy() {
-    if let Some(p) = EVENT_PROXY.get() {
-        let _ = p.send_event(AppEvent::RequestQuit);
-    }
+    let _ = proxy_send(AppEvent::RequestQuit);
 }
 
 pub fn already_running() -> bool {

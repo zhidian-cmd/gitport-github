@@ -14,16 +14,16 @@ fn deal_spans_covers_remaining_equally() {
     let total = 10 * MB;
     let spans = deal_spans(head, total, 4);
     assert_eq!(spans.len(), 4);
-    assert_eq!(spans[0].start, head, "首段从首片之后起");
-    assert_eq!(spans[3].end, total, "末段吃到总长");
+    assert_eq!(spans[0].0, head, "首段从首片之后起");
+    assert_eq!(spans[3].1, total, "末段吃到总长");
     // 首尾相接、无缝覆盖。
     for w in spans.windows(2) {
-        assert_eq!(w[0].end, w[1].start, "段必须首尾相接");
+        assert_eq!(w[0].1, w[1].0, "段必须首尾相接");
     }
-    let covered: u64 = spans.iter().map(|s| s.end - s.start).sum();
+    let covered: u64 = spans.iter().map(|(s, e)| e - s).sum();
     assert_eq!(covered, total - head, "精确覆盖剩余");
     // 等长。
-    let lens: Vec<u64> = spans.iter().map(|s| s.end - s.start).collect();
+    let lens: Vec<u64> = spans.iter().map(|(s, e)| e - s).collect();
     assert!(lens[..3].iter().all(|l| *l == lens[0]), "前段等长: {lens:?}");
     assert!(lens[3] >= lens[0], "末段带零头不小于等长: {lens:?}");
 }
@@ -33,11 +33,11 @@ fn deal_spans_edges() {
     // 单段。
     let one = deal_spans(8 * 1024, 10 * MB, 1);
     assert_eq!(one.len(), 1);
-    assert_eq!((one[0].start, one[0].end), (8 * 1024, 10 * MB));
+    assert_eq!(one[0], (8 * 1024, 10 * MB));
     // 剩余不足以每源 1 字节 → 退化一段。
     let tiny = deal_spans(8 * 1024, 8 * 1024 + 5, 11);
     assert_eq!(tiny.len(), 1);
-    assert_eq!((tiny[0].start, tiny[0].end), (8 * 1024, 8 * 1024 + 5));
+    assert_eq!(tiny[0], (8 * 1024, 8 * 1024 + 5));
     // 零剩余 → 空。
     assert!(deal_spans(100, 100, 4).is_empty());
 }
@@ -126,21 +126,21 @@ fn dispatch_prefers_fastest_queue_over_building() {
     // 块 10MB：排队流 5MB/s → ect 2s；开新流 10MB/s + 爬坡500ms → ect 1.5s，开新更快。
     let queue = vec![(0u32, 5.0 * MB as f64, 0, 0)];
     let build = vec![(0usize, 10.0 * MB as f64, 500)];
-    assert_eq!(plan_dispatch(10 * MB, &queue, &build), Some(Assignee::Build(0)));
+    assert_eq!(plan_dispatch(10 * MB, &queue, &build), Some(0));
     // 排队流 20MB/s → ect 0.5s，快过开新 → 排队赢（尾巴留账本）。
     let queue = vec![(0u32, 20.0 * MB as f64, 0, 0)];
-    assert_eq!(plan_dispatch(10 * MB, &queue, &build), Some(Assignee::Queue));
+    assert_eq!(plan_dispatch(10 * MB, &queue, &build), None);
 }
 
 #[test]
 fn dispatch_queue_accounts_inflight_and_ramp() {
     // 同速 5MB/s：在途 2MB 的 ect 比在途 0 的大；爬坡大的也大。
     let a = vec![(0u32, 5.0 * MB as f64, 2 * MB, 0), (1u32, 5.0 * MB as f64, 0, 0)];
-    assert_eq!(plan_dispatch(MB, &a, &[]), Some(Assignee::Queue)); // 都是 Queue，比的是 ect 胜者但不产生动作
+    assert_eq!(plan_dispatch(MB, &a, &[]), None); // 排队赢 = 不产生动作
     // 同在途：爬坡 500ms 的 ect 高，输给无爬坡（都用 Build 作对照才可区分赢家来源）。
     let build = vec![(9usize, 5.0 * MB as f64, 0)];
     let q = vec![(0u32, 5.0 * MB as f64, 0, 500)];
-    assert_eq!(plan_dispatch(10 * MB, &q, &build), Some(Assignee::Build(9)),
+    assert_eq!(plan_dispatch(10 * MB, &q, &build), Some(9),
         "排队带 500ms 爬坡 → ect 2.5s，开新 2s 胜");
 }
 
@@ -152,7 +152,7 @@ fn dispatch_skips_unsampled_candidates() {
     assert_eq!(plan_dispatch(10 * MB, &queue, &build), None, "全无样本 → 等下轮");
     // 有样本的照常参选。
     let build = vec![(0usize, 5.0 * MB as f64, 0)];
-    assert_eq!(plan_dispatch(10 * MB, &queue, &build), Some(Assignee::Build(0)));
+    assert_eq!(plan_dispatch(10 * MB, &queue, &build), Some(0));
 }
 
 #[test]
@@ -160,9 +160,9 @@ fn dispatch_small_piece_queue_beats_build() {
     // 碎尾 100KB：开新爬坡 1s → ect≈1.02s；排队 5MB/s 在途0 → ect 0.02s，排队赢。
     let queue = vec![(0u32, 5.0 * MB as f64, 0, 0)];
     let build = vec![(0usize, 10.0 * MB as f64, 1000)];
-    assert_eq!(plan_dispatch(100 * 1024, &queue, &build), Some(Assignee::Queue));
+    assert_eq!(plan_dispatch(100 * 1024, &queue, &build), None);
     // 没有排队候选：碎尾也只能开新流。
-    assert_eq!(plan_dispatch(100 * 1024, &[], &build), Some(Assignee::Build(0)));
+    assert_eq!(plan_dispatch(100 * 1024, &[], &build), Some(0));
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn dispatch_queue_inflight_too_big_loses_to_build() {
     // 极小片 + 排队在途大 → ect 被在途撑大，开新流胜。
     let build = vec![(0usize, 10.0 * MB as f64, 900)];
     let queue = vec![(7u32, 4.0 * MB as f64, 8 * MB, 0)];
-    assert_eq!(plan_dispatch(100 * 1024, &queue, &build), Some(Assignee::Build(0)));
+    assert_eq!(plan_dispatch(100 * 1024, &queue, &build), Some(0));
 }
 
 #[test]
@@ -178,14 +178,6 @@ fn expand_floor_is_ramp_times_speed() {
     // 地板 = 爬坡×速度：500ms 爬坡、1MB/s → 512KB；无爬坡时地板为 0。
     assert_eq!(expand_min_remain(500, MB as f64), MB / 2);
     assert_eq!(expand_min_remain(0, MB as f64), 0);
-}
-
-#[test]
-fn span_is_half_open() {
-    let a = Span { start: 5, end: 5 };
-    let b = Span { start: 5, end: 10 };
-    assert_eq!(a.end - a.start, 0, "空段");
-    assert_eq!(b.end - b.start, 5);
 }
 
 /// 静默宽限公式：max(2s, 4×赢家首字节时间)。

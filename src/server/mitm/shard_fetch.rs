@@ -1,6 +1,6 @@
 //! 通用分片拉取器：总机送来的资产单，给 URL 还完整内容；h2 通道并发拉满换速度。
 //! 做法：128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并不落盘；重试一次仍败回 502。
-use super::download::merge;
+use super::download::cache::check_sequential;
 use super::plain_502;
 use crate::server::protocol::{self, BoxBody, Incoming};
 use crate::server::upstream;
@@ -84,7 +84,12 @@ async fn fetch_full(
     // ③ 304：浏览器缓存仍有效，原样回（空体）。
     if parts.status == StatusCode::NOT_MODIFIED {
         let hdrs = replay_headers(&parts.headers, 0);
-        return Ok(build_response(StatusCode::NOT_MODIFIED, hdrs, Bytes::new()));
+        return Ok(super::page_cache::response_from_strings(
+            StatusCode::NOT_MODIFIED.as_u16(),
+            &hdrs,
+            Bytes::new(),
+            None,
+        ));
     }
     // ④ 206：响应头免费探明总大小，按大小分流。
     if parts.status == StatusCode::PARTIAL_CONTENT {
@@ -104,7 +109,12 @@ async fn fetch_full(
             }
             let hdrs = replay_headers(&parts.headers, first.len());
             (log)(&format!("[分片] {name} 初片即全部 ({}B)", first.len()));
-            return Ok(build_response(StatusCode::OK, hdrs, first));
+            return Ok(super::page_cache::response_from_strings(
+                StatusCode::OK.as_u16(),
+                &hdrs,
+                first,
+                None,
+            ));
         }
         // 大文件：头一到就开段并发，不等初片收完——初片流继续收着当 1 号分片，
         // 与并发段同时跑（首包即切，省一整段 128KB 的串行等待）。
@@ -155,13 +165,18 @@ async fn fetch_full(
                 Err(e) => return Err(e),
             }
         }
-        let full = merge::assemble(segs, total)?;
+        let full = assemble(segs, total)?;
         (log)(&format!(
             "[分片] {name} 合并完成 ({}B)",
             full.len()
         ));
         let hdrs = replay_headers(&parts.headers, full.len());
-        return Ok(build_response(StatusCode::OK, hdrs, Bytes::from(full)));
+        return Ok(super::page_cache::response_from_strings(
+            StatusCode::OK.as_u16(),
+            &hdrs,
+            Bytes::from(full),
+            None,
+        ));
     }
     // ⑤ 其余状态码（200 不理 Range / 404 等）：收体原样回。
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
@@ -171,7 +186,12 @@ async fn fetch_full(
     if parts.status == StatusCode::OK {
         (log)(&format!("[分片] {name} 整包 {}B (200)", collected.len()));
     }
-    Ok(build_response(parts.status, hdrs, collected))
+    Ok(super::page_cache::response_from_strings(
+        parts.status.as_u16(),
+        &hdrs,
+        collected,
+        None,
+    ))
 }
 
 /// 逐帧收体：只设停滞界不设总时限，单帧停滞超时判装死。
@@ -211,23 +231,6 @@ fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
     let mut out = super::snapshot_headers(map, &["content-range", "content-length"]);
     out.push(vec!["content-length".to_string(), body_len.to_string()]);
     out
-}
-
-fn build_response(
-    status: StatusCode,
-    hdrs: Vec<Vec<String>>,
-    body: Bytes,
-) -> axum::response::Response<BoxBody> {
-    let mut b = axum::response::Response::builder().status(status);
-    for kv in &hdrs {
-        if let (Ok(k), Ok(v)) = (
-            hyper::header::HeaderName::from_bytes(kv[0].as_bytes()),
-            hyper::header::HeaderValue::from_str(&kv[1]),
-        ) {
-            b = b.header(k, v);
-        }
-    }
-    b.body(protocol::full_body(body)).unwrap()
 }
 
 /// 单段拉取：失败重试一次，两拨皆败放弃本段（整批随之放弃）。
@@ -324,6 +327,26 @@ async fn pull_on_h2(
     Ok(data.to_vec())
 }
 
+/// 校验并拼装：segments 可乱序；缺口/重叠/总长不符返回 Err。
+fn assemble(mut segments: Vec<(u64, Vec<u8>)>, expected_total: u64) -> Result<Vec<u8>, String> {
+    segments.sort_by_key(|(s, _)| *s);
+    let mut pos = 0u64;
+    let mut out = Vec::with_capacity(expected_total.min(u64::from(u32::MAX)) as usize);
+    for (start, data) in segments {
+        check_sequential(start, pos)?;
+        pos += data.len() as u64;
+        out.extend_from_slice(&data);
+    }
+    if pos != expected_total {
+        return Err(format!("拼装总长 {pos} ≠ 标称 {expected_total}"));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 #[path = "../../tests/server/mitm/shard_fetch_tests.rs"]
 mod shard_fetch_tests;
+
+#[cfg(test)]
+#[path = "../../tests/server/mitm/merge_tests.rs"]
+mod assemble_tests;

@@ -6,16 +6,9 @@
 //! 原子量下调，流每帧自查、流到新 end 自停（多写的帧尾截掉），尾巴
 //! `[新end, 旧end)` 入队归别的流——从构造上不存在并发写。
 
-/// 一段连续区间 [start, end)，队列交接单位。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Span {
-    pub start: u64,
-    pub end: u64,
-}
-
 /// 起步均分：剩余 [head, total) 切成 n 段等长（末段带零头吃到 total）。
-/// 剩余不足 n 段时退化为一段。
-pub fn deal_spans(head: u64, total: u64, n: u32) -> Vec<Span> {
+/// 剩余不足 n 段时退化为一段。返回 (start, end) 对。
+pub fn deal_spans(head: u64, total: u64, n: u32) -> Vec<(u64, u64)> {
     let n = n.max(1) as u64;
     let remaining = total.saturating_sub(head);
     if remaining == 0 {
@@ -27,7 +20,7 @@ pub fn deal_spans(head: u64, total: u64, n: u32) -> Vec<Span> {
     for i in 0..n {
         let end = if i + 1 == n { total } else { start + s };
         if end > start {
-            out.push(Span { start, end });
+            out.push((start, end));
         }
         start = end;
     }
@@ -86,20 +79,12 @@ pub fn plan_cuts(cands: &[ChanView]) -> Vec<(u32, u64)> {
         .collect()
 }
 
-/// 派发裁决：一块活给谁。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Assignee {
-    /// 在这个源上开一条新流来接。
-    Build(usize),
-    /// 没有值得动手的候选：留给在跑的流跑完自然接（隐式排队，不产生动作）。
-    Queue,
-}
-
-/// 派发：两条路比 ect，最小者胜。
+/// 派发：两条路比 ect，最小者胜。Some(源下标) = 在该源开新流接；
+/// None = 排队赢或全无样本——不产生动作，尾巴留账本，等在跑的流跑完的
+/// 同一唤醒里自然接走（隐式排队），期间有更优候选可改派。
 /// - 开新流：ect = 待派÷该源每流平均速度 + 爬坡（h2 开流零拨号）。
-/// - 排队：ect = (待派+在途)÷该流实测速度 + 爬坡；赢了不动作，尾巴留账本，
-///   等那条流跑完的同一唤醒里自然接走（隐式排队），期间有更优候选可改派。
-/// 无速度样本的候选不参与；全无样本返回 None。
+/// - 排队：ect = (待派+在途)÷该流实测速度 + 爬坡。
+/// 无速度样本的候选不参与。
 ///
 /// `queue`: (流 id, 该流 ewma 速度, 其在途剩余, 其源 ramp_ms)
 /// `build`: (源下标, 该源估速, 其源 ramp_ms)
@@ -107,15 +92,16 @@ pub fn plan_dispatch(
     piece: u64,
     queue: &[(u32, f64, u64, u64)],
     build: &[(usize, f64, u64)],
-) -> Option<Assignee> {
-    let mut best: Option<(Assignee, f64)> = None;
+) -> Option<usize> {
+    // (是否开新流, 候选下标, ect)；同 ect 先到者优先。
+    let mut best: Option<(bool, usize, f64)> = None;
     for &(_id, v, in_flight, ramp) in queue {
         if v <= 0.0 {
             continue;
         }
         let e = ect(in_flight, piece, v, ramp);
-        if best.as_ref().is_none_or(|(_, b)| e < *b) {
-            best = Some((Assignee::Queue, e));
+        if best.is_none_or(|(_, _, b)| e < b) {
+            best = Some((false, 0, e));
         }
     }
     for &(si, v, ramp) in build {
@@ -123,11 +109,14 @@ pub fn plan_dispatch(
             continue;
         }
         let e = ect(0, piece, v, ramp);
-        if best.as_ref().is_none_or(|(_, b)| e < *b) {
-            best = Some((Assignee::Build(si), e));
+        if best.is_none_or(|(_, _, b)| e < b) {
+            best = Some((true, si, e));
         }
     }
-    best.map(|(a, _)| a)
+    match best {
+        Some((true, si, _)) => Some(si),
+        _ => None,
+    }
 }
 
 /// 扩容地板：尾巴至少要值一条新流的爬坡成本——爬坡×速度。

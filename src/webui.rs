@@ -146,6 +146,15 @@ fn write_json<T: Serialize>(v: &T) -> Response {
     resp
 }
 
+/// API 应答样板收口：ok 空载荷 / err 带原因；带额外字段的仍手写 json!。
+fn ok_json() -> Response {
+    write_json(&serde_json::json!({"ok": true}))
+}
+
+fn err_json(e: impl Serialize) -> Response {
+    write_json(&serde_json::json!({"ok": false, "error": e}))
+}
+
 async fn index() -> Response {
     let mut headers = HeaderMap::new();
     headers.insert("cache-control", HeaderValue::from_static("no-cache"));
@@ -197,7 +206,7 @@ async fn guide_img(Path(file): Path<String>) -> Response {
 const PAC_BLOCKED: &[&str] = &["google-analytics.com", "analytics.google.com"];
 
 fn pac_script() -> String {
-    let (proxy_hosts, direct_hosts) = crate::pool::route::pac_lists();
+    let proxy_hosts = crate::pool::route::pac_lists();
     let domains = if settings::github_pac() {
         proxy_hosts
     } else {
@@ -205,11 +214,6 @@ fn pac_script() -> String {
     };
     let proxy = format!("PROXY 127.0.0.1:{}", config::proxy_port());
     let list = domains
-        .iter()
-        .map(|d| format!("'{d}'"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let direct_list = direct_hosts
         .iter()
         .map(|d| format!("'{d}'"))
         .collect::<Vec<_>>()
@@ -223,8 +227,6 @@ fn pac_script() -> String {
         "// GitPort GitHub 分流 PAC —— 由工作台按开关动态生成, 勿手改\n\
 function FindProxyForURL(url, host) {{\n\
   var h = (host + '').toLowerCase();\n\
-  var dl = [{direct_list}];\n\
-  for (var i = 0; i < dl.length; i++) {{ if (h === dl[i]) return 'DIRECT'; }}\n\
   var bl = [{block_list}];\n\
   for (var i = 0; i < bl.length; i++) {{\n\
     var d = bl[i];\n\
@@ -366,24 +368,24 @@ async fn api_download(
     let url = body.url.trim().to_string();
     let path = body.path.trim().to_string();
     if !url.starts_with("https://") && !url.starts_with("http://") {
-        return write_json(&serde_json::json!({"ok": false, "error": "URL 须以 http(s):// 开头"}));
+        return err_json("URL 须以 http(s):// 开头");
     }
     if path.is_empty() {
-        return write_json(&serde_json::json!({"ok": false, "error": "请填写保存路径"}));
+        return err_json("请填写保存路径");
     }
     if let Some(t) = body.threads {
         let t = t.min(crate::server::mitm::download::MAX_K as u32);
         if let Err(e) = settings::set_download_threads(t) {
-            return write_json(&serde_json::json!({"ok": false, "error": format!("线程数保存失败: {e}")}));
+            return err_json(format!("线程数保存失败: {e}"));
         }
     }
     // 路径记忆：下次打开页面回填。
     if let Err(e) = settings::set_download_path(path.clone()) {
-        return write_json(&serde_json::json!({"ok": false, "error": format!("保存路径记忆失败: {e}")}));
+        return err_json(format!("保存路径记忆失败: {e}"));
     }
     match crate::server::mitm::download::start(url, path, st.log_fn()) {
-        Ok(()) => write_json(&serde_json::json!({"ok": true})),
-        Err(e) => write_json(&serde_json::json!({"ok": false, "error": e})),
+        Ok(()) => ok_json(),
+        Err(e) => err_json(e),
     }
 }
 
@@ -429,7 +431,7 @@ async fn api_worker_mirrors(
                 &serde_json::json!({"ok": true, "workerMirrors": settings::worker_mirrors()}),
             )
         }
-        Err(e) => write_json(&serde_json::json!({"ok": false, "error": e})),
+        Err(e) => err_json(e),
     }
 }
 
@@ -440,14 +442,14 @@ mod tests;
 async fn api_mitm(State(st): State<Arc<App>>, axum::Json(body): axum::Json<OnBody>) -> Response {
     if body.on {
         if st.ca.is_none() {
-            return write_json(&serde_json::json!({"ok": false, "error": "CA 未初始化"}));
+            return err_json("CA 未初始化");
         }
         if let Err(e) = crate::certgen::install_ca(&st.dir) {
-            return write_json(&serde_json::json!({"ok": false, "error": e}));
+            return err_json(e);
         }
     }
     if let Err(e) = settings::set_mitm(body.on) {
-        return write_json(&serde_json::json!({"ok": false, "error": e}));
+        return err_json(e);
     }
     st.logs.log(&format!(
         "MITM 解密纠错已{}",
@@ -457,7 +459,7 @@ async fn api_mitm(State(st): State<Arc<App>>, axum::Json(body): axum::Json<OnBod
             "关闭"
         }
     ));
-    write_json(&serde_json::json!({"ok": true}))
+    ok_json()
 }
 
 #[derive(Serialize)]
@@ -496,7 +498,7 @@ async fn api_pick_folder() -> Response {
     match picked {
         Some(path) => match settings::set_download_path(path.clone()) {
             Ok(()) => write_json(&serde_json::json!({"ok": true, "path": path})),
-            Err(e) => write_json(&serde_json::json!({"ok": false, "error": e})),
+            Err(e) => err_json(e),
         },
         None => write_json(&serde_json::json!({"ok": false, "canceled": true})),
     }
@@ -534,19 +536,19 @@ async fn api_show() -> Response {
     // 界面已死的旧实例让位：回 ok:false 自退，新实例等锁接管。
     if crate::desktop::ui_dead() {
         crate::desktop::quit_via_proxy();
-        write_json(&serde_json::json!({"ok": false, "error": "界面不可用, 旧实例退出中"}))
+        err_json("界面不可用, 旧实例退出中")
     } else if crate::desktop::show_via_proxy() {
-        write_json(&serde_json::json!({"ok": true}))
+        ok_json()
     } else {
-        write_json(&serde_json::json!({"ok": false, "error": "无窗口(headless 或事件循环未就绪)"}))
+        err_json("无窗口(headless 或事件循环未就绪)")
     }
 }
 
 /// 开关类设置的统一应答。
 fn on_flag_response(r: Result<(), String>) -> Response {
     match r {
-        Ok(_) => write_json(&serde_json::json!({"ok": true})),
-        Err(e) => write_json(&serde_json::json!({"ok": false, "error": e})),
+        Ok(_) => ok_json(),
+        Err(e) => err_json(e),
     }
 }
 
@@ -567,7 +569,7 @@ async fn api_github_pac(
     axum::Json(body): axum::Json<OnBody>,
 ) -> Response {
     if let Err(e) = settings::set_github_pac(body.on) {
-        return write_json(&serde_json::json!({"ok": false, "error": e}));
+        return err_json(e);
     }
     if crate::server::running() {
         match settings::ensure_system_proxy() {
@@ -586,5 +588,5 @@ async fn api_github_pac(
             "代理未运行, 未接管"
         }
     ));
-    write_json(&serde_json::json!({"ok": true}))
+    ok_json()
 }

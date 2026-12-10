@@ -225,7 +225,6 @@ async fn roundtrip_gates_and_self_heal() {
         &dir,
         "GET github.com/search?q=x",
         b"<html>ok</html>",
-        200,
         &hdrs,
     )
     .unwrap();
@@ -246,7 +245,7 @@ async fn roundtrip_gates_and_self_heal() {
         .body(protocol::full_body(Bytes::from_static(b"{}")))
         .unwrap();
     let api_uri: http::Uri = "https://github.com/api/x".parse().unwrap();
-    let out = collect_and_submit_keep(&log, &api_uri, "github.com", false, json_resp).await;
+    let out = collect_and_submit_keep(&log, &api_uri, "github.com", json_resp).await;
     assert_eq!(out.status(), 200, "JSON 响应原样交回（JSON 走 XHR 内存缓存）");
     assert!(
         page_cache_get("GET github.com/api/x").is_none(),
@@ -255,8 +254,8 @@ async fn roundtrip_gates_and_self_heal() {
 
     // ③ 覆盖写、截断文件、hash 碰撞都不得串页或报错
     let ck = "GET github.com/cover-me";
-    let _ = persist_page_entry_blocking(&dir, ck, b"<html>v1</html>", 200, &test_hdrs());
-    let _ = persist_page_entry_blocking(&dir, ck, b"<html>v2</html>", 200, &test_hdrs());
+    let _ = persist_page_entry_blocking(&dir, ck, b"<html>v1</html>", &test_hdrs());
+    let _ = persist_page_entry_blocking(&dir, ck, b"<html>v2</html>", &test_hdrs());
     let hit = page_cache_get(ck).expect("覆盖写后应命中");
     let v = http_body_util::BodyExt::collect(hit.into_body())
         .await
@@ -300,7 +299,7 @@ async fn roundtrip_gates_and_self_heal() {
             b"<html>hello ",
         )]));
     let peek_uri: http::Uri = "https://github.com/peek".parse().unwrap();
-    let out = collect_and_submit_keep(&log, &peek_uri, "github.com", false, sniffed).await;
+    let out = collect_and_submit_keep(&log, &peek_uri, "github.com", sniffed).await;
     let body = http_body_util::BodyExt::collect(out.into_body())
         .await
         .unwrap()
@@ -311,23 +310,6 @@ async fn roundtrip_gates_and_self_heal() {
         "嗅探前缀丢失 = 交付半页"
     );
 
-    // ⑤b 清盘只清 keep（缓存可再生：超 5MB 整盘重来），重建后条目全没
-    let home = "GET github.com/-k";
-    let _ = persist_page_entry_blocking(&dir, home, b"<html>home</html>", 200, &test_hdrs());
-    let _ = persist_page_entry_blocking(
-        &dir,
-        "GET github.com/search?q=i",
-        b"<html>i</html>",
-        200,
-        &test_hdrs(),
-    );
-    wipe_pages(&dir);
-    assert!(page_cache_get(home).is_none(), "清盘后 keep 条目全没");
-    assert!(
-        page_cache_get("GET github.com/search?q=i").is_none(),
-        "清盘后搜索骨架全没"
-    );
-
     // ⑤ gzip 条目读回：头/正文仍是压缩态，且读侧的解压判断不瞎（存→读整条链走一遍）
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     std::io::Write::write_all(&mut enc, b"<html><body>list</body></html>").unwrap();
@@ -336,7 +318,7 @@ async fn roundtrip_gates_and_self_heal() {
         vec!["content-type".into(), "text/html; charset=utf-8".into()],
         vec!["content-encoding".into(), "gzip".into()],
     ];
-    let _ = persist_page_entry_blocking(&dir, "GET github.com/issues-gz", &gz, 200, &gz_hdrs);
+    let _ = persist_page_entry_blocking(&dir, "GET github.com/issues-gz", &gz, &gz_hdrs);
     let hit = page_cache_get("GET github.com/issues-gz").expect("gzip 条目应命中");
     assert_eq!(
         hit.headers().get("content-encoding").unwrap(),
@@ -358,7 +340,6 @@ async fn roundtrip_gates_and_self_heal() {
         &dir,
         "GET github.com/issues-gz-gate",
         &enc2.finish().unwrap(),
-        200,
         &gz_hdrs,
     );
     assert!(
@@ -369,30 +350,14 @@ async fn roundtrip_gates_and_self_heal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// B. 超量：keep 攒过上限就整盘重来（不排序、不逐个淘汰）。
+/// B. 清空：page_cache_clear 后 keep 条目全没（清空工具是测试专用）。
 #[test]
 fn capacity_wipe_on_growth() {
     let (dir, _dir_guard) = own_dir("cap");
-    for i in 0..3 {
-        let body = pseudo_body(i, 1200);
-        let _ = persist_page_entry_blocking(
-            &dir,
-            &format!("GET github.com/p{i}"),
-            body.as_bytes(),
-            200,
-            &test_hdrs(),
-        );
-    }
-    assert_eq!(keep_stat(&dir).0, 3, "前提：攒了 3 条");
-    maybe_wipe_on_growth(&dir, PAGE_CACHE_MAX_BYTES as usize);
-    assert_eq!(keep_stat(&dir).0, 0, "超量应整盘清空");
-
-    // ⑥ 清空：keep 条目全没（page_cache_clear 是测试专用工具）
     let _ = persist_page_entry_blocking(
         &dir,
         "GET github.com/again",
         b"<html>a</html>",
-        200,
         &test_hdrs(),
     );
     assert!(
@@ -423,7 +388,6 @@ async fn keys_invalidation_and_pollution() {
         &dir,
         &sk,
         b"<html>s react-app.embeddedData</html>",
-        200,
         &test_hdrs(),
     );
     assert!(page_cache_get(&sk).is_some(), "前提：条目已缓存");
@@ -446,7 +410,6 @@ async fn keys_invalidation_and_pollution() {
             &dir,
             k,
             b"<html>i react-app.embeddedData</html>",
-            200,
             &test_hdrs(),
         );
     }
@@ -483,7 +446,7 @@ async fn keys_invalidation_and_pollution() {
     let anon_uri: http::Uri = "https://github.com/".parse().unwrap();
     let anon_key = live_cache_key(&anon_uri, "github.com", "-html");
     let anon = b"<html><body class=\"logged-out env-production\">results</body></html>";
-    let _ = persist_page_entry_blocking(&dir, &anon_key, anon, 200, &test_hdrs());
+    let _ = persist_page_entry_blocking(&dir, &anon_key, anon, &test_hdrs());
     assert!(
         page_cache_get(&anon_key).is_some(),
         "纯壳骨架必须能命中（不分登录态）"
@@ -501,7 +464,7 @@ async fn keys_invalidation_and_pollution() {
         .header("content-encoding", "gzip")
         .body(protocol::full_body(Bytes::from(gzbody)))
         .unwrap();
-    let _ = collect_and_submit_keep(&log, &gz_uri, "github.com", false, gz_resp).await;
+    let _ = collect_and_submit_keep(&log, &gz_uri, "github.com", gz_resp).await;
     // 写盘走异步 worker，等它落盘再查。
     std::thread::sleep(std::time::Duration::from_millis(50));
     let key = live_cache_key(&gz_uri, "github.com", "-html");
@@ -529,12 +492,12 @@ async fn keys_invalidation_and_pollution() {
         .header("content-type", "text/html; charset=utf-8")
         .body(protocol::full_body(Bytes::from_static(gate_html)))
         .unwrap();
-    let _ = collect_and_submit_keep(&log, &gate_uri, "github.com", false, gate).await;
+    let _ = collect_and_submit_keep(&log, &gate_uri, "github.com", gate).await;
     let gate_key = live_cache_key(&gate_uri, "github.com", "-html");
     assert!(page_cache_get(&gate_key).is_none(), "闸门页不得入缓存");
     // 读侧：已存下的闸门页命中时也判 miss
     let old_gate_key = "GET github.com/o/r-old-gate";
-    let _ = persist_page_entry_blocking(&dir, old_gate_key, gate_html, 200, &test_hdrs());
+    let _ = persist_page_entry_blocking(&dir, old_gate_key, gate_html, &test_hdrs());
     assert!(
         page_cache_get(old_gate_key).is_none(),
         "旧的闸门页条目必须当 miss"
@@ -547,14 +510,12 @@ async fn keys_invalidation_and_pollution() {
 fn survives_manual_cache_delete() {
     let (dir, _g) = own_dir("manual");
     let k = "GET github.com/manual";
-    let _ = persist_page_entry_blocking(&dir, k, b"<html>m</html>", 200, &test_hdrs());
+    let _ = persist_page_entry_blocking(&dir, k, b"<html>m</html>", &test_hdrs());
     assert!(page_cache_get(k).is_some(), "前提：有条目");
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(page_cache_get(k).is_none(), "目录没了 = miss，不能报错");
     invalidate_prefix_blocking(&dir, "github.com", "/manual"); // 不得 panic
-    maybe_wipe_on_growth(&dir, 1); // 不得 panic
-    wipe_pages(&dir); // 不得 panic
-    let _ = persist_page_entry_blocking(&dir, k, b"<html>m2</html>", 200, &test_hdrs());
+    let _ = persist_page_entry_blocking(&dir, k, b"<html>m2</html>", &test_hdrs());
     assert!(page_cache_get(k).is_some(), "写入应自愈重建目录");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -585,7 +546,6 @@ fn truncated_keep_entry_self_destructs() {
         &dir,
         ck,
         b"<html><head>truncated page without closing tag",
-        200,
         &test_hdrs(),
     );
     let keep = dir.join("keep");
@@ -600,7 +560,7 @@ fn truncated_keep_entry_self_destructs() {
         "截断条目必须当场删除(自愈)"
     );
     // 完整骨架照常命中
-    let _ = persist_page_entry_blocking(&dir, ck, b"<html>ok</html>", 200, &test_hdrs());
+    let _ = persist_page_entry_blocking(&dir, ck, b"<html>ok</html>", &test_hdrs());
     assert!(load_disk_entry_reason(ck).is_ok(), "完整骨架必须命中");
 }
 
@@ -661,7 +621,6 @@ fn write_invalidation_marks_keep_snapshot_expired() {
         &dir,
         key,
         b"<html>home v1 body with some padding to pass seg minimum</html>",
-        200,
         &test_hdrs(),
     )
     .unwrap();
@@ -685,7 +644,6 @@ fn write_invalidation_marks_keep_snapshot_expired() {
         &dir,
         key,
         b"<html>home v2 body with some padding to pass seg minimum</html>",
-        200,
         &test_hdrs(),
     )
     .unwrap();

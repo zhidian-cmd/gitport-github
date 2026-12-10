@@ -78,13 +78,8 @@ impl Ledger {
         self.spans.iter().map(|s| s.cursor - s.start).sum::<u64>() + self.head
     }
 
-    /// 未交字节 = total − done。
-    pub fn remaining(&self) -> u64 {
-        self.total - self.done()
-    }
-
     pub fn is_complete(&self) -> bool {
-        self.remaining() == 0
+        self.done() == self.total
     }
 
     /// 起步均分注入：把无主段整体替换为给定分段（首尾相接覆盖同区间）。

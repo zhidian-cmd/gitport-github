@@ -101,7 +101,6 @@ impl Logger {
 
 /// 启动打点/托盘失败共用落点：只落本地文件，不占 WebUI 日志流。
 pub(crate) fn tray_log(line: &str) {
-    use std::io::Write;
     let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
