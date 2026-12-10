@@ -138,9 +138,6 @@ pub(super) async fn gh_defuse(
             continue;
         }
         pool::cursor_note(host, &ip, false); // 数据层失败：前移游标，重试跳过该 IP
-        if let Some(row) = pool::route::route_for(host) {
-            pool::edges::mark_risk(&ip, &row.key);
-        }
         crate::pool::ledger::drop_h2(&ip);
         tried += 1;
         seen.push(ip.to_string());

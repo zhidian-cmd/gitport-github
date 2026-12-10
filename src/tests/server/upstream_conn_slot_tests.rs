@@ -548,7 +548,7 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
 /// 失败记账：report_failure 必须先挪游标再拉黑。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn report_failure_moves_cursor_before_blacklisting() {
+async fn report_failure_moves_cursor_to_next_candidate() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -557,7 +557,6 @@ async fn report_failure_moves_cursor_before_blacklisting() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
     crate::pool::serial_load(&dir, Vec::new(), None);
-    crate::pool::edges::clear_all();
     crate::pool::install_seed_routes();
     let targets = crate::pool::route::dial_targets("github.com").expect("种子表必有 github.com");
     assert!(targets.len() >= 2, "前提：github.com 至少两个候选");
@@ -573,12 +572,6 @@ async fn report_failure_moves_cursor_before_blacklisting() {
         crate::robot::hands::cursor_of(&key).as_deref(),
         Some(next.as_str()),
         "失败后游标应挪到下一候选（顺序反了会停在原候选）"
-    );
-    // 拉黑：dial_targets 滤掉 is_bad 的 IP，表首变原第二候选。
-    assert_eq!(
-        crate::pool::route::dial_targets("github.com").unwrap()[0].ip,
-        next,
-        "刚失败的 IP 必须进边冷却"
     );
     let _ = lock(conn_pool()).remove(&head);
 }

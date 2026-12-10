@@ -39,7 +39,6 @@ flowchart LR
     end
     subgraph 选路与通道
         ROUTE[pool/route.rs]
-        EDGES[pool/edges.rs]
         LEDGER[pool/ledger.rs]
         POOL[pool/mod.rs]
         SEEDS[pool/seeds.json]
@@ -69,7 +68,6 @@ flowchart LR
     SWB --> MIR
     PC --> ENTRY
     UP --> POOL
-    POOL --> EDGES
     POOL --> LEDGER
     POOL --> ROUTE
     POOL --> SEEDS
@@ -162,8 +160,6 @@ graph LR
 - `session` 键（`github.com`、`*.github.com`、`api.github.com`）走"固定同一 IP、不开第二条通道"。
 - `content`/`big` 键可竞速、可切片、可挂镜像链。
 - `direct` 键不进代理，直接进 PAC 的 DIRECT 名单。
-
-边还带状态：`pool/edges.rs` 存 `(ip, 域名键) → 冷却到期时刻`，三档冷却（421 4 小时、超时 120 秒、风控页 600 秒），风控冷却只能到期自愈。
 
 ## 5. 通道池与拨号
 
@@ -267,11 +263,10 @@ sequenceDiagram
 flowchart LR
     F1[流失败] --> A1[重试同通道 / 换段]
     F2[通道判黑] --> A2[暂缓 60s<br/>不杀在途流<br/>到期由真实流量复验]
-    F3[边失败<br/>421 / 证书 / 风控页] --> A3[边冷却<br/>4h / 120s / 600s<br/>风控只到期自愈]
-    F4[IP 失败<br/>TCP / TLS / h2] --> A4[游标前移<br/>下个候选/下个请求照试<br/>不做 IP 级退避]
+    F3[IP 失败<br/>TCP / TLS / h2 / 421 / 风控页] --> A3[游标前移<br/>下个候选/下个请求照试<br/>不做 IP 级退避]
 ```
 
-三层的区别在于"影响面"：流影响一次请求，通道影响一条 IP 上的所有键，边影响某个 (IP, 域名) 组合。IP 级失败不做退避——游标前移已自动换下一个候选，误伤好 IP 的代价比浪费一次拨号大。
+两层的区别在于"影响面"：流影响一次请求，通道影响一条 IP 上的所有键。IP 级失败一律不做退避——游标前移已自动换下一个候选，误伤好 IP 的代价比浪费一次拨号大；421 与风控页也按失败处理，换 IP 重试，原因在日志可见。
 
 ## 8. MITM 的 TLS 面
 
@@ -344,9 +339,8 @@ gitport-github/
    ├─ util.rs              LogFn、now_ms、锁中毒自愈
    ├─ pool/
    │   ├─ route.rs         二部图装载与键匹配、PAC 名单、master_route 分诊
-   │   ├─ edges.rs         边状态机：(ip,键) 冷却
    │   ├─ ledger.rs        h2 通道账本：池按 IP 记账、门房挑最闲、闲置焚毁
-   │   ├─ mod.rs           取通道入口 get_or_build、串发/竞速、垫底候选
+   │   ├─ mod.rs           取通道入口 get_or_build、串发/竞速
    │   └─ seeds.json       内嵌最小路由表（只做首启引导与补边）
    ├─ server/
    │   ├─ mod.rs           监听、CONNECT 分流、明文 HTTP、bogon 过滤、隧道

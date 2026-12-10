@@ -50,6 +50,7 @@ fn longest_key_wins() {
     );
 }
 
+
 /// `*.x` 与裸 `x` 同 rank：子域必须落到 `*.x`，裸域仍走 `x`。
 #[test]
 fn star_row_wins_subdomains_on_tie() {
@@ -225,9 +226,9 @@ fn build_node_rejects_non_single_ip() {
     assert!(crate::pool::build_node(spec("999.1.1.1")).is_err(), "段越界拒绝");
 }
 
-/// dial_targets：按路由键汇边、去重、滤黑边。
+/// dial_targets：按路由键汇边、去重。
 #[test]
-fn dial_targets_dedup_and_filter() {
+fn dial_targets_dedup() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -238,41 +239,19 @@ fn dial_targets_dedup_and_filter() {
     ]);
     let t = dial_targets("github.com").expect("应命中");
     assert_eq!(t.len(), 2, "同 IP 去重");
-    crate::pool::edges::mark_reject("1.1.1.1", "github.com");
-    let t2 = dial_targets("github.com").expect("应命中");
-    assert_eq!(t2.len(), 1, "黑边被滤");
-    assert_eq!(t2[0].ip, "2.2.2.2");
-    crate::pool::edges::clear_all();
-    let t3 = dial_targets("github.com").expect("应命中");
-    assert_eq!(t3.len(), 2, "清黑后恢复");
-    crate::pool::edges::clear_all();
+    assert_eq!(t[0].ip, "1.1.1.1");
+    assert_eq!(t[1].ip, "2.2.2.2");
 }
 
-/// 全黑 → Some(空)，调用方走 fallback；表外 → None。
+/// 表外域名 → None（在表内恒有候选，无冷却过滤）。
 #[test]
-fn dial_targets_empty_vs_none() {
+fn dial_targets_none_for_offtable_host() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[r#"{"ip":"1.1.1.1","hosts":["github.com"]}"#]);
-    crate::pool::edges::mark_reject("1.1.1.1", "github.com");
-    let t = dial_targets("github.com").expect("在表内");
-    assert!(t.is_empty(), "全黑 = 空组走 fallback");
+    assert!(dial_targets("github.com").is_some(), "在表内应有候选");
     assert!(dial_targets("other.example").is_none(), "表外 = None");
-    crate::pool::edges::clear_all();
-}
-
-/// 通配键子域：边冷却按路由键记账才能滤到。
-#[test]
-fn wildcard_key_stall_filters_subdomain_dial() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    install_nodes(&[r#"{"ip":"1.1.1.1","hosts":["*.githubusercontent.com"]}"#]);
-    crate::pool::edges::mark_stall("1.1.1.1", "*.githubusercontent.com");
-    let t = dial_targets("raw.githubusercontent.com").expect("通配命中");
-    assert!(t.is_empty(), "按路由键记的冷却必须滤到子域查询");
-    crate::pool::edges::clear_all();
 }
 
 /// 渲染族六域必须拨 k8s 边缘，不得落 Fastly 池。
