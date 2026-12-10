@@ -109,7 +109,7 @@ cargo test                    # 全量（220 余例；5 例真实网络探针默
 cargo test pool::             # 只跑某模块（按路径过滤）
 ```
 
-测试集中在 `src/tests/`，目录与被测模块一一镜像（如 `src/tests/server/mitm/mirror.rs` 测 `src/server/mitm/mirror.rs`）；测试专用导入走 `#[cfg(test)]` 门，不进 release。路由表/串发表这类进程级全局态的跨用例串行靠 `TEST_LOCK`（见 `src/pool/mod.rs`）。新增测试放镜像目录对齐模块，别散进业务文件。
+测试集中在 `src/tests/`，目录与被测模块一一镜像（如 `src/tests/server/mitm/shard_fetch_tests.rs` 测 `src/server/mitm/shard_fetch.rs`）；测试专用导入走 `#[cfg(test)]` 门，不进 release。路由表/串发表这类进程级全局态的跨用例串行靠 `TEST_LOCK`（见 `src/pool/mod.rs`）。新增测试放镜像目录对齐模块，别散进业务文件。
 
 ## 构建
 
@@ -125,4 +125,4 @@ cargo test
 - `CMAKE_GENERATOR = "Ninja"`，且 `ninja.exe`/`nasm.exe` 在 PATH
 - `[profile.dev.package.boring-sys]` 的 `opt-level = 1` 是修 /MDd 链接错的补丁，别删
 
-机制细节（分流矩阵、通道池、失败分级、切片与合并、解密面）见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；缓存体系全解（三层各管什么、胚与资产库怎么配合、日志判读）见 [docs/CACHE.md](docs/CACHE.md)；镜像与切片统合加速全解（切片、ECT 派发、让位）见 [docs/MIRROR.md](docs/MIRROR.md)；术语速查（每个机制词的大白话 + 全部边界数字与代码常量对齐）见 [docs/GLOSSARY.md](docs/GLOSSARY.md)。
+机制细节（分流矩阵、通道池、失败分级、切片与合并、解密面）见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；缓存体系全解（三层各管什么、胚与资产库怎么配合、日志判读）见 [docs/CACHE.md](docs/CACHE.md)；术语速查（每个机制词的大白话 + 全部边界数字与代码常量对齐）见 [docs/GLOSSARY.md](docs/GLOSSARY.md)。

@@ -2,7 +2,7 @@
 use super::switchboard::get_direct;
 use super::{PeekRaw, UpstreamInfo};
 use crate::pool;
-use crate::server::protocol::BoxBody;
+use crate::server::upstream::BoxBody;
 use crate::util::{lock, LogFn};
 use bytes::Bytes;
 use std::collections::HashMap;

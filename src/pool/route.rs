@@ -16,8 +16,8 @@ pub struct IpSpec {
     /// 本节点服务的路由键列表。
     #[serde(default)]
     pub hosts: Vec<String>,
-    /// 拨号实测毫秒（0 = 未测）；兼容旧 `{IP: 毫秒}` 映射，写盘统一标量。
-    #[serde(default, deserialize_with = "deserialize_latency")]
+    /// 拨号实测毫秒（0 = 未测）；写盘统一标量。
+    #[serde(default)]
     pub latency: Option<u64>,
     /// ECH 钥匙铺域名（如 cloudflare-ech.com）：有值 = 本节点走双信封拨号，
     /// 无值 = 默认无 SNI 路线。回写原样保留。
@@ -25,28 +25,12 @@ pub struct IpSpec {
     pub ech: Option<String>,
 }
 
-/// 旧布局兼容：`{IP: 毫秒}` 单条收编为标量，多条放弃并让拨号重测。
-fn deserialize_latency<'de, D>(d: D) -> Result<Option<u64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let v = serde_json::Value::deserialize(d)?;
-    match v {
-        serde_json::Value::Null => Ok(None),
-        serde_json::Value::Number(n) => Ok(n.as_u64()),
-        serde_json::Value::Object(map) if map.len() == 1 => {
-            Ok(map.values().next().and_then(|x| x.as_u64()))
-        }
-        _ => Ok(None),
-    }
-}
-
 /// 运行时节点：单个具体 IP。
 #[derive(Debug)]
 pub struct IpNode {
     /// 原始 ip 表达式，落盘回写用。
     pub raw: String,
-    pub ips: Vec<String>,
+    pub ip: String,
     /// 服务的路由键。
     pub hosts: Vec<String>,
     /// 拨号实测毫秒：事件回流更新（原子量）。
@@ -59,7 +43,7 @@ impl Clone for IpNode {
     fn clone(&self) -> Self {
         Self {
             raw: self.raw.clone(),
-            ips: self.ips.clone(),
+            ip: self.ip.clone(),
             hosts: self.hosts.clone(),
             latency: AtomicU64::new(self.latency.load(Ordering::Relaxed)),
             ech: self.ech.clone(),
@@ -263,25 +247,22 @@ pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for &ni in topo.host_index.get(key).into_iter().flatten() {
         let node = &topo.nodes[ni];
-        for ip in &node.ips {
-            if !seen.insert(ip.as_str()) || edges::is_bad(ip, key) {
-                continue;
-            }
-            out.push(NodeIp {
-                ip: ip.clone(),
-                latency: node.latency.load(Ordering::Relaxed),
-                ech: node.ech.clone(),
-            });
+        let ip = &node.ip;
+        if !seen.insert(ip.as_str()) || edges::is_bad(ip, key) {
+            continue;
         }
+        out.push(NodeIp {
+            ip: ip.clone(),
+            latency: node.latency.load(Ordering::Relaxed),
+            ech: node.ech.clone(),
+        });
     }
     Some(out)
 }
 
-/// 按具体 IP 找节点（单 IP 节点：ips 恰含它）。
+/// 按具体 IP 找节点。
 fn node_index_by_ip(topo: &Topology, ip: &str) -> Option<usize> {
-    topo.nodes
-        .iter()
-        .position(|n| n.ips.first().is_some_and(|a| a == ip))
+    topo.nodes.iter().position(|n| n.ip == ip)
 }
 
 /// 测速直写：latency 覆盖为实测毫秒（0 = 未测，排序垫底保表序）。
@@ -305,16 +286,14 @@ pub fn probe_targets() -> Vec<NodeIp> {
     let mut out: Vec<NodeIp> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for node in &topo.nodes {
-        for ip in &node.ips {
-            if !seen.insert(ip.as_str()) {
-                continue;
-            }
-            out.push(NodeIp {
-                ip: ip.clone(),
-                latency: node.latency.load(Ordering::Relaxed),
-                ech: node.ech.clone(),
-            });
+        if !seen.insert(node.ip.as_str()) {
+            continue;
         }
+        out.push(NodeIp {
+            ip: node.ip.clone(),
+            latency: node.latency.load(Ordering::Relaxed),
+            ech: node.ech.clone(),
+        });
     }
     out
 }
@@ -387,7 +366,7 @@ pub fn ip_count() -> usize {
     lock(&TABLE).as_ref().map_or(0, |t| {
         t.nodes
             .iter()
-            .flat_map(|n| n.ips.iter().map(String::as_str))
+            .map(|n| n.ip.as_str())
             .collect::<std::collections::HashSet<_>>()
             .len()
     })

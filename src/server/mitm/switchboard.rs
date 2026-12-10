@@ -1,5 +1,5 @@
 //! 总机：URL 级分诊单点，进门判一次即分流——缓存近路/302 近路/分片/直连。
-use super::super::protocol::{empty_body, full_body, BoxBody, REQUEST_BUDGET};
+use super::super::upstream::{empty_body, full_body, BoxBody, REQUEST_BUDGET};
 use super::super::upstream::{stream_on, ERR_BUDGET_TIMEOUT};
 use super::{
     gh_defuse, mitm_unavailable, page_cache, path_of, quiet, redirect_memo, shard_fetch, UpstreamInfo,
@@ -110,7 +110,8 @@ pub(super) async fn dispatch(
         );
         let save_dir = crate::settings::download_path();
         if !save_dir.is_empty()
-            && crate::server::mitm::download::start(url.clone(), save_dir, log.clone()).is_ok()
+            && crate::server::mitm::download::start(url.clone(), save_dir, log.clone(), true)
+                .is_ok()
         {
             (log)(&format!("[下载器] 浏览器下载转交: {url}"));
             if crate::settings::download_popup() {
@@ -332,15 +333,11 @@ fn meter_body(
         log: LogFn,
         host: String,
         ip: String,
-        bytes: std::sync::atomic::AtomicU64,
         /// 数据窗起点 = 第一个数据字节到达时刻。
         first_frame: std::sync::Mutex<Option<std::time::Instant>>,
     }
     impl WatchInner {
-        fn on_frame(&self, n: usize) {
-            let n = n as u64;
-            self.bytes
-                .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        fn on_frame(&self, _n: usize) {
             let mut g = self.first_frame.lock().unwrap();
             if g.is_none() {
                 *g = Some(std::time::Instant::now());
@@ -353,7 +350,6 @@ fn meter_body(
         log: log.clone(),
         host: host.to_string(),
         ip: ip.to_string(),
-        bytes: std::sync::atomic::AtomicU64::new(0),
         first_frame: std::sync::Mutex::new(None),
     });
     // 持 Weak，体结束静默退出。
@@ -371,9 +367,8 @@ fn meter_body(
             if w.first_frame.lock().unwrap().is_some() {
                 return; // 数据来了，非黑洞。
             }
-            let bytes = w.bytes.load(std::sync::atomic::Ordering::Relaxed);
             (w.log)(&format!(
-                "[黑洞] {} {} 响应头后 {}ms 零数据({bytes}B)",
+                "[黑洞] {} {} 响应头后 {}ms 零数据",
                 w.host,
                 w.ip,
                 crate::config::BLACKHOLE_FIRST_BYTE_MS

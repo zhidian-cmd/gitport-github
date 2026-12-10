@@ -133,15 +133,6 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
             say(format!("[串发] routes.json {k} 段已停读(旧格式), 镜像按注册表重建"));
         }
     }
-    // 测速值兼容：顶层旧键 {ip: ms} 迁移到节点标量（IpSpec.latency）；新布局自带节点标量。
-    if let Some(serde_json::Value::Object(map)) = obj.get("latency") {
-        for spec in &mut doc.ips {
-            let ip = spec.ip.trim().to_string();
-            if let Some(v) = map.get(&ip).and_then(|x| x.as_u64()) {
-                spec.latency = Some(v);
-            }
-        }
-    }
     Some((doc, salvaged))
 }
 
@@ -380,7 +371,7 @@ fn build_node(spec: route::IpSpec) -> Result<route::IpNode, String> {
     }
     Ok(route::IpNode {
         raw: ip.clone(),
-        ips: vec![ip],
+        ip,
         hosts,
         latency: AtomicU64::new(spec.latency.unwrap_or(0)),
         ech: spec
@@ -429,6 +420,23 @@ fn build_lock(host: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+/// 排队等建造锁：窗口已尽/等锁超时统一报错；成功返回守卫，持锁期间才准拨号。
+async fn wait_turn<'a>(
+    host: &str,
+    gate: &'a Arc<tokio::sync::Mutex<()>>,
+    deadline: Instant,
+    tail: &str,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, String> {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    if wait.is_zero() {
+        return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s){tail}"));
+    }
+    match tokio::time::timeout(wait, gate.lock()).await {
+        Ok(g) => Ok(g),
+        Err(_) => Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s){tail}")),
+    }
+}
+
 /// 通道获取统一入口：取→建→溢出，来源对调用方不可见；fresh 仅用于失败归因。
 pub async fn get_or_build(
     host: &str,
@@ -454,14 +462,7 @@ pub async fn get_or_build(
         if let Some(up) = ledger::cached_h2_in(&ips) {
             return Ok((up, false)); // 排队期间被喂饱了
         }
-        let wait = deadline.saturating_duration_since(Instant::now());
-        if wait.is_zero() {
-            return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s), 走兜底"));
-        }
-        let _guard = match tokio::time::timeout(wait, gate.lock()).await {
-            Ok(g) => g,
-            Err(_) => return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s), 走兜底")),
-        };
+        let _guard = wait_turn(host, &gate, deadline, ", 走兜底").await?;
         // 双检：轮到我时前一位可能刚建成。
         if let Some(up) = ledger::cached_h2_in(&ips) {
             return Ok((up, false));
@@ -532,14 +533,7 @@ pub async fn get_or_build_by_name(
         if let Some(up) = (!ips.is_empty()).then(|| ledger::cached_h2_in(&ips)).flatten() {
             return Ok(up);
         }
-        let wait = deadline.saturating_duration_since(Instant::now());
-        if wait.is_zero() {
-            return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s)"));
-        }
-        let _guard = match tokio::time::timeout(wait, gate.lock()).await {
-            Ok(g) => g,
-            Err(_) => return Err(format!("{host} 建造在途等待超时({BUILD_WAIT_SECS}s)")),
-        };
+        let _guard = wait_turn(host, &gate, deadline, "").await?;
         ips = memo_ips(host);
         if let Some(up) = (!ips.is_empty()).then(|| ledger::cached_h2_in(&ips)).flatten() {
             return Ok(up);

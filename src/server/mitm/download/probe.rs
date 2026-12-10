@@ -7,11 +7,10 @@
 //! 职责到「total + 首片」为止，之后归主流程。
 
 use super::HEAD_BUDGET;
+use super::first_win::first_data_frame;
 use crate::pool::ledger::H2Upstream;
-use crate::server::protocol::BoxBody;
 use crate::server::upstream::{self};
 use crate::util::LogFn;
-use http_body_util::BodyExt;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -26,11 +25,6 @@ pub struct ProbeOut {
     pub first_src: u32,
     pub ttfb_ms: u64,
     pub head: Vec<u8>,
-}
-
-/// 构造 0-{首片目标-1} 的 Range 请求（绝对 URI + UA；h2 的 :authority 从 URI 取）。
-fn probe_req(url: &str) -> Result<hyper::Request<BoxBody>, String> {
-    super::range_req(url, 0, PROBE_LEN).map_err(|e| format!("请求构造失败: {e}"))
 }
 
 /// 从 Content-Range 读总大小。
@@ -65,7 +59,11 @@ pub async fn first_head(
     for (idx, up, url) in chans {
         let tx = tx.clone();
         let h = tokio::spawn(async move {
-            let Ok(req) = probe_req(&url) else { return };
+            let Ok(req) = super::range_req(&url, 0, PROBE_LEN)
+                .map_err(|e| format!("请求构造失败: {e}"))
+            else {
+                return;
+            };
             let t0 = Instant::now();
             let Ok((resp, _ms)) = upstream::stream_on(&up, &req, &None, HEAD_BUDGET).await else {
                 return; // 响应头预算超时/请求失败
@@ -77,30 +75,15 @@ pub async fn first_head(
             if total == 0 {
                 return;
             }
-            let mut body = resp.into_body();
             let mut buf: Vec<u8> = Vec::new();
             let mut ttfb = 0u64;
-            let deadline = Instant::now() + BODY_BUDGET;
-            loop {
-                // 只等首帧：总大小在响应头里早已到手，大部队只差首帧的长度就能切段起步。
-                let remain = deadline.saturating_duration_since(Instant::now());
-                if remain.is_zero() {
-                    break;
-                }
-                match tokio::time::timeout(remain, body.frame()).await {
-                    Ok(Some(Ok(f))) => {
-                        let Some(d) = f.data_ref() else { continue };
-                        if d.is_empty() {
-                            continue;
-                        }
-                        // 首帧整帧记下，立刻收手——多收一帧都是让大部队白等。
-                        ttfb = t0.elapsed().as_millis() as u64;
-                        buf.extend_from_slice(d);
-                        break;
-                    }
-                    // 报错、流尽、超时：都收手，用已到部分。
-                    Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
-                }
+            // 只等首帧：总大小在响应头里早已到手，大部队只差首帧的长度就能切段起步。
+            let (stop, _body) =
+                first_data_frame(resp.into_body(), Instant::now() + BODY_BUDGET).await;
+            if let super::first_win::FirstFrame::Got(d) = stop {
+                // 首帧整帧记下，立刻收手——多收一帧都是让大部队白等。
+                ttfb = t0.elapsed().as_millis() as u64;
+                buf.extend_from_slice(&d);
             }
             // 一次上报：(来源, 首字节毫秒, 总大小, 首片)；空首片 = 该源没等到帧。
             let _ = tx.send((idx, ttfb, total, buf)).await;

@@ -124,22 +124,22 @@ fn ect_is_inflight_plus_piece_over_speed_plus_ramp() {
 #[test]
 fn dispatch_prefers_fastest_queue_over_building() {
     // 块 10MB：排队流 5MB/s → ect 2s；开新流 10MB/s + 爬坡500ms → ect 1.5s，开新更快。
-    let queue = vec![(0u32, 5.0 * MB as f64, 0, 0)];
+    let queue = vec![(5.0 * MB as f64, 0, 0)];
     let build = vec![(0usize, 10.0 * MB as f64, 500)];
     assert_eq!(plan_dispatch(10 * MB, &queue, &build), Some(0));
     // 排队流 20MB/s → ect 0.5s，快过开新 → 排队赢（尾巴留账本）。
-    let queue = vec![(0u32, 20.0 * MB as f64, 0, 0)];
+    let queue = vec![(20.0 * MB as f64, 0, 0)];
     assert_eq!(plan_dispatch(10 * MB, &queue, &build), None);
 }
 
 #[test]
 fn dispatch_queue_accounts_inflight_and_ramp() {
     // 同速 5MB/s：在途 2MB 的 ect 比在途 0 的大；爬坡大的也大。
-    let a = vec![(0u32, 5.0 * MB as f64, 2 * MB, 0), (1u32, 5.0 * MB as f64, 0, 0)];
+    let a = vec![(5.0 * MB as f64, 2 * MB, 0), (5.0 * MB as f64, 0, 0)];
     assert_eq!(plan_dispatch(MB, &a, &[]), None); // 排队赢 = 不产生动作
     // 同在途：爬坡 500ms 的 ect 高，输给无爬坡（都用 Build 作对照才可区分赢家来源）。
     let build = vec![(9usize, 5.0 * MB as f64, 0)];
-    let q = vec![(0u32, 5.0 * MB as f64, 0, 500)];
+    let q = vec![(5.0 * MB as f64, 0, 500)];
     assert_eq!(plan_dispatch(10 * MB, &q, &build), Some(9),
         "排队带 500ms 爬坡 → ect 2.5s，开新 2s 胜");
 }
@@ -147,7 +147,7 @@ fn dispatch_queue_accounts_inflight_and_ramp() {
 #[test]
 fn dispatch_skips_unsampled_candidates() {
     // 无样本（速度 0）的候选不参选——不用假速度。
-    let queue = vec![(0u32, 0.0, 0, 0)];
+    let queue = vec![(0.0, 0, 0)];
     let build = vec![(0usize, 0.0, 0)];
     assert_eq!(plan_dispatch(10 * MB, &queue, &build), None, "全无样本 → 等下轮");
     // 有样本的照常参选。
@@ -158,7 +158,7 @@ fn dispatch_skips_unsampled_candidates() {
 #[test]
 fn dispatch_small_piece_queue_beats_build() {
     // 碎尾 100KB：开新爬坡 1s → ect≈1.02s；排队 5MB/s 在途0 → ect 0.02s，排队赢。
-    let queue = vec![(0u32, 5.0 * MB as f64, 0, 0)];
+    let queue = vec![(5.0 * MB as f64, 0, 0)];
     let build = vec![(0usize, 10.0 * MB as f64, 1000)];
     assert_eq!(plan_dispatch(100 * 1024, &queue, &build), None);
     // 没有排队候选：碎尾也只能开新流。
@@ -169,7 +169,7 @@ fn dispatch_small_piece_queue_beats_build() {
 fn dispatch_queue_inflight_too_big_loses_to_build() {
     // 极小片 + 排队在途大 → ect 被在途撑大，开新流胜。
     let build = vec![(0usize, 10.0 * MB as f64, 900)];
-    let queue = vec![(7u32, 4.0 * MB as f64, 8 * MB, 0)];
+    let queue = vec![(4.0 * MB as f64, 8 * MB, 0)];
     assert_eq!(plan_dispatch(100 * 1024, &queue, &build), Some(0));
 }
 

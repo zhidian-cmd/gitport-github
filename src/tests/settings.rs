@@ -1,3 +1,13 @@
+/// 保存目录清洗：统一反斜杠、折叠连续分隔符、去尾（根除外）；UNC 开头保留。
+#[test]
+fn normalize_dir_collapses_separators() {
+    assert_eq!(normalize_dir("D:////下载////Programs"), "D:\\下载\\Programs");
+    assert_eq!(normalize_dir("D:/下载/Programs/"), "D:\\下载\\Programs");
+    assert_eq!(normalize_dir("D:\\"), "D:\\");
+    assert_eq!(normalize_dir("\\\\server\\share\\"), "\\\\server\\share");
+    assert_eq!(normalize_dir("  "), "");
+}
+
 /// 备份判定：别家同形态 PAC 要备份，last_pac 与正要写的不算。
 #[test]
 fn should_backup_foreign_pac_shapes() {
@@ -177,6 +187,7 @@ fn save_emits_full_schema_in_canonical_order() {
         download_threads: 0,
         download_path: String::new(),
         download_popup: true,
+        download_done_hide_window: false,
         proxy_backup: String::new(),
         git_proxy_backup: String::new(),
         last_pac: String::new(),

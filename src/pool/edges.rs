@@ -10,8 +10,6 @@ const REJECT_SECS: u64 = 4 * 3600;
 const STALL_SECS: u64 = 120;
 /// 风控拦截页：冷却 10 分钟，只到期自愈。
 const RISK_SECS: u64 = 600;
-/// 容量硬顶：先清过期，仍满淘汰最早到期的短冷却；风控项免疫 clear()。
-const CAP: usize = 8192;
 
 /// 值 = (到期时刻, 是否风控冷却)；风控项只能到期自愈。
 type EdgeMap = HashMap<(String, String), (Instant, bool)>;
@@ -20,22 +18,6 @@ static EDGES: LazyLock<Mutex<EdgeMap>> = LazyLock::new(|| Mutex::new(HashMap::ne
 
 fn set(ip: &str, key: &str, secs: u64, risk: bool) {
     let mut m = lock(&EDGES);
-    if m.len() >= CAP {
-        let now = Instant::now();
-        m.retain(|_, v| now < v.0);
-        if m.len() >= CAP {
-            // 仍满：淘汰最早到期的短冷却，风控项免疫。
-            let mut victims: Vec<((String, String), Instant)> = m
-                .iter()
-                .filter(|(_, (_, risk))| !*risk)
-                .map(|(k, (until, _))| (k.clone(), *until))
-                .collect();
-            victims.sort_by_key(|(_, until)| *until);
-            for (k, _) in victims.into_iter().take(m.len() - CAP + 1) {
-                m.remove(&k);
-            }
-        }
-    }
     let now = Instant::now();
     // 短冷却不得把活着的风控项降级。
     if !risk {
@@ -91,27 +73,4 @@ pub fn clear(ip: &str, key: &str) {
 #[cfg(test)]
 pub(crate) fn clear_all() {
     *lock(&EDGES) = HashMap::new();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 满表只淘汰短冷却；整表 clear() 会抹掉活的风控冷却。
-    #[test]
-    fn full_table_keeps_live_risk_cooling() {
-        let _g = crate::pool::TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        clear_all();
-        mark_risk("198.51.100.7", "risk-key");
-        for i in 0..CAP {
-            mark_stall("198.51.100.8", &format!("stall-{i}"));
-        }
-        assert!(
-            is_bad("198.51.100.7", "risk-key"),
-            "满顶清理后活的风控冷却必须还在"
-        );
-        clear_all();
-    }
 }

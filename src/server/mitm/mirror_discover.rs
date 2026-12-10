@@ -1,7 +1,6 @@
 //! 镜像用法探测：webui 添加镜像时试探已知用法模板，首个命中存档。
 //! 只依赖镜像客户端与 URL 模板拼装，不碰下载门/通道架。
 
-use crate::server::protocol;
 use crate::server::upstream::{self, BROWSER_UA as MIRROR_UA};
 use crate::util::LogFn;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -67,7 +66,7 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
             .method(http::Method::GET)
             .uri(&url)
             .header(http::header::USER_AGENT, MIRROR_UA)
-            .body(protocol::empty_body())
+            .body(upstream::empty_body())
         {
             Err(e) => verdict = format!("请求构造失败: {e}"),
             Ok(req) => {

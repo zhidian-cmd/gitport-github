@@ -7,7 +7,7 @@ use super::cache;
 use super::channel::{ChanRec, Registry};
 use super::ledger::Ledger;
 use crate::pool::ledger::H2Upstream;
-use crate::server::protocol::BoxBody;
+use crate::server::upstream::BoxBody;
 use crate::server::upstream::{self};
 use crate::util::LogFn;
 use bytes::Bytes;

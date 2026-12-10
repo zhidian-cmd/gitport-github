@@ -21,22 +21,22 @@ use super::hands::{client_ssl, io_err, tls_handshake};
 
 /// 点名要 IP：系统 DNS + 三家 DoH 四路并发，去重合并为 SocketAddr 列表，端口恒 443。
 pub(crate) async fn ips(host: &str) -> Vec<SocketAddr> {
-    use futures_util::future::join_all;
-    let mut futs: Vec<
-        std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Vec<IpAddr>, String>> + Send>,
-        >,
-    > = vec![Box::pin(async move {
-        system(host, 443)
-            .await
-            .map_err(|e| format!("系统 DNS: {e}"))
-            .map(|list| list.into_iter().map(|a| a.ip()).collect())
-    })];
-    for &(ip, sni, path) in DOH_PROVIDERS {
-        futs.push(Box::pin(async move { doh_json(ip, sni, path, host).await }));
-    }
-    let results = join_all(futs).await;
-    let merged = merge_addrs(results.into_iter().filter_map(|r| r.ok()).collect());
+    // 源清单固定 4 路（系统 DNS + DOH_PROVIDERS），join! 直排免装箱。
+    let doh = |i: usize| async move {
+        doh_json(DOH_PROVIDERS[i].0, DOH_PROVIDERS[i].1, DOH_PROVIDERS[i].2, host).await
+    };
+    let (sys, d0, d1, d2) = tokio::join!(
+        async {
+            system(host, 443)
+                .await
+                .map_err(|e| format!("系统 DNS: {e}"))
+                .map(|list| list.into_iter().map(|a| a.ip()).collect())
+        },
+        doh(0),
+        doh(1),
+        doh(2),
+    );
+    let merged = merge_addrs([sys, d0, d1, d2].into_iter().filter_map(|r| r.ok()).collect());
     merged
         .into_iter()
         .map(|ip| SocketAddr::new(ip, 443))
@@ -159,7 +159,7 @@ async fn doh_json_query(
     rr: u16,
 ) -> Result<String, String> {
     use crate::pool::ledger::{H2Upstream, NEXT_ID};
-    use crate::server::protocol::empty_body;
+    use crate::server::upstream::empty_body;
     use crate::server::upstream::h2_send;
     use http_body_util::BodyExt;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -191,7 +191,6 @@ async fn doh_json_query(
         owner: None,
         max_streams: 100,
         inflight: Arc::new(AtomicU32::new(0)),
-        overflow: false,
         close: Arc::new(tokio::sync::Notify::new()),
         send,
     };

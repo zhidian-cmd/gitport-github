@@ -4,7 +4,7 @@
 
 use super::HEAD_BUDGET;
 use crate::pool::ledger::H2Upstream;
-use crate::server::protocol::BoxBody;
+use crate::server::upstream::BoxBody;
 use crate::server::upstream;
 use crate::util::LogFn;
 use bytes::Bytes;
@@ -18,6 +18,38 @@ use tokio::sync::mpsc;
 const FIRST_FRAME_BUDGET: Duration = Duration::from_secs(12);
 /// 赢家半路断，整条重来几次。
 const MAX_ATTEMPTS: u32 = 2;
+
+/// 限时等首帧的结果：Got = 首个非空数据帧；其余三种收手原因由调用方各自处置。
+pub(crate) enum FirstFrame {
+    Got(Bytes),
+    FrameErr(std::io::Error),
+    Ended,
+    Timeout,
+}
+
+/// 限时等首个非空数据帧（探路与首包胜出共用的内核）：空帧（h2 头帧）跳过，
+/// 错误/流尽/超时即收手。body 所有权进出——首包胜出要把体移交给赢家，原样奉还。
+pub(crate) async fn first_data_frame(body: BoxBody, deadline: Instant) -> (FirstFrame, BoxBody) {
+    let mut body = body;
+    loop {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return (FirstFrame::Timeout, body);
+        }
+        match tokio::time::timeout(remain, body.frame()).await {
+            Ok(Some(Ok(f))) => {
+                if let Some(d) = f.data_ref() {
+                    if !d.is_empty() {
+                        return (FirstFrame::Got(d.clone()), body);
+                    }
+                }
+            }
+            Ok(Some(Err(e))) => return (FirstFrame::FrameErr(e), body),
+            Ok(None) => return (FirstFrame::Ended, body),
+            Err(_) => return (FirstFrame::Timeout, body),
+        }
+    }
+}
 
 /// 抢赢的源：数据 + 总长 + 服务器给的文件名 + 首帧 + 余下的体。
 struct First {
@@ -106,44 +138,21 @@ async fn race(chans: Vec<(usize, H2Upstream, String)>, log: &LogFn) -> Result<Fi
             }
             let total = total_of(&resp);
             let name = super::disposition_name(resp.headers());
-            let mut body = resp.into_body();
             let deadline = Instant::now() + FIRST_FRAME_BUDGET;
-            loop {
-                let remain = deadline.saturating_duration_since(Instant::now());
-                if remain.is_zero() {
-                    break;
+            let (stop, body) = first_data_frame(resp.into_body(), deadline).await;
+            match stop {
+                FirstFrame::Got(head) => {
+                    let ttfb_ms = t0.elapsed().as_millis() as u64;
+                    let _ = tx.send(First { src, total, name, ttfb_ms, head, body }).await;
                 }
-                match tokio::time::timeout(remain, body.frame()).await {
-                    Ok(Some(Ok(frame))) => {
-                        if let Some(d) = frame.data_ref() {
-                            if !d.is_empty() {
-                                let ttfb_ms = t0.elapsed().as_millis() as u64;
-                                let _ = tx
-                                    .send(First {
-                                        src,
-                                        total,
-                                        name,
-                                        ttfb_ms,
-                                        head: d.clone(),
-                                        body,
-                                    })
-                                    .await;
-                                return;
-                            }
-                        }
-                    }
-                    Ok(Some(Err(e))) => {
-                        (log)(&format!("[首包胜出] 源{src} 收体失败: {e}"));
-                        break;
-                    }
-                    Ok(None) => {
-                        (log)(&format!("[首包胜出] 源{src} 体提前结束"));
-                        break;
-                    }
-                    Err(_) => {
-                        (log)(&format!("[首包胜出] 源{src} 首帧超时"));
-                        break;
-                    }
+                FirstFrame::FrameErr(e) => {
+                    (log)(&format!("[首包胜出] 源{src} 收体失败: {e}"));
+                }
+                FirstFrame::Ended => {
+                    (log)(&format!("[首包胜出] 源{src} 体提前结束"));
+                }
+                FirstFrame::Timeout => {
+                    (log)(&format!("[首包胜出] 源{src} 首帧超时"));
                 }
             }
         }));
@@ -181,6 +190,13 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
     }
 
     for attempt in 1..=MAX_ATTEMPTS {
+        if super::cancelled() {
+            super::set_status(|s| {
+                s.running = false;
+                s.stage = "已取消".to_string();
+            });
+            return Ok(());
+        }
         let chans = built
             .iter()
             .enumerate()
@@ -229,6 +245,16 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
 
         let mut failed = false;
         loop {
+            // 逐帧查取消：命中即删半成品临时文件、状态置已取消。
+            if super::cancelled() {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                super::set_status(|s| {
+                    s.running = false;
+                    s.stage = "已取消".to_string();
+                });
+                return Ok(());
+            }
             match winner.body.frame().await {
                 Some(Ok(frame)) => {
                     if let Some(d) = frame.data_ref() {

@@ -1,6 +1,5 @@
 //! MITM 代理主体：池内域名本地终结 TLS、解密后请求收发与黑洞看门狗；分诊见 switchboard 总机。
-use super::protocol::{self, BoxBody, Incoming};
-use super::upstream;
+use super::upstream::{self, BoxBody, Incoming};
 use crate::certgen::Authority;
 use crate::config;
 use crate::pool;
@@ -187,7 +186,7 @@ async fn proxy_http(
         return stream_passthrough(&log, &out, &host, &info, body, reason).await;
     }
     let out_body = match &replay {
-        Some(b) => out.map(|_| protocol::full_body(b.clone())),
+        Some(b) => out.map(|_| upstream::full_body(b.clone())),
         None => out,
     };
     // 分诊全在 switchboard（政策单点）；路由名随响应返回，统一包一次诊断头。
@@ -223,15 +222,15 @@ async fn proxy_http(
     }
     write_upstream(&log, resp, route, &info, &host, &path)
 }
-/// codeload 规范路径 /owner/repo/(zip|tar.gz)/refs/... 只在 codeload 存在；出现在主站一律 404。
-fn is_codeload_alias_path(path: &str) -> bool {
-    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    segs.len() >= 4 && matches!(segs[2], "zip" | "tar.gz") && segs[3] == "refs"
-}
-
-/// 只在 github.com 认这条死路径。
+/// 只在 github.com 认 codeload 别名死路径（/owner/repo/(zip|tar.gz)/refs/... 规范路径
+/// 只在 codeload 存在，出现在主站一律甩给 codeload 应答）。
 fn codeload_alias_host(host: &str, path: &str) -> Option<&'static str> {
-    (host == "github.com" && is_codeload_alias_path(path)).then_some("codeload.github.com")
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    (host == "github.com"
+        && segs.len() >= 4
+        && matches!(segs[2], "zip" | "tar.gz")
+        && segs[3] == "refs")
+    .then_some("codeload.github.com")
 }
 
 fn stream_decision(method: &Method, path: &str, declared_len: Option<u64>) -> Option<&'static str> {
@@ -260,7 +259,7 @@ fn incoming_to_body(body: Incoming) -> BoxBody {
 fn plain_502() -> axum::response::Response<BoxBody> {
     axum::response::Response::builder()
         .status(StatusCode::BAD_GATEWAY)
-        .body(protocol::full_body(Bytes::from_static(
+        .body(upstream::full_body(Bytes::from_static(
             b"upstream unavailable",
         )))
         .unwrap()
@@ -438,7 +437,7 @@ code{{font-family:Consolas,monospace;color:#3fb950}}a{{color:#3fb950;text-decora
         .status(StatusCode::BAD_GATEWAY)
         .header("content-type", "text/html; charset=utf-8")
         .header("retry-after", "8")
-        .body(protocol::full_body(Bytes::from(html)))
+        .body(upstream::full_body(Bytes::from(html)))
         .unwrap()
 }
 #[cfg(test)]

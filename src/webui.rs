@@ -107,6 +107,10 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             axum::routing::post(api_download_popup),
         )
         .route(
+            "/api/settings/downloadDoneHide",
+            axum::routing::post(api_download_done_hide),
+        )
+        .route(
             "/api/settings/workerMirrors",
             axum::routing::post(api_worker_mirrors),
         )
@@ -120,6 +124,10 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
             axum::routing::post(api_pick_folder),
         )
         .route("/api/download", axum::routing::post(api_download).get(api_download_status))
+        .route(
+            "/api/download/cancel",
+            axum::routing::post(api_download_cancel),
+        )
         .route(
             "/api/probe",
             axum::routing::get(api_probe_status).post(api_probe),
@@ -383,10 +391,16 @@ async fn api_download(
     if let Err(e) = settings::set_download_path(path.clone()) {
         return err_json(format!("保存路径记忆失败: {e}"));
     }
-    match crate::server::mitm::download::start(url, path, st.log_fn()) {
+    match crate::server::mitm::download::start(url, path, st.log_fn(), false) {
         Ok(()) => ok_json(),
         Err(e) => err_json(e),
     }
+}
+
+/// 中途取消当前下载。
+async fn api_download_cancel() -> Response {
+    crate::server::mitm::download::cancel();
+    ok_json()
 }
 
 /// 查下载进度。
@@ -473,6 +487,7 @@ struct SettingsResp {
     download_threads: u32,
     download_path: String,
     download_popup: bool,
+    download_done_hide_window: bool,
     worker_mirrors: Vec<crate::settings::WorkerMirror>,
 }
 
@@ -484,6 +499,7 @@ async fn api_settings() -> Response {
         download_threads: settings::download_threads(),
         download_path: settings::download_path(),
         download_popup: settings::download_popup(),
+        download_done_hide_window: settings::download_done_hide_window(),
         worker_mirrors: settings::worker_mirrors(),
     })
 }
@@ -562,6 +578,11 @@ async fn api_close_to_tray(axum::Json(body): axum::Json<OnBody>) -> Response {
 
 async fn api_download_popup(axum::Json(body): axum::Json<OnBody>) -> Response {
     on_flag_response(settings::set_download_popup(body.on))
+}
+
+/// 浏览器转交的下载完成后自动收窗（缩回托盘）。
+async fn api_download_done_hide(axum::Json(body): axum::Json<OnBody>) -> Response {
+    on_flag_response(settings::set_download_done_hide_window(body.on))
 }
 
 async fn api_github_pac(

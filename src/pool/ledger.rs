@@ -20,8 +20,6 @@ pub struct H2Upstream {
     pub max_streams: u32,
     /// 在途流数：发请求 +1、流收尾 -1；选路按占用率挑最闲的。
     pub inflight: Arc<AtomicU32>,
-    /// 溢出临时通道：句柄不外发，在途归零即被驱动掐断。
-    pub overflow: bool,
     /// 主动关闭信号：竞速落败腿靠它立刻断开。
     pub close: Arc<tokio::sync::Notify>,
     pub(crate) send: SendRequest<Bytes>,
@@ -54,10 +52,6 @@ pub fn cached_h2_in(ips: &[String]) -> Option<H2Upstream> {
     for ip in ips {
         let Some(h) = g.get_mut(ip) else { continue };
         for c in h.iter() {
-            // 溢出临时通道句柄只归触发者，不外发。
-            if c.up.overflow {
-                continue;
-            }
             let inflight = c.up.inflight.load(std::sync::atomic::Ordering::Relaxed);
             let cap = c.up.max_streams.max(1);
             let score = channel_score(inflight, cap);
@@ -83,51 +77,20 @@ fn channel_score(inflight: u32, cap: u32) -> f64 {
     (inflight as f64 + 1.0) / cap as f64
 }
 
-/// 该 IP 池内现成正编通道（竞速全败兜底骑走）；溢出通道不算。
-pub(crate) fn pooled_normal(ip: &str) -> Option<H2Upstream> {
+/// 该 IP 池内现成通道（竞速全败兜底骑走）。
+pub(crate) fn pooled(ip: &str) -> Option<H2Upstream> {
     let g = lock(conn_pool());
-    g.get(ip)?
-        .iter()
-        .find(|c| !c.up.overflow)
-        .map(|c| c.up.clone())
+    g.get(ip)?.first().map(|c| c.up.clone())
 }
 
 /// 新连接入库唯一入口：同 IP 只留一条，后到作废返现成的。
 pub fn store_h2(ip: &str, up: H2Upstream) -> H2Upstream {
     let mut g = lock(conn_pool());
     let h = g.entry(ip.to_string()).or_default();
-    // 同 IP 通道上限恒 1（同 IP 溢出例外）。
-    let cap = 1usize;
-    // 常驻名额按非溢出通道算，溢出不占名额。
-    let normal_cnt = h.iter().filter(|c| !c.up.overflow).count();
-    if !up.overflow && normal_cnt >= cap {
+    if let Some(c) = h.first() {
         // 满员落选连接当场关闭，调用方拿池里现成那条；Notify 许可必达。
         up.close.notify_one();
-        // 找正编通道而非列表头（头可能是溢出的）。
-        if let Some(c) = h.iter().find(|c| !c.up.overflow) {
-            return c.up.clone();
-        }
-        // 理论不可达：真到了就扶正新连接。
-        let keep = up.clone();
-        h.push(ConnSlot { up, last_used: now_secs() });
-        return keep;
-    }
-    if up.overflow && h.iter().any(|c| c.up.overflow) {
-        // 每 IP 至多一条溢出：再来的关掉、递回正编。
-        if let Some(c) = h.iter().find(|c| !c.up.overflow) {
-            up.close.notify_one();
-            return c.up.clone();
-        }
-        // 正编被摘光只剩溢出：扶正新连接、关旧溢出。
-        for c in h.iter().filter(|c| c.up.overflow) {
-            c.up.close.notify_one();
-        }
-        h.retain(|c| !c.up.overflow);
-        let mut normal = up.clone();
-        normal.overflow = false;
-        let keep = normal.clone();
-        h.push(ConnSlot { up: normal, last_used: now_secs() });
-        return keep;
+        return c.up.clone();
     }
     let keep = up.clone();
     h.push(ConnSlot {
@@ -190,16 +153,15 @@ pub(crate) fn channels_snapshot() -> Vec<(String, Vec<(String, u32, u32, u64)>)>
     out
 }
 
-/// 驱动清扫用：(闲置秒数, 在途流数, 是否溢出)；不在池里 = (0,0,false)。
-fn conn_probe_state(ip: &str, id: u64) -> (u64, u32, bool) {
+/// 驱动清扫用：(闲置秒数, 在途流数)；不在池里 = (0,0)。
+fn conn_probe_state(ip: &str, id: u64) -> (u64, u32) {
     let g = lock(conn_pool());
     match g.get(ip).and_then(|h| h.iter().find(|c| c.up.id == id)) {
         Some(c) => (
             now_secs().saturating_sub(c.last_used),
             c.up.inflight.load(std::sync::atomic::Ordering::Relaxed),
-            c.up.overflow,
         ),
-        None => (0, 0, false),
+        None => (0, 0),
     }
 }
 
@@ -245,11 +207,8 @@ where
                 Step::ConnEnd => break 'keep "对端关闭",
                 Step::Close => break 'keep "主动关闭",
                 Step::Sweep => {
-                    // 溢出在途归零即焚，普通通道闲置 20s 即焚（在途非零不算闲置）。
-                    let (idle, inflight, overflow) = conn_probe_state(&ip, id);
-                    if overflow && inflight == 0 {
-                        break 'keep "溢出通道用毕回收";
-                    }
+                    // 闲置 20s 即焚（在途非零不算闲置）。
+                    let (idle, inflight) = conn_probe_state(&ip, id);
                     if inflight == 0 && idle >= crate::config::CONN_IDLE_RETIRE_SECS {
                         break 'keep "闲置用毕丢弃";
                     }

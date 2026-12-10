@@ -86,37 +86,31 @@ pub fn plan_cuts(cands: &[ChanView]) -> Vec<(u32, u64)> {
 /// - 排队：ect = (待派+在途)÷该流实测速度 + 爬坡。
 /// 无速度样本的候选不参与。
 ///
-/// `queue`: (流 id, 该流 ewma 速度, 其在途剩余, 其源 ramp_ms)
+/// `queue`: (该流 ewma 速度, 其在途剩余, 其源 ramp_ms)
 /// `build`: (源下标, 该源估速, 其源 ramp_ms)
 pub fn plan_dispatch(
     piece: u64,
-    queue: &[(u32, f64, u64, u64)],
+    queue: &[(f64, u64, u64)],
     build: &[(usize, f64, u64)],
 ) -> Option<usize> {
-    // (是否开新流, 候选下标, ect)；同 ect 先到者优先。
-    let mut best: Option<(bool, usize, f64)> = None;
-    for &(_id, v, in_flight, ramp) in queue {
-        if v <= 0.0 {
-            continue;
-        }
-        let e = ect(in_flight, piece, v, ramp);
-        if best.is_none_or(|(_, _, b)| e < b) {
-            best = Some((false, 0, e));
-        }
-    }
+    // 排队一路取最小 ect（尾巴留账本 = 不动作）；开新流一路依次挑战，更小者胜（同 ect 先到优先）。
+    let mut best = queue
+        .iter()
+        .filter(|&&(v, ..)| v > 0.0)
+        .map(|&(v, in_flight, ramp)| ect(in_flight, piece, v, ramp))
+        .fold(f64::INFINITY, f64::min);
+    let mut winner = None;
     for &(si, v, ramp) in build {
         if v <= 0.0 {
             continue;
         }
         let e = ect(0, piece, v, ramp);
-        if best.is_none_or(|(_, _, b)| e < b) {
-            best = Some((true, si, e));
+        if e < best {
+            best = e;
+            winner = Some(si);
         }
     }
-    match best {
-        Some((true, si, _)) => Some(si),
-        _ => None,
-    }
+    winner
 }
 
 /// 扩容地板：尾巴至少要值一条新流的爬坡成本——爬坡×速度。

@@ -73,6 +73,8 @@ pub struct DownloadStatus {
     pub speed: u64,
     pub channels: Vec<ChannelInfo>,
     pub error: String,
+    /// 浏览器转交 = true（完成后按开关收窗）；UI 手输 = false。
+    pub from_browser: bool,
 }
 
 impl Default for DownloadStatus {
@@ -88,6 +90,7 @@ impl Default for DownloadStatus {
             speed: 0,
             channels: Vec::new(),
             error: String::new(),
+            from_browser: false,
         }
     }
 }
@@ -200,13 +203,13 @@ pub(crate) fn range_req(
     url: &str,
     from: u64,
     to: u64,
-) -> Result<hyper::Request<crate::server::protocol::BoxBody>, String> {
+) -> Result<hyper::Request<crate::server::upstream::BoxBody>, String> {
     hyper::Request::builder()
         .method(http::Method::GET)
         .uri(url)
         .header(http::header::USER_AGENT, BROWSER_UA)
         .header(http::header::RANGE, format!("bytes={from}-{}", to.saturating_sub(1)))
-        .body(crate::server::protocol::empty_body())
+        .body(crate::server::upstream::empty_body())
         .map_err(|e| e.to_string())
 }
 
@@ -383,8 +386,20 @@ fn takes_first_win(url: &str) -> bool {
     host_of(url).eq_ignore_ascii_case("codeload.github.com")
 }
 
-/// 启动一次下载（后台任务，不阻塞 webui）。
-pub fn start(url: String, path: String, log: LogFn) -> Result<(), String> {
+/// 取消标志：主循环巡检拍与 first_win 重试环各自认领，置位即停并清缓存。
+static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 中途取消当前下载：置标志即返，主循环在下一拍收尾（清 .cache/tmp、状态置已取消）。
+pub fn cancel() {
+    CANCEL.store(true, Ordering::Relaxed);
+}
+
+fn cancelled() -> bool {
+    CANCEL.swap(false, Ordering::Relaxed)
+}
+
+/// 启动一次下载（后台任务，不阻塞 webui）。`from_browser`：浏览器转交 = true。
+pub fn start(url: String, path: String, log: LogFn, from_browser: bool) -> Result<(), String> {
     {
         let mut g = status_slot().lock().unwrap();
         if g.running {
@@ -395,6 +410,7 @@ pub fn start(url: String, path: String, log: LogFn) -> Result<(), String> {
             stage: "探测大小".to_string(),
             url: url.clone(),
             path: path.clone(),
+            from_browser,
             ..DownloadStatus::default()
         };
     }
@@ -405,13 +421,25 @@ pub fn start(url: String, path: String, log: LogFn) -> Result<(), String> {
         } else {
             run(&url, &path, &log).await
         };
-        if let Err(e) = result {
-            (log)(&format!("[下载器] {url} 失败: {e}"));
-            set_status(|s| {
-                s.running = false;
-                s.stage = "失败".to_string();
-                s.error = e;
-            });
+        match result {
+            Ok(()) => {
+                // 浏览器转交 + 开关开 + 真正下完（取消/失败不收）→ 收窗缩回托盘。
+                let done = status_slot().lock().unwrap().stage == "完成";
+                if from_browser
+                    && done
+                    && crate::settings::download_done_hide_window()
+                {
+                    crate::desktop::hide_via_proxy();
+                }
+            }
+            Err(e) => {
+                (log)(&format!("[下载器] {url} 失败: {e}"));
+                set_status(|s| {
+                    s.running = false;
+                    s.stage = "失败".to_string();
+                    s.error = e;
+                });
+            }
         }
     });
     Ok(())
@@ -474,15 +502,18 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     // 并发探测：任一来源首帧先到，就用它的响应头拿总大小与首片；
     // 起步通道的连接探路期已备好，拿到总大小即刻发车。
     let probe_out = probe::first_head(probe_chans, log).await?;
+    // 探测期取消：主循环还没起，此处认领标志就地收尾。
+    if cancelled() {
+        let _ = std::fs::remove_dir_all(cache::cache_dir());
+        set_status(|s| {
+            s.running = false;
+            s.stage = "已取消".to_string();
+        });
+        return Ok(());
+    }
     let total = probe_out.total;
     let head = probe_out.head;
     let first_src = probe_out.first_src as usize;
-    if total == 0 {
-        return Err("探测没拿到文件总大小".to_string());
-    }
-    if head.is_empty() {
-        return Err("探测没拿到第一片".to_string());
-    }
 
     // ② 目标 + 缓存 + 首片 + 账本。
     let full_path = target_path(path, url)?;
@@ -496,9 +527,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     let by_size = (total / INITIAL_PIECE).max(1) as usize;
     let k = crate::settings::download_threads() as usize;
     let max_chans = if k > 0 { k.min(MAX_K) } else { by_size.min(MAX_K) };
-    // 段与来源按天然顺序对齐，不额外重排——首响应者与源快慢无关。
-    let order: Vec<usize> = (0..built.len()).collect();
-    let n0 = order.len().min(max_chans);
+    // 段与来源按天然顺序对齐——首响应者与源快慢无关。
+    let n0 = built.len().min(max_chans);
     ledger.seed(deal_spans(head.len() as u64, total, n0 as u32));
     (log)(&format!(
         "[下载器] 总 {total}B, 首片 {}B, 起步均分 {} 段 (K={max_chans})",
@@ -530,8 +560,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         .map(|s| (s.start, s.end))
         .collect();
     let mut wakes: FuturesUnordered<WakeFuture> = FuturesUnordered::new();
-    for (j, (start, _end)) in initial.iter().enumerate() {
-        let si = order[j];
+    for (si, (start, _end)) in initial.iter().enumerate() {
         // 工厂主连接探路期已备好：起步通道克隆发送句柄即开流，零等待零重拨。
         let id = spawn_chan(&mut reg, si);
         if si == first_src {
@@ -540,7 +569,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         assert!(ledger.assign(*start, id), "起步指派失败");
         start_span(&mut ledger, &mut reg, id, *start)?;
         let gen = reg.find(id).unwrap().lock().unwrap().gen;
-        schedule_sample(id, gen, &reg, &mut wakes);
+        schedule_sample(id, gen, &mut wakes);
     }
     // 给每条有段的流发首个 Range 请求（host 交给池子 channel_for 现取连接开流）。
     for arc in reg.all() {
@@ -571,8 +600,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                         // 不再挂到流上、也不必给同源补泵——后建的流从池子直接取现成的。
                         match result {
                             Ok(up) => {
-                                if reg.find(id).map(|a| a.lock().unwrap().gen == gen).unwrap_or(false) {
-                                    if let Some(arc) = reg.find(id) {
+                                if let Some(arc) = reg.find(id) {
+                                    if arc.lock().unwrap().gen == gen {
                                         send_span(&arc, &ledger, &mut wakes, up);
                                     }
                                 }
@@ -587,16 +616,16 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                         }
                     }
                     Wake::Sent(id, gen, result) => {
-                        if reg.find(id).map(|a| a.lock().unwrap().gen != gen).unwrap_or(true) {
+                        let Some(arc) = reg.find(id) else {
+                            continue;
+                        };
+                        if arc.lock().unwrap().gen != gen {
                             continue;
                         }
                         match result {
                             Ok(resp) => {
                                 let status = resp.status();
                                 if status != http::StatusCode::PARTIAL_CONTENT {
-                                    let Some(arc) = reg.find(id) else {
-                                        continue;
-                                    };
                                     // 镜像同域跟跳：3xx 的 Location 是同 host/子域就改 URL 重发。
                                     let loc = resp.headers().get(http::header::LOCATION)
                                         .and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -652,7 +681,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                             .map(|a| a.lock().unwrap().gen == gen)
                             .unwrap_or(false);
                         if still && sample_one(id, &mut reg, &mut ledger, &log) {
-                            schedule_sample(id, gen, &reg, &mut wakes);
+                            schedule_sample(id, gen, &mut wakes);
                         }
                     }
                 }
@@ -662,6 +691,15 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                 dispatch_idle(&mut ledger, &mut reg, &mut wakes, max_chans, log);
             }
             _ = ticker.tick() => {
+                // 中途取消：置位即停——清分片缓存、状态置已取消（与失败同款留着可见）。
+                if cancelled() {
+                    let _ = std::fs::remove_dir_all(cache::cache_dir());
+                    set_status(|s| {
+                        s.running = false;
+                        s.stage = "已取消".to_string();
+                    });
+                    return Ok(());
+                }
                 let done = ledger.done();
                 // 测速已下放到每条流自己的定时器（Wake::Sample），这里只做调度与巡检。
                 // 首字节静默回收：不受起跑闸门限制——它是闸门的兜底回收者。
@@ -710,9 +748,8 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     // ⑥ 收尾：账本清零、所有 pending 已结清，直接校验合并（缺口/重叠/总长
     // 不符在动目标文件前精确报错，不写半个坏文件）。
     let written = cache::merge(&full_path, total)?;
-    if written != total {
-        return Err(format!("合并大小 {written} != 总大小 {total}"));
-    }
+    // 拼装成功即清分片缓存，垃圾不隔夜（失败路径保留分片供排障）。
+    let _ = std::fs::remove_dir_all(cache::cache_dir());
     (log)(&format!("[下载器] 完成: {} ({written}B)", full_path.display()));
     set_status(|s| {
         s.running = false;
@@ -885,25 +922,23 @@ fn dispatch_tail(
     k: usize,
     log: &LogFn,
 ) -> bool {
-    if tail.len() == 0 {
-        return true;
-    }
     if !ledger.spans().iter().any(|s| s.start == tail.start)
         && !ledger.insert_unowned(tail.start, tail.end)
     {
         (log)(&format!("[下载器] 拒绝重叠尾巴 [{}, {})", tail.start, tail.end));
         return false;
     }
-    let (start, end, cursor) = ledger
+    // 守卫已保证段在册（原有或刚插入），找不到 = 调度逻辑被改坏，快速失败。
+    let s = ledger
         .spans()
         .iter()
         .find(|s| s.start == tail.start)
-        .map(|s| (s.start, s.end, s.cursor))
-        .unwrap_or((tail.start, tail.end, tail.start));
+        .expect("尾巴段必在账本");
+    let (start, end, cursor) = (s.start, s.end, s.cursor);
     let piece = end - cursor;
     // 排队候选：在跑的流 ect=(待派+在途)÷该流速度+爬坡。无段的流（请求已结束）
     // 不作为候选——它随时消失，留着只会选中一个马上不在的对象。
-    let mut queue: Vec<(u32, f64, u64, u64)> = Vec::new();
+    let mut queue: Vec<(f64, u64, u64)> = Vec::new();
     for arc in reg.all() {
         let g = arc.lock().unwrap();
         let rate = g.rate();
@@ -911,7 +946,7 @@ fn dispatch_tail(
             continue;
         }
         if let Some((_hs, he, hc)) = ledger.holder_span(g.id) {
-            queue.push((g.id, rate, he - hc, reg.sources[g.src].ramp_ms));
+            queue.push((rate, he - hc, reg.sources[g.src].ramp_ms));
         }
     }
     // 开新流候选：估速 = 该来源每条流的平均产出（合计速度÷有样本流数），
@@ -952,7 +987,7 @@ fn dispatch_tail(
                 }
                 if let Some(arc) = reg.find(id) {
                     let gen = arc.lock().unwrap().gen;
-                    schedule_sample(id, gen, reg, wakes);
+                    schedule_sample(id, gen, wakes);
                     pump_span(&arc, wakes, log);
                 }
                 true
@@ -990,12 +1025,8 @@ fn start_span(ledger: &mut Ledger, reg: &Registry, id: u32, start: u64) -> Resul
 }
 
 /// 给一条流挂测速定时器：每 500ms 到点发 Sample(id, gen)，主循环只算这一条。
-/// 数据传完条目即清（find 不到）或换了段（gen 变），到点自检不续挂。
-fn schedule_sample(id: u32, gen: u64, reg: &Registry, wakes: &mut FuturesUnordered<WakeFuture>) {
-    let alive = reg.find(id).is_some();
-    if !alive {
-        return;
-    }
+/// 数据传完条目即清（find 不到）或换了段（gen 变），到点由 Sample 臂自检不续挂。
+fn schedule_sample(id: u32, gen: u64, wakes: &mut FuturesUnordered<WakeFuture>) {
     wakes.push(Box::pin(async move {
         tokio::time::sleep(TICK).await;
         Wake::Sample(id, gen)
@@ -1013,33 +1044,27 @@ fn sample_one(
     let Some(arc) = reg.find(id) else { return false };
     let Some((_start, _end, cursor)) = ledger.holder_span(id) else { return false };
     let now = Instant::now();
-    let (delta, ttfb, given, ever, streak, speeds) = {
-        let g = arc.lock().unwrap();
-        (
-            cursor.saturating_sub(g.last_pos),
-            g.ttfb_ms,
-            g.given_at,
-            g.ever_out,
-            g.zero_streak,
-            g.speeds.clone(),
-        )
-    };
-    let (t, first) = first_byte_ttfb(ttfb, delta, given, now);
-    {
+    // 单锁采全量：读旧值 → 定 TTFB/游标 → 就地算平滑速度（免克隆速度序列）。
+    let sampled = {
         let mut g = arc.lock().unwrap();
+        let delta = cursor.saturating_sub(g.last_pos);
+        let (t, first) = first_byte_ttfb(g.ttfb_ms, delta, g.given_at, now);
+        let ever = g.ever_out;
+        let streak = g.zero_streak;
+        let sampled = t.is_some().then(|| sample_speed(&g.speeds, delta, ever, streak));
         g.ttfb_ms = t;
         if first {
             g.ever_out = true;
         }
         g.last_pos = cursor;
-    }
-    if t.is_some() {
-        let (smooth, first_stall, new_streak) = sample_speed(&speeds, delta, ever, streak);
+        sampled
+    };
+    if let Some((smooth, first_stall, new_streak)) = sampled {
         let mut g = arc.lock().unwrap();
-        g.speeds.push_back(smooth);
-        while g.speeds.len() > SPEED_SERIES_LEN {
+        if g.speeds.len() == SPEED_SERIES_LEN {
             g.speeds.pop_front();
         }
+        g.speeds.push_back(smooth);
         g.zero_streak = new_streak;
         if first_stall {
             // 零速冻结：余量交回账本，文件句柄与在传数据一并弃。

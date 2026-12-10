@@ -3,8 +3,7 @@ use crate::pool::ledger::{
     cached_h2_in, conn_pool, drop_h2_id, spawn_conn_driver, store_h2, ConnDriver, H2Upstream,
     NEXT_ID,
 };
-use crate::pool::ledger::now_secs;
-use crate::server::protocol::empty_body;
+use crate::server::upstream::empty_body;
 use crate::server::upstream::h2_send;
 use crate::util::lock;
 use std::sync::atomic::AtomicU32;
@@ -25,7 +24,6 @@ async fn mk_up(ip: &str) -> H2Upstream {
         owner: None,
         max_streams: 100,
         inflight: Arc::new(AtomicU32::new(0)),
-        overflow: false,
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send,
     }
@@ -64,7 +62,6 @@ async fn live_conn(ip: &str) -> H2Upstream {
         owner: None,
         max_streams: 100,
         inflight: Arc::new(AtomicU32::new(0)),
-        overflow: false,
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send,
     }
@@ -128,45 +125,6 @@ async fn content_ip_keeps_single_channel() {
     {
         let g = lock(conn_pool());
         assert_eq!(g.get(ip).unwrap().len(), 1, "同 IP 上限 1 条");
-    }
-    let _ = lock(conn_pool()).remove(ip);
-}
-
-/// 池里只剩溢出时不外发溢出句柄。
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn overflow_only_pool_never_hands_out_overflow_handle() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let ip = "9.9.9.7";
-    let mut lone = mk_up(ip).await;
-    lone.overflow = true;
-    let lone_id = lone.id;
-    {
-        let mut g = lock(conn_pool());
-        let h = g.entry(ip.to_string()).or_default();
-        h.push(ConnSlot {
-            up: lone,
-            last_used: now_secs(),
-        });
-    }
-    let mut incoming = mk_up(ip).await;
-    incoming.overflow = true;
-    let incoming_id = incoming.id;
-    let kept = store_h2(ip, incoming);
-    assert!(
-        !kept.overflow,
-        "交出去的必须是正编, 不能是溢出临时工: id={}",
-        kept.id
-    );
-    assert_ne!(kept.id, lone_id, "旧溢出不能作为返回值");
-    assert_eq!(kept.id, incoming_id, "新连接应被扶正入库");
-    {
-        let g = lock(conn_pool());
-        let h = g.get(ip).unwrap();
-        assert_eq!(h.len(), 1, "旧溢出应被清掉, 不留两条");
-        assert!(!h[0].up.overflow, "池里那条应是正编");
     }
     let _ = lock(conn_pool()).remove(ip);
 }
@@ -257,7 +215,7 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
 #[ignore]
 async fn probe_content_edges() {
     use crate::robot::hands::dial_one;
-    use crate::server::protocol::empty_body;
+    use crate::server::upstream::empty_body;
     use crate::robot::h2_from_dialed;
     use crate::server::upstream::h2_send;
     use std::sync::Arc;
@@ -336,7 +294,7 @@ async fn probe_content_edges() {
 #[ignore]
 async fn probe_new_hosts() {
     use crate::robot::hands::dial_one;
-    use crate::server::protocol::empty_body;
+    use crate::server::upstream::empty_body;
     use crate::robot::h2_from_dialed;
     use crate::server::upstream::h2_send;
     use std::sync::Arc;
@@ -412,7 +370,7 @@ async fn probe_new_hosts() {
 #[ignore]
 async fn probe_cross_sni_reuse() {
     use crate::robot::hands::dial_one;
-    use crate::server::protocol::empty_body;
+    use crate::server::upstream::empty_body;
     use crate::robot::h2_from_dialed;
     use crate::server::upstream::h2_send;
     use std::sync::Arc;
@@ -451,7 +409,7 @@ async fn probe_cross_sni_reuse() {
 #[ignore]
 async fn probe_baseline_actions() {
     use crate::robot::hands::dial_one;
-    use crate::server::protocol::empty_body;
+    use crate::server::upstream::empty_body;
     use crate::robot::h2_from_dialed;
     use crate::server::upstream::h2_send;
     use std::sync::Arc;
@@ -526,7 +484,6 @@ async fn conn_end_removes_itself_from_pool() {
         owner: None,
         max_streams: 100,
         inflight: Arc::new(AtomicU32::new(0)),
-        overflow: false,
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send: send.clone(),
     };
@@ -560,51 +517,6 @@ async fn conn_end_removes_itself_from_pool() {
     );
     assert!(lock(conn_pool()).get(ip).is_none(), "池里不该留这条僵尸");
     let _ = lock(conn_pool()).remove(ip);
-}
-
-/// 溢出临时通道：拥挤时正编+一条溢出并存，pick 与通道清单不外发溢出句柄，第二条溢出拒收（递回正编），在途归零即焚。
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn overflow_channel_handle_is_never_handed_out_again() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let ip_normal = "9.9.2.1";
-    let mut normal = mk_up(ip_normal).await;
-    normal.owner = Some("raw.githubusercontent.com".to_string());
-    let normal_id = normal.id;
-    store_h2(ip_normal, normal);
-    // 溢出通道：与正编同 IP，标 overflow。
-    let mut temp = mk_up(ip_normal).await;
-    temp.owner = Some("raw.githubusercontent.com".to_string());
-    temp.overflow = true;
-    let temp_id = temp.id;
-    store_h2(ip_normal, temp);
-    // 第二条溢出拒收：每 IP 至多一条溢出，关掉新的、递回正编。
-    let mut temp2 = mk_up(ip_normal).await;
-    temp2.owner = Some("raw.githubusercontent.com".to_string());
-    temp2.overflow = true;
-    let temp2_id = temp2.id;
-    let back = store_h2(ip_normal, temp2);
-    assert_ne!(back.id, temp2_id, "第二条溢出必须拒收");
-    assert_eq!(back.id, normal_id, "拒收时递回正编通道");
-
-    let ips = vec![ip_normal.to_string()];
-    // pick 只给正常通道，不外发溢出句柄。
-    for _ in 0..3 {
-        assert_eq!(
-            cached_h2_in(&ips).expect("正常通道应在池").id,
-            normal_id,
-            "pick 不得外发溢出通道句柄"
-        );
-    }
-    // 驱动看到的标记就位：在途流归零时清扫拍会焚毁它。
-    let (_, inflight, overflow) = conn_probe_state(ip_normal, temp_id);
-    assert!(overflow, "溢出标记应跟着句柄进池");
-    assert_eq!(inflight, 0, "无在途流 = 下一个清扫拍回收");
-    // 正常通道不带标记。
-    assert!(!conn_probe_state(ip_normal, normal_id).2);
-    let _ = lock(conn_pool()).remove(ip_normal);
 }
 
 /// get_or_build：池里有闲通道直接骑（fresh=false），不拨号。

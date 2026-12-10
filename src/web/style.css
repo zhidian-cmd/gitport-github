@@ -1,4 +1,4 @@
-﻿/* GitPort GitHub 宸ヤ綔鍙?路 娣辫壊鎺у埗鍙颁富棰?   璁捐璇█: 杩戦粦鐨勮摑鐏板簳, 鍞竴淇″彿鑹?GitHub 缁?杩為€?杩愯/涓绘搷浣?,
+/* GitPort GitHub 宸ヤ綔鍙?路 娣辫壊鎺у埗鍙颁富棰?   璁捐璇█: 杩戦粦鐨勮摑鐏板簳, 鍞竴淇″彿鑹?GitHub 缁?杩為€?杩愯/涓绘搷浣?,
    鍗遍櫓绾?璀︾ず鐞ョ弨鍙仛鐘舵€併€侷P路寤惰繜路绔彛路鏃ュ織路瑙勫垯涓€寰嬬瓑瀹藉瓧浣?
    鍗＄墖 12px 鍦嗚 + 1px 缁嗙嚎鍒嗗眰, 鏃犻槾褰卞爢鍙犮€?*/
 
@@ -222,3 +222,16 @@ body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9999;o
 /* ---------- IDM 杩涘害瀵硅瘽妗嗗鍒?----------
    涓€姣斾竴 IDM Download progress锛氫寒鐏扮獥浣?+ 钃濊壊娓愬彉鏍囬鏉?+ 缁挎牸绾规€昏繘搴︽潯
    + File segments 缃戞牸锛堣摑鏍肩汗娴佹潯锛屽仠婊炲彉绾級+ Transfer rate 鐘舵€佽銆?*/
+
+/* ---------- 涓嬭浇椤碉細URL 娓呴櫎 脳銆佺嚎绋?卤銆佸紑濮?鍙栨秷鎸夐挳琛?---------- */
+.url-wrap{position:relative;margin-top:4px}
+.url-wrap .text-input{width:100%;margin-top:0;padding-right:34px}
+.url-clear{position:absolute;right:9px;top:50%;transform:translateY(-50%);border:none;
+           background:transparent;color:var(--sub);font-size:17px;line-height:1;cursor:pointer;
+           padding:2px 5px;opacity:0;transition:opacity .12s}
+.url-wrap:hover .url-clear,.url-clear:focus{opacity:1}
+.url-clear:hover{color:var(--txt)}
+.threads-group{display:flex;align-items:center;gap:4px;flex-shrink:0}
+.btn.step{padding:7px 10px;font-size:13px;line-height:1}
+.dl-checks{margin-left:auto}
+.dl-start-row{display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap}

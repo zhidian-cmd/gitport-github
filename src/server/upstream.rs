@@ -1,6 +1,6 @@
-﻿//! 上游工具房：h2 开流原语 + 镜像连接器 + 头规则。
+﻿//! 上游工具房：h2 开流原语 + 镜像连接器 + 头规则 + 服务层共用体类型与预算。
+//! （原 protocol.rs 的"隔离层"名存实亡——mitm 与 robot 本就同时引用两处，故并档。）
 //! 通道账本在 pool/ledger.rs，搭建在 robot/，统一取用走 pool::get_or_build。
-use super::protocol::{empty_body, BoxBody};
 use crate::pool::ledger::{conn_pool, now_secs, H2Upstream};
 use crate::robot::hands::{self as hands, Dialed};
 use crate::util::{lock, LogFn};
@@ -377,6 +377,23 @@ pub fn prepend_body(prefix: Vec<bytes::Bytes>, tail: BoxBody) -> BoxBody {
     .chain(tail_stream.map(|r| r.map(hyper::body::Frame::data)));
     BoxBody::new(http_body_util::StreamBody::new(stream))
 }
+
+/* ---------- 服务层共用体类型：体别名与构造器、请求预算（原 protocol.rs 并档） ---------- */
+
+pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+pub type Incoming = hyper::body::Incoming;
+
+/// BoxBody 构造收口：Empty/Full + io 错误映射统一走此。
+pub fn empty_body() -> BoxBody {
+    BoxBody::new(http_body_util::Empty::<Bytes>::new().map_err(std::io::Error::other))
+}
+
+pub fn full_body(b: Bytes) -> BoxBody {
+    BoxBody::new(http_body_util::Full::new(b).map_err(std::io::Error::other))
+}
+
+/// 其他域响应头预算 2s。
+pub const REQUEST_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(test)]
 #[path = "../tests/server/upstream.rs"]

@@ -199,10 +199,11 @@ async function refreshDownload() {
   let s;
   try { s = await (await fetch('/api/download')).json(); } catch (e) { return; }
   const box = $('dlProgress');
+  dlButton(s && s.running);
   // 轮询自管：running 即起，非 running 即停——按钮/弹窗/启动各路调用都通用。
   if (!s || !s.running) {
-    if (s && s.stage === '失败') {
-      // 规则 B：失败留着不藏——原因可见到下一次下载；终态不再变，停轮询。
+    if (s && (s.stage === '失败' || s.stage === '已取消')) {
+      // 规则 B：失败/取消留着不藏——原因可见到下一次下载；终态不再变，停轮询。
       if (box) box.style.display = 'block';
       renderDl(s);
       clearInterval(dlTimer);
@@ -219,6 +220,14 @@ async function refreshDownload() {
   if (s.url && !$('dlUrl').value) $('dlUrl').value = s.url; // 浏览器转交：地址自动回填
   renderDl(s);
   if (!dlTimer) dlTimer = setInterval(refreshDownload, 250);
+}
+
+/* 开始/取消同体按钮：运行中变红色「取消」，其余时候是绿色「开始下载」。 */
+function dlButton(running) {
+  const b = $('dlStart');
+  b.textContent = running ? '取消' : '开始下载';
+  b.classList.toggle('danger', running);
+  b.classList.toggle('primary', !running);
 }
 
 function renderDl(s) {
@@ -245,6 +254,12 @@ $('dlPick').onclick = async () => {
 };
 
 $('dlStart').onclick = async () => {
+  // 运行中同一颗按钮 = 取消。
+  if ($('dlStart').classList.contains('danger')) {
+    try { await postJSON('/api/download/cancel', {}); } catch (e) {}
+    refreshDownload();
+    return;
+  }
   const url = $('dlUrl').value.trim();
   const path = $('dlPath').value.trim();
   const thr = parseInt($('dlThreads') && $('dlThreads').value, 10);
@@ -259,6 +274,9 @@ $('dlStart').onclick = async () => {
   msg.textContent = '已启动';
   refreshDownload(); // 轮询自管：running 即起，非 running 即停
 };
+
+/* URL 框悬停 ×：一键清空并聚焦，方便贴下一条。 */
+$('dlUrlClear').onclick = () => { $('dlUrl').value = ''; $('dlUrl').focus(); };
 
 async function toggleMitm(on) {
   const r = await postJSON('/api/mitm', {on});
@@ -276,6 +294,7 @@ function applySettings(s) {
   $('swTray').checked = s.closeToTray;
   $('swGh').checked = s.githubPAC !== false; // 旧版无此键时维持缺省(开)
   if ($('swDlPopup')) $('swDlPopup').checked = s.downloadPopup !== false; // 旧版无此键时维持缺省(开)
+  if ($('swDlHide')) $('swDlHide').checked = s.downloadDoneHideWindow === true;
 }
 function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
@@ -300,6 +319,7 @@ $('swAutostart').onchange = e => setSetting('/api/settings/autostart', e.target.
 $('swTray').onchange = e => setSetting('/api/settings/closeToTray', e.target.checked, e.target);
 $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked, e.target);
 if ($('swDlPopup')) $('swDlPopup').onchange = e => setSetting('/api/settings/downloadPopup', e.target.checked, e.target);
+if ($('swDlHide')) $('swDlHide').onchange = e => setSetting('/api/settings/downloadDoneHide', e.target.checked, e.target);
 
 /* ---------- 自定义镜像注册表 ----------
    settings.json 永久记录全部网址（点垃圾桶才彻底消失）；

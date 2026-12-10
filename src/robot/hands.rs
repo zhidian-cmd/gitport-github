@@ -88,9 +88,7 @@ fn session_cache() -> &'static std::sync::Mutex<HashMap<String, SslSession>> {
 }
 
 fn apply_cached_session(ssl: &mut Ssl, mode: &str) {
-    if mode.is_empty() {
-        return; // 无 SNI 拨号不进缓存，恒完整握手
-    }
+    // 无 SNI 的调用方不传键（缓存也从不存空键），查空串恒 miss = 恒完整握手。
     let ticket = session_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -241,13 +239,13 @@ pub async fn dial_one(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> 
 
 /// 拨一条带真 SNI 的 TLS（表外镜像域名专用：SNI=host，证书仍不校验）。
 /// ALPN 吃上下文默认（h2 优先）；协商结果核对由调用方做。
-pub async fn dial_one_sni(ip: &str, host: &str) -> std::io::Result<Dialed> {
+pub async fn dial_one_sni(ip: &str, host: &str) -> std::io::Result<BoringTls> {
     let _permit = gate_acquire().await;
     let tcp = tcp_connect(ip).await?;
     let mut ssl = client_ssl()?;
     ssl.set_hostname(host)
         .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
-    Ok(Dialed::Tls(tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?))
+    tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await
 }
 
 /// 协商结果核对：必须是 h2（空 = 服务器无视 ALPN，按 h1 论，杀）。

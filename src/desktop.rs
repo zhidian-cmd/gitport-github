@@ -48,6 +48,8 @@ pub enum AppEvent {
     ShowWindow,
     /// 浏览器下载转交的弹窗：开窗并让页面切到下载页。
     ShowDownload,
+    /// 浏览器转交的下载完成：收窗缩回托盘（代理不停），开关控制。
+    HideWindow,
     RequestQuit,
 }
 
@@ -425,6 +427,11 @@ pub fn show_download_via_proxy() -> bool {
     proxy_send(AppEvent::ShowDownload)
 }
 
+/// 浏览器转交的下载完成：收窗缩回托盘（同"关窗到托盘"语义，代理不停）。
+pub fn hide_via_proxy() -> bool {
+    proxy_send(AppEvent::HideWindow)
+}
+
 /// 界面已死（WebView2 失败且窗口没了）的实例必须让位。
 pub fn ui_dead() -> bool {
     WV_FAILED.load(Ordering::SeqCst) && !WIN_ALIVE.load(Ordering::SeqCst)
@@ -748,6 +755,16 @@ pub fn run(args: DesktopArgs) -> ! {
                         "(function wait(){ if (window.route) { location.hash='#download'; refreshDownload(); } else { setTimeout(wait,100); } })()",
                     );
                 }
+            }
+            Event::UserEvent(AppEvent::HideWindow) => {
+                // 与"关窗到托盘"同一套：存矩形、释放 WebView2，Destroyed 由 tray_hidden 拦截不自愈。
+                save_window_rect(&slot);
+                tray_hidden.store(true, Ordering::SeqCst);
+                let mut g = slot.lock().unwrap();
+                g.wv = None;
+                g.win = None;
+                WIN_ALIVE.store(false, Ordering::SeqCst);
+                drop(g);
             }
             Event::UserEvent(AppEvent::RequestQuit) => do_quit(control_flow),
             Event::LoopDestroyed => {

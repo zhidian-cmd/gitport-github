@@ -242,7 +242,7 @@ async fn roundtrip_gates_and_self_heal() {
     let json_resp = hyper::Response::builder()
         .status(200)
         .header("content-type", "application/json")
-        .body(protocol::full_body(Bytes::from_static(b"{}")))
+        .body(upstream::full_body(Bytes::from_static(b"{}")))
         .unwrap();
     let api_uri: http::Uri = "https://github.com/api/x".parse().unwrap();
     let out = collect_and_submit_keep(&log, &api_uri, "github.com", json_resp).await;
@@ -291,7 +291,7 @@ async fn roundtrip_gates_and_self_heal() {
     let mut sniffed = hyper::Response::builder()
         .status(200)
         .header("content-type", "text/html; charset=utf-8")
-        .body(protocol::full_body(Bytes::from_static(b"world</html>")))
+        .body(upstream::full_body(Bytes::from_static(b"world</html>")))
         .unwrap();
     sniffed
         .extensions_mut()
@@ -462,7 +462,7 @@ async fn keys_invalidation_and_pollution() {
         .status(200)
         .header("content-type", "text/html; charset=utf-8")
         .header("content-encoding", "gzip")
-        .body(protocol::full_body(Bytes::from(gzbody)))
+        .body(upstream::full_body(Bytes::from(gzbody)))
         .unwrap();
     let _ = collect_and_submit_keep(&log, &gz_uri, "github.com", gz_resp).await;
     // 写盘走异步 worker，等它落盘再查。
@@ -490,7 +490,7 @@ async fn keys_invalidation_and_pollution() {
     let gate = hyper::Response::builder()
         .status(200)
         .header("content-type", "text/html; charset=utf-8")
-        .body(protocol::full_body(Bytes::from_static(gate_html)))
+        .body(upstream::full_body(Bytes::from_static(gate_html)))
         .unwrap();
     let _ = collect_and_submit_keep(&log, &gate_uri, "github.com", gate).await;
     let gate_key = live_cache_key(&gate_uri, "github.com", "-html");
@@ -682,7 +682,7 @@ fn document_nav_gate() {
         if let Some(d) = dest {
             b = b.header("sec-fetch-dest", d);
         }
-        b.body(protocol::empty_body()).unwrap()
+        b.body(upstream::empty_body()).unwrap()
     };
     assert!(is_document_nav(&mk(Some("document"))));
     assert!(is_document_nav(&mk(Some("Document"))), "大小写不敏感");
@@ -716,7 +716,7 @@ fn document_nav_must_not_take_xhr() {
         if let Some(d) = dest {
             b = b.header("sec-fetch-dest", d);
         }
-        b.body(protocol::empty_body()).unwrap()
+        b.body(upstream::empty_body()).unwrap()
     };
     // 文档导航只认 "-p" 整页桶，绝不落到存着 JSON 的 "-j" 桶。
     assert_eq!(xhr_lookup_kind(&mk(Some("document")), None), Some("-p"));
@@ -768,7 +768,7 @@ fn search_nav_replays_full_page_from_own_bucket() {
         .uri(uri.clone())
         .header("sec-fetch-dest", "document")
         .header("cookie", "user_session=relayuser")
-        .body(protocol::empty_body())
+        .body(upstream::empty_body())
         .unwrap();
     let nav_cookies = all_cookies(nav.headers());
     let kind = xhr_lookup_kind(&nav, Some("text/html,application/xhtml+xml"));
@@ -799,7 +799,7 @@ fn document_nav_outside_search_has_no_xhr_bucket() {
         let req = hyper::Request::builder()
             .uri(uri)
             .header("sec-fetch-dest", "document")
-            .body(protocol::empty_body())
+            .body(upstream::empty_body())
             .unwrap();
         assert_eq!(xhr_lookup_kind(&req, Some("text/html")), None);
     }

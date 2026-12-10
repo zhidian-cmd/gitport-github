@@ -1,4 +1,5 @@
 use super::*;
+use std::process::Command;
 
 /// 契约：收紧后只剩「当前用户 + SYSTEM」两条 ACE，且继承标记 (I) 全部消失。
 #[test]
@@ -39,7 +40,7 @@ fn acl_dir_grants_inheritable_access() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 契约：目录 ACE 带 (OI)(CI)，子文件继承同样权限。
+/// 契约：目录受托人只有当前用户与 SYSTEM，且带 (OI)(CI) 继承模板，子文件继承同样权限。
 #[test]
 fn dir_acl_grants_inheritance_to_children() {
     let dir = std::env::temp_dir().join(format!("gitport_acldir_{}", std::process::id()));
@@ -52,10 +53,16 @@ fn dir_acl_grants_inheritance_to_children() {
         .lines()
         .filter(|l| l.contains(":(") && !l.contains("Mandatory Label"))
         .collect();
-    assert_eq!(aces.len(), 2, "目录应只剩两条权限 ACE: {text}");
+    // 目录版 DACL：每个受托人两条（本对象 (F) + (OI)(CI)(IO) 继承模板），共 4 条。
+    assert_eq!(aces.len(), 4, "目录应两受托人各两条 ACE: {text}");
     assert!(
-        aces.iter().all(|l| l.contains("(OI)(CI)")),
-        "目录 ACE 应带对象/容器继承标志: {text}"
+        aces.iter().all(|l| l.contains("Administrator") || l.contains("SYSTEM")),
+        "受托人只许当前用户与 SYSTEM: {text}"
+    );
+    assert_eq!(
+        aces.iter().filter(|l| l.contains("(OI)(CI)")).count(),
+        2,
+        "继承模板须带对象/容器标志: {text}"
     );
 
     // 子文件须继承到完整权限。

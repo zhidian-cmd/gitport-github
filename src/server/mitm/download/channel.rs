@@ -6,7 +6,7 @@
 //! 发请求时才按来源 IP 从池子现取一份句柄开流，用完即弃、不独占。
 //! 一条流出错只弃这条流，不摘池连接——其他流照用同一条连接。
 
-use crate::server::protocol::BoxBody;
+use crate::server::upstream::BoxBody;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::sync::{Arc, Mutex};

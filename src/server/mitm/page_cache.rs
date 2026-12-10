@@ -1,8 +1,7 @@
 //! 页面缓存：首页骨架落盘 7 天（keep/，键无会话号）；数据与整页 HTML 走内存 15 分钟（带身份标签）。
 //! 闸门页/限流降级页拒存；仓库页零转换直出（防旧 JS 配新数据白屏）。
 use super::BoxBody;
-use crate::server::protocol::{self, Incoming};
-use crate::server::upstream;
+use crate::server::upstream::{self, Incoming};
 use crate::util::{lock, LogFn};
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -327,29 +326,14 @@ pub(super) async fn cache_put(
     // ③ XHR 内存缓存：搜索页整页 + 数据正文 + 软导航片段 15 分钟。
     if is_xhr_body(&ct_lower) || soft_html || search_full_html {
         let (mut parts, body) = resp.into_parts();
-        // 嗅探读走的前几帧要拼回，否则半帧。
-        let mut peek: Vec<u8> = Vec::new();
-        if let Some(p) = parts.extensions.remove::<super::PeekRaw>() {
-            for b in p.0 {
-                peek.extend_from_slice(&b);
-            }
-        }
-        let collected = match http_body_util::BodyExt::collect(body).await {
-            Ok(c) => c.to_bytes(),
+        let bytes = match collect_with_peek(&mut parts, body).await {
+            Ok(b) => b,
             Err(_) => {
                 return hyper::Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
-                    .body(protocol::full_body(Bytes::from_static(b"xhr collect failed")))
+                    .body(upstream::full_body(Bytes::from_static(b"xhr collect failed")))
                     .unwrap();
             }
-        };
-        let bytes = if peek.is_empty() {
-            collected
-        } else {
-            let mut full = Vec::with_capacity(peek.len() + collected.len());
-            full.extend_from_slice(&peek);
-            full.extend_from_slice(&collected);
-            Bytes::from(full)
         };
         // 带 <html 根或超限 = 整页，不收。
         if soft_html {
@@ -360,7 +344,7 @@ pub(super) async fn cache_put(
                 .map(body_encoding)
                 .unwrap_or("identity");
             if !is_html_fragment(&ct_lower, &bytes, enc) {
-                return hyper::Response::from_parts(parts, protocol::full_body(bytes));
+                return hyper::Response::from_parts(parts, upstream::full_body(bytes));
             }
         }
         // Set-Cookie 只从缓存元数据剔除，响应原样给浏览器。
@@ -400,7 +384,7 @@ pub(super) async fn cache_put(
                 ));
             }
         }
-        return hyper::Response::from_parts(parts, protocol::full_body(bytes));
+        return hyper::Response::from_parts(parts, upstream::full_body(bytes));
     }
 
     resp // 其余 Content-Type（图片/二进制等）透传不入
@@ -475,7 +459,7 @@ fn rebuild_cached_response(
     }
     let mut resp = hyper::Response::builder()
         .status(status)
-        .body(protocol::full_body(body))
+        .body(upstream::full_body(body))
         .unwrap();
     *resp.headers_mut() = hdrmap;
     if let Some(tag) = tag {
@@ -757,10 +741,6 @@ fn load_disk_entry_reason(key: &str) -> Result<(DiskEntry, bool), &'static str> 
     if is_gate_page(&p) {
         return Err("闸门页"); // 当作 miss
     }
-    // 读侧二道防线：限流骨架当 miss。
-    if key.ends_with("-k") && is_search_skeleton(key, &body, enc) {
-        return Err("骨架条目是限流空壳");
-    }
     // 截断页删文件自愈。
     if key.ends_with("-k")
         && entry.headers.iter().any(|(k, v)| {
@@ -787,6 +767,12 @@ fn page_refresh_done(key: &str) {
     lock(g).remove(key);
 }
 
+/// 重拉重试间歇：留一行原因，60s 后再来，旧壳继续服务。
+async fn refetch_pause(log: &LogFn, attempt: u32, why: String) {
+    (log)(&format!("[缓存] 页面重拉第 {attempt} 次{why}, 60s 后再试, 旧壳继续"));
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+}
+
 /// 过期快照后台重拉：200+完整才覆盖，失败 60s 再试。
 fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: Option<&str>) {
     let g = PAGE_REFRESHING.get_or_init(|| Mutex::new(HashSet::new()));
@@ -806,10 +792,7 @@ fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: 
             let (up, _) = match crate::pool::get_or_build(&host, &log).await {
                 Ok(v) => v,
                 Err(e) => {
-                    (log)(&format!(
-                        "[缓存] 页面重拉第 {attempt} 次拨号失败({e}), 60s 后再试, 旧壳继续"
-                    ));
-                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    refetch_pause(&log, attempt, format!("拨号失败({e})")).await;
                     continue;
                 }
             };
@@ -823,7 +806,7 @@ fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: 
             if let Some(c) = &cookie {
                 b = b.header("cookie", c);
             }
-            let req = match b.body(protocol::empty_body()) {
+            let req = match b.body(upstream::empty_body()) {
                 Ok(r) => r,
                 Err(e) => {
                     (log)(&format!("[缓存] 页面重拉请求构造失败({e}), 放弃重拉"));
@@ -834,10 +817,7 @@ fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: 
             let resp = match upstream::h2_send(&up, &req, &None::<Bytes>).await {
                 Ok(r) => r,
                 Err(e) => {
-                    (log)(&format!(
-                        "[缓存] 页面重拉第 {attempt} 次失败({e}), 60s 后再试, 旧壳继续"
-                    ));
-                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    refetch_pause(&log, attempt, format!("失败({e})")).await;
                     continue;
                 }
             };
@@ -854,11 +834,7 @@ fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: 
                     page_refresh_done(&key);
                     return;
                 }
-                (log)(&format!(
-                    "[缓存] 页面重拉第 {attempt} 次非 200({}), 60s 后再试, 旧壳继续",
-                    st.as_u16()
-                ));
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                refetch_pause(&log, attempt, format!("非 200({})", st.as_u16())).await;
                 continue;
             }
             let (parts, body) = resp.into_parts();
@@ -866,10 +842,7 @@ fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: 
             let collected = match http_body_util::BodyExt::collect(body).await {
                 Ok(c) => c,
                 Err(e) => {
-                    (log)(&format!(
-                        "[缓存] 页面重拉第 {attempt} 次收体失败({e}), 60s 后再试, 旧壳继续"
-                    ));
-                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    refetch_pause(&log, attempt, format!("收体失败({e})")).await;
                     continue;
                 }
             };
@@ -878,17 +851,11 @@ fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: 
             //    明文骨架不收（与存侧守门一致），GitHub 偶发裸体时 60s 后再试。
             let enc = response_encoding(&parts.headers);
             if enc == "identity" {
-                (log)(&format!(
-                    "[缓存] 页面重拉第 {attempt} 次拿到明文裸体, 不收, 60s 后再试, 旧壳继续"
-                ));
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                refetch_pause(&log, attempt, "拿到明文裸体, 不收".to_string()).await;
                 continue;
             }
-            if let Some(why) = skeleton_reject_reason(&key, &bytes, enc, &parts.headers) {
-                (log)(&format!(
-                    "[缓存] 页面重拉第 {attempt} 次门检不过({why}), 60s 后再试, 旧壳继续"
-                ));
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            if let Some(why) = skeleton_reject_reason(&bytes, enc, &parts.headers) {
+                refetch_pause(&log, attempt, format!("门检不过({why})")).await;
                 continue;
             }
             // ④ 覆盖入库，mtime 复新。
@@ -974,7 +941,6 @@ fn resp_no_store(headers: &http::HeaderMap) -> bool {
 
 /// 骨架入库门检（写入与重拉共用）：Some=拒存原因。
 fn skeleton_reject_reason(
-    key: &str,
     bytes: &[u8],
     enc: &str,
     headers: &http::HeaderMap,
@@ -992,10 +958,29 @@ fn skeleton_reject_reason(
     if is_gate_page(&plain) {
         return Some("闸门页");
     }
-    if is_search_skeleton(key, bytes, enc) {
-        return Some("限流骨架");
-    }
     None
+}
+
+/// 嗅探帧拼回收体：PeekRaw 前缀 + 完整收体，一次收齐为交付字节；收体失败回 Err。
+async fn collect_with_peek(parts: &mut http::response::Parts, body: BoxBody) -> Result<Bytes, ()> {
+    let mut peek: Vec<u8> = Vec::new();
+    if let Some(p) = parts.extensions.remove::<super::PeekRaw>() {
+        for b in p.0 {
+            peek.extend_from_slice(&b);
+        }
+    }
+    let collected = http_body_util::BodyExt::collect(body)
+        .await
+        .map_err(|_| ())?
+        .to_bytes();
+    Ok(if peek.is_empty() {
+        collected
+    } else {
+        let mut full = Vec::with_capacity(peek.len() + collected.len());
+        full.extend_from_slice(&peek);
+        full.extend_from_slice(&collected);
+        Bytes::from(full)
+    })
 }
 
 /// keep 骨架收集体：门检后投递 Save，响应原样交回浏览器。
@@ -1017,64 +1002,39 @@ async fn collect_and_submit_keep(
         return hyper::Response::from_parts(parts, body);
     }
     // 嗅探读走的前几帧要拼回，否则半页。
-    let mut peek: Vec<u8> = Vec::new();
-    if let Some(p) = parts.extensions.remove::<super::PeekRaw>() {
-        for b in p.0 {
-            peek.extend_from_slice(&b);
-        }
-    }
-    match http_body_util::BodyExt::collect(body).await {
-        Ok(collected) => {
-            let mut bytes = collected.to_bytes();
-            if !peek.is_empty() {
-                let mut full = Vec::with_capacity(peek.len() + bytes.len());
-                full.extend_from_slice(&peek);
-                full.extend_from_slice(&bytes);
-                bytes = Bytes::from(full);
-            }
-            // 门检需先解压。
-            let enc = response_encoding(&parts.headers);
-            // 明文骨架不收（占盘拖带宽），压缩壳才是要存的。
-            if enc == "identity" {
-                let mut rebuilt = hyper::Response::builder()
-                    .status(parts.status)
-                    .body(protocol::full_body(bytes))
-                    .unwrap();
-                *rebuilt.headers_mut() = parts.headers;
-                return rebuilt;
-            }
-            let key = live_cache_key(uri, host, "-html");
-            // Set-Cookie 只从缓存元数据剔除。
-            let cache_hdrs: Vec<Vec<String>> = super::snapshot_headers(&parts.headers, &[]);
-            // 门检与重拉共用同一套。
-            let reject = skeleton_reject_reason(&key, &bytes, enc, &parts.headers);
-            if reject.is_none() {
-                worker_send(
-                    CacheMsg::Save {
-                        key: key.to_string(),
-                        bytes: bytes.clone(), // Bytes 浅克隆，跨线程零拷贝
-                        hdrs: cache_hdrs,
-                    },
-                    log,
-                );
-            }
-            let mut rebuilt = hyper::Response::builder()
-                .status(parts.status)
-                .body(protocol::full_body(bytes))
-                .unwrap();
-            *rebuilt.headers_mut() = parts.headers;
-            rebuilt
-        }
+    let bytes = match collect_with_peek(&mut parts, body).await {
+        Ok(b) => b,
         Err(_) => {
             // 收集失败回 502。
-            hyper::Response::builder()
+            return hyper::Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
-                .body(protocol::full_body(Bytes::from_static(
+                .body(upstream::full_body(Bytes::from_static(
                     b"page collect failed",
                 )))
-                .unwrap()
+                .unwrap();
         }
+    };
+    // 门检需先解压。
+    let enc = response_encoding(&parts.headers);
+    // 明文骨架不收（占盘拖带宽），压缩壳才是要存的。
+    if enc == "identity" {
+        return hyper::Response::from_parts(parts, upstream::full_body(bytes));
     }
+    let key = live_cache_key(uri, host, "-html");
+    // Set-Cookie 只从缓存元数据剔除。
+    let cache_hdrs: Vec<Vec<String>> = super::snapshot_headers(&parts.headers, &[]);
+    // 门检与重拉共用同一套。
+    if skeleton_reject_reason(&bytes, enc, &parts.headers).is_none() {
+        worker_send(
+            CacheMsg::Save {
+                key: key.to_string(),
+                bytes: bytes.clone(), // Bytes 浅克隆，跨线程零拷贝
+                hdrs: cache_hdrs,
+            },
+            log,
+        );
+    }
+    hyper::Response::from_parts(parts, upstream::full_body(bytes))
 }
 
 /// keep 条目改标过期：mtime 拨到保质期外；set_times 无需额外状态。

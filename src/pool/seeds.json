@@ -105,6 +105,30 @@
       "hosts": ["github.com"]
     },
     {
+      "ip": "20.6.7.17",
+      "hosts": ["github.com"]
+    },
+    {
+      "ip": "20.254.76.112",
+      "hosts": ["github.com"]
+    },
+    {
+      "ip": "4.234.47.112",
+      "hosts": ["github.com"]
+    },
+    {
+      "ip": "20.247.166.64",
+      "hosts": ["github.com"]
+    },
+    {
+      "ip": "4.158.254.48",
+      "hosts": ["github.com"]
+    },
+    {
+      "ip": "4.159.108.160",
+      "hosts": ["github.com"]
+    },
+    {
       "ip": "140.82.112.5",
       "hosts": ["api.github.com"]
     },
@@ -137,6 +161,10 @@
       "hosts": ["api.github.com"]
     },
     {
+      "ip": "20.26.156.210",
+      "hosts": ["api.github.com"]
+    },
+    {
       "ip": "140.82.112.21",
       "hosts": ["viewscreen.githubusercontent.com", "objects-origin.githubusercontent.com", "api.mcp.github.com", "notebooks.githubusercontent.com", "render.githubusercontent.com", "cloud-camo.githubusercontent.com", "github-production-user-asset-6210df1e.githubusercontent.com", "experiments.githubusercontent.com", "github.githubusercontent.com"]
     },
@@ -165,7 +193,15 @@
       "hosts": ["uploads.github.com"]
     },
     {
+      "ip": "20.26.156.213",
+      "hosts": ["uploads.github.com"]
+    },
+    {
       "ip": "4.249.131.160",
+      "hosts": ["copilot-proxy.githubusercontent.com"]
+    },
+    {
+      "ip": "20.199.39.224",
       "hosts": ["copilot-proxy.githubusercontent.com"]
     },
     {
@@ -262,23 +298,61 @@
     },
     {
       "ip": "172.64.145.17",
-      "hosts": ["www.nodeseek.com", "nodeseek.com"],
+      "hosts": ["www.nodeseek.com", "nodeseek.com", "www.pixiv.net", "embed.pixiv.net"],
       "ech": "cloudflare-ech.com"
     },
     {
       "ip": "104.18.42.239",
-      "hosts": ["www.nodeseek.com", "nodeseek.com"],
+      "hosts": ["www.nodeseek.com", "nodeseek.com", "www.pixiv.net", "embed.pixiv.net"],
       "ech": "cloudflare-ech.com"
     },
     {
-      "ip": "172.64.145.17",
-      "hosts": ["www.pixiv.net", "embed.pixiv.net"],
-      "ech": "cloudflare-ech.com"
+      "ip": "210.140.139.129",
+      "hosts": ["*.pximg.net"]
     },
     {
-      "ip": "104.18.42.239",
-      "hosts": ["www.pixiv.net", "embed.pixiv.net"],
-      "ech": "cloudflare-ech.com"
+      "ip": "210.140.139.130",
+      "hosts": ["*.pximg.net"]
+    },
+    {
+      "ip": "210.140.139.131",
+      "hosts": ["*.pximg.net"]
+    },
+    {
+      "ip": "210.140.139.132",
+      "hosts": ["*.pximg.net"]
+    },
+    {
+      "ip": "210.140.139.133",
+      "hosts": ["*.pximg.net"]
+    },
+    {
+      "ip": "210.140.139.134",
+      "hosts": ["*.pximg.net"]
+    },
+    {
+      "ip": "210.140.139.135",
+      "hosts": ["*.pximg.net"]
+    },
+    {
+      "ip": "210.140.139.136",
+      "hosts": ["*.pximg.net"]
+    },
+    {
+      "ip": "210.140.139.137",
+      "hosts": ["*.pximg.net"]
+    },
+    {
+      "ip": "210.140.139.138",
+      "hosts": ["*.pximg.net"]
+    },
+    {
+      "ip": "210.140.139.149",
+      "hosts": ["*.pximg.net"]
+    },
+    {
+      "ip": "210.140.139.150",
+      "hosts": ["*.pximg.net"]
     }
   ],
   "routes": {

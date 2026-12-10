@@ -2,8 +2,7 @@
 //! 做法：128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并不落盘；重试一次仍败回 502。
 use super::download::cache::check_sequential;
 use super::plain_502;
-use crate::server::protocol::{self, BoxBody, Incoming};
-use crate::server::upstream;
+use crate::server::upstream::{self, BoxBody, Incoming};
 use crate::util::LogFn;
 use bytes::Bytes;
 use http::StatusCode;
@@ -71,7 +70,7 @@ async fn fetch_full(
         }
     }
     let req2 = builder
-        .body(protocol::empty_body())
+        .body(upstream::empty_body())
         .map_err(|e| format!("请求构造失败({e})"))?;
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(HEAD_STALL_SECS),
@@ -234,6 +233,8 @@ fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
 }
 
 /// 单段拉取：失败重试一次，两拨皆败放弃本段（整批随之放弃）。
+/// 全套一致性校验：accept-encoding 与初片同锚（压缩表示一致段才拼得拢），
+/// 段定位与总长不得漂移（防上游中途换版错位）。
 async fn pull_range_h2(
     up: &crate::pool::ledger::H2Upstream,
     url: &str,
@@ -249,82 +250,72 @@ async fn pull_range_h2(
         if attempt > 0 {
             (log)(&format!("[分片] 段{a}-{b} 首拨失败({why}), 重试一次"));
         }
-        match pull_on_h2(up, url, a, b, total, anchor_enc, referer).await {
+        let leg: Result<Vec<u8>, String> = async {
+            let mut builder = hyper::Request::builder()
+                .uri(url)
+                .header("accept", "*/*")
+                .header("user-agent", upstream::BROWSER_UA)
+                .header("accept-encoding", "br")
+                .header("range", &format!("bytes={a}-{b}"));
+            if let Some(r) = referer {
+                builder = builder.header("referer", r);
+            }
+            let req = builder
+                .body(upstream::empty_body())
+                .map_err(|e| format!("请求构造失败({e})"))?;
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(HEAD_STALL_SECS),
+                upstream::h2_send(up, &req, &None::<Bytes>),
+            )
+            .await
+            .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
+            let (parts, body) = resp.into_parts();
+            if parts.status != StatusCode::PARTIAL_CONTENT {
+                return Err(format!("上游 {}, 未按分段交付", parts.status.as_u16()));
+            }
+            // 段定位必须与所求完全一致（防上游中途换版错位）。
+            let cr = parts
+                .headers
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let want_prefix = format!("bytes {a}-{b}/");
+            if !cr.starts_with(&want_prefix) {
+                return Err(format!("段定位漂移: 期望 {want_prefix}…, 实得 {cr:?}"));
+            }
+            // 总长必须与初片探明的标称一致。
+            let got_total = cr
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| format!("content-range 总长不可读: {cr:?}"))?;
+            if got_total != total {
+                return Err(format!("总长漂移: 初片 {total}, 本段 {got_total}"));
+            }
+            // 压缩方式必须与初片同锚。
+            let enc = parts
+                .headers
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            if enc.as_deref() != anchor_enc {
+                return Err(format!("压缩方式漂移: 初片 {anchor_enc:?}, 本段 {enc:?}"));
+            }
+            let data = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
+                .await
+                .map_err(|e| format!("段收体失败({e})"))?;
+            if data.len() as u64 != b - a + 1 {
+                return Err(format!("段长不符: 期望 {}, 实得 {}", b - a + 1, data.len()));
+            }
+            Ok(data.to_vec())
+        }
+        .await;
+        match leg {
             Ok(data) => return Ok((a, data)),
             Err(e) => why = e,
         }
     }
     Err(format!("段{a}-{b} 两拨皆败: {why}"))
-}
-
-/// 在 h2 通道上拉 [a,b] 并做全套一致性校验（accept-encoding 与初片同锚，压缩表示一致段才拼得拢）。
-/// 一种压缩表示，段才拼得拢）。
-async fn pull_on_h2(
-    up: &crate::pool::ledger::H2Upstream,
-    url: &str,
-    a: u64,
-    b: u64,
-    total: u64,
-    anchor_enc: Option<&str>,
-    referer: Option<&str>,
-) -> Result<Vec<u8>, String> {
-    let mut builder = hyper::Request::builder()
-        .uri(url)
-        .header("accept", "*/*")
-        .header("user-agent", upstream::BROWSER_UA)
-        .header("accept-encoding", "br")
-        .header("range", &format!("bytes={a}-{b}"));
-    if let Some(r) = referer {
-        builder = builder.header("referer", r);
-    }
-    let req = builder
-        .body(protocol::empty_body())
-        .map_err(|e| format!("请求构造失败({e})"))?;
-    let resp = tokio::time::timeout(
-        std::time::Duration::from_secs(HEAD_STALL_SECS),
-        upstream::h2_send(up, &req, &None::<Bytes>),
-    )
-    .await
-    .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
-    let (parts, body) = resp.into_parts();
-    if parts.status != StatusCode::PARTIAL_CONTENT {
-        return Err(format!("上游 {}, 未按分段交付", parts.status.as_u16()));
-    }
-    // 段定位必须与所求完全一致（防上游中途换版错位）。
-    let cr = parts
-        .headers
-        .get("content-range")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let want_prefix = format!("bytes {a}-{b}/");
-    if !cr.starts_with(&want_prefix) {
-        return Err(format!("段定位漂移: 期望 {want_prefix}…, 实得 {cr:?}"));
-    }
-    // 总长必须与初片探明的标称一致。
-    let got_total = cr
-        .rsplit('/')
-        .next()
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| format!("content-range 总长不可读: {cr:?}"))?;
-    if got_total != total {
-        return Err(format!("总长漂移: 初片 {total}, 本段 {got_total}"));
-    }
-    // 压缩方式必须与初片同锚。
-    let enc = parts
-        .headers
-        .get("content-encoding")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    if enc.as_deref() != anchor_enc {
-        return Err(format!("压缩方式漂移: 初片 {anchor_enc:?}, 本段 {enc:?}"));
-    }
-    let data = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
-        .await
-        .map_err(|e| format!("段收体失败({e})"))?;
-    if data.len() as u64 != b - a + 1 {
-        return Err(format!("段长不符: 期望 {}, 实得 {}", b - a + 1, data.len()));
-    }
-    Ok(data.to_vec())
 }
 
 /// 校验并拼装：segments 可乱序；缺口/重叠/总长不符返回 Err。

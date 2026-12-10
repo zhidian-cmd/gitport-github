@@ -1,7 +1,6 @@
 //! 代理服务：CONNECT 隧道（TLS 透传 / 池内域名 MITM）+ 明文 HTTP 转发。
 
 pub mod mitm;
-pub mod protocol;
 pub mod status;
 pub mod upstream;
 
@@ -115,13 +114,17 @@ pub fn stop_proxy(rt: &tokio::runtime::Runtime) {
 pub async fn serve(srv: Arc<ProxyServer>, ln: TcpListener, ctx: CancellationToken) {
     // 启动成功不出声（地址在概览页）。
     set_running(true);
+    // 退出统一收口：留痕 + 摘运行标志。
+    let stop = |srv: &Arc<ProxyServer>| {
+        (srv.log)("代理已停止");
+        set_running(false);
+    };
     // 每连接占一个许可，防狂开 CONNECT 堆死常驻进程。
     let gate = Arc::new(tokio::sync::Semaphore::new(config::PROXY_MAX_CONNS));
     loop {
         let permit = tokio::select! {
             _ = ctx.cancelled() => {
-                (srv.log)("代理已停止");
-                set_running(false);
+                stop(&srv);
                 return;
             }
             p = gate.clone().acquire_owned() => match p {
@@ -131,16 +134,14 @@ pub async fn serve(srv: Arc<ProxyServer>, ln: TcpListener, ctx: CancellationToke
         };
         let (conn, _) = tokio::select! {
             _ = ctx.cancelled() => {
-                (srv.log)("代理已停止");
-                set_running(false);
+                stop(&srv);
                 return;
             }
             r = ln.accept() => match r {
                 Ok(c) => c,
                 Err(_) => {
                     if ctx.is_cancelled() {
-                        (srv.log)("代理已停止");
-                        set_running(false);
+                        stop(&srv);
                         return;
                     }
                     // 持续性错误小睡 100ms 再试，防全速空转烧核。
@@ -246,18 +247,14 @@ impl ProxyServer {
             (self.log)(&format!("[隧道] {host} via {ip}: ↑{sent} ↓{recv}B"));
         }
 
-        if pool::route::is_managed(&host) && ip != "system-dns" {
-            match (sent, recv) {
-                (s, r) if s > 0 && r > 0 => pool::cursor_note(&host, &ip, true),
-                (s, r) if s > 0 && r == 0 => {
-                    pool::cursor_note(&host, &ip, false);
-                    (self.log)(&format!(
-                        "[串发] {host} 客户端已握手但没收到回包, 换下一个 IP"
-                    ));
-                }
-                _ => {}
+        if pool::route::is_managed(&host) && ip != "system-dns" && sent > 0 {
+            pool::cursor_note(&host, &ip, recv > 0);
+            if recv == 0 {
+                // 透传看不见状态码，不猜风控响应。
+                (self.log)(&format!(
+                    "[串发] {host} 客户端已握手但没收到回包, 换下一个 IP"
+                ));
             }
-            // 透传看不见状态码，不猜风控响应。
         }
     }
 
@@ -443,19 +440,14 @@ pub fn split_target(target: &str, def: u16) -> (String, u16) {
 pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String), String> {
     // 非 443 不走 IP 表（串发恒拨 443）。
     if port == 443 && pool::route::is_managed(host) {
-        // 按类分流：内容域/下载域 TCP 竞速；会话域串发+游标。表内全灭不落系统 DNS。
-        return if matches!(
-            crate::robot::host_class(host),
-            crate::robot::HostClass::Content
-                | crate::robot::HostClass::Download
-        ) {
+        // 按类分流：竞速域 TCP 竞速；会话域串发+游标。表内全灭不落系统 DNS。
+        return if crate::robot::host_class(host) == crate::robot::HostClass::Race {
             crate::robot::tcp_race_connect(host).await
         } else {
             crate::robot::serial_dial_skip(
                 crate::robot::DialSkip {
                     host,
                     tls_handshake: false,
-                    skip_ips: &[],
                 },
                 None,
             )

@@ -9,16 +9,16 @@ fn single_channel_reason_separates_rule_from_shortage() {
     assert!(rule.contains("单通道"), "串发单通道要说清");
     assert!(rule.contains("不开第二条"), "规则单通道要说清是不开，不是没得开");
 
-    let short = single_channel_reason(HostClass::Content);
+    let short = single_channel_reason(HostClass::Race);
     assert!(short.contains("候选"), "候选不足单独说");
     assert!(!short.contains("单通道串发"), "候选不足不许冒充串发规则");
 
     assert_ne!(rule, short, "两种原因不能印成同一句话");
 }
 
-/// host 三分类：内容域/下载域竞速；会话域单通道串发。
+/// host 两分类：内容域/下载域同归竞速；会话域单通道串发。
 #[test]
-fn host_classes_split_content_session_and_download() {
+fn host_classes_split_race_and_session() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -33,34 +33,28 @@ fn host_classes_split_content_session_and_download() {
         HostClass::Session,
         "api 也是会话域"
     );
-    // 只主站族标 session；githubassets 归内容域。
-    assert_eq!(host_class("githubassets.com"), HostClass::Content);
-    assert_eq!(host_class("github.githubassets.com"), HostClass::Content);
+    // 只主站族标 session；githubassets 归竞速域。
+    assert_eq!(host_class("githubassets.com"), HostClass::Race);
+    assert_eq!(host_class("github.githubassets.com"), HostClass::Race);
     assert_eq!(host_class("github.io"), HostClass::Session);
     assert_eq!(host_class("githubapp.com"), HostClass::Session);
 
-    assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Content);
-    assert_eq!(
-        host_class("avatars.githubusercontent.com"),
-        HostClass::Content
-    );
+    assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Race);
+    assert_eq!(host_class("avatars.githubusercontent.com"), HostClass::Race);
 
-    // 下载域：下载门截走，总机回退按内容域对待。
-    assert_eq!(host_class("codeload.github.com"), HostClass::Download);
-    assert_eq!(
-        host_class("objects.githubusercontent.com"),
-        HostClass::Download
-    );
+    // 下载域：下载门截走，总机回退按竞速域对待。
+    assert_eq!(host_class("codeload.github.com"), HostClass::Race);
+    assert_eq!(host_class("objects.githubusercontent.com"), HostClass::Race);
     assert_eq!(
         host_class("release-assets.githubusercontent.com"),
-        HostClass::Download
+        HostClass::Race
     );
     assert_eq!(
         host_class("user-images.githubusercontent.com"),
-        HostClass::Download,
+        HostClass::Race,
         "媒体 CDN 明细键压过 content 通配"
     );
-    assert_eq!(host_class("media.githubusercontent.com"), HostClass::Download);
+    assert_eq!(host_class("media.githubusercontent.com"), HostClass::Race);
     // 只去 Fastly 边缘的子域（清单见 docs/CONFIG.md）。
     for h in [
         "docs.github.com",
@@ -78,8 +72,8 @@ fn host_classes_split_content_session_and_download() {
     ] {
         assert_eq!(host_class(h), HostClass::Session, "{h} 应归串发域");
     }
-    // raw.github.com 归串发域，raw.githubusercontent.com 归内容域。
-    assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Content);
+    // raw.github.com 归串发域，raw.githubusercontent.com 归竞速域。
+    assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Race);
 }
 
 /// 熔断：过期条目惰性清除；活条目保留。

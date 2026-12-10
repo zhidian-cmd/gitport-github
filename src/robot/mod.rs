@@ -97,21 +97,17 @@ fn is_download_host(host: &str) -> bool {
     DOWNLOAD_HOSTS.contains(&h.as_str())
 }
 
-/// 下载域拨号行为对齐内容域。
+/// 下载域拨号行为对齐内容域（两者恒同待遇，合并为一类）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HostClass {
-    Content,
+    Race,
     Session,
-    Download,
 }
 
-/// 类别判定：content 走路由表；下载域走硬编码清单；其余归 session 单通道串发。
-
+/// 类别判定：content 走路由表、下载域走硬编码清单，两者同归竞速；其余 session 单通道串发。
 pub(crate) fn host_class(host: &str) -> HostClass {
-    if route::is_content(host) {
-        HostClass::Content
-    } else if is_download_host(host) {
-        HostClass::Download
+    if route::is_content(host) || is_download_host(host) {
+        HostClass::Race
     } else {
         HostClass::Session
     }
@@ -121,8 +117,7 @@ pub(crate) fn host_class(host: &str) -> HostClass {
 fn single_channel_reason(class: HostClass) -> String {
     match class {
         HostClass::Session => "单通道串发: 不开第二条".to_string(),
-        HostClass::Content => "内容域候选不足: 单通道".to_string(),
-        HostClass::Download => "下载域候选不足: 单通道".to_string(),
+        HostClass::Race => "内容域候选不足: 单通道".to_string(),
     }
 }
 
@@ -151,7 +146,6 @@ fn dial_order(circle: &[route::NodeIp], start_ip: Option<&str>) -> Vec<usize> {
 pub struct DialSkip<'a> {
     pub host: &'a str,
     pub tls_handshake: bool,
-    pub skip_ips: &'a [String],
 }
 
 /// 串发日志限速：每 host 每 60s 最多 12 行。
@@ -184,7 +178,7 @@ fn brief_err(msg: &str) -> String {
     }
 }
 
-/// 圈式串发：游标起步逐个试，成功驻留/失败前移/全灭冷却 30s；skip_ips 硬排除已占用 IP。
+/// 圈式串发：游标起步逐个试，成功驻留/失败前移/全灭冷却 30s。
 pub async fn serial_dial_skip(
     req: DialSkip<'_>,
     log: Option<&LogFn>,
@@ -194,7 +188,6 @@ pub async fn serial_dial_skip(
     let DialSkip {
         host,
         tls_handshake,
-        skip_ips,
     } = req;
     if SERIAL_COOL.open(host) {
         return Err("串发冷却中(全灭后 30s 内), 快速失败".to_string());
@@ -205,20 +198,8 @@ pub async fn serial_dial_skip(
     let key = row.key.clone();
     // 与 cursor_note 同闸：内容域不记游标，退回串发也不写孤儿游标。
     let track = !row.content;
-    let mut circle = route::dial_targets(host).unwrap_or_default();
+    let circle = route::dial_targets(host).unwrap_or_default();
     let total_candidates = circle.len();
-    if !skip_ips.is_empty() {
-        let filtered: Vec<route::NodeIp> = circle
-            .iter()
-            .filter(|p| !skip_ips.iter().any(|s| s == &p.ip))
-            .cloned()
-            .collect();
-        if !filtered.is_empty() {
-            circle = filtered;
-        }
-    }
-    // 已有通道被 skip 的数量（滤空时保留原表，不计）。
-    let occupied_n = total_candidates - circle.len();
     if circle.is_empty() {
         return Err(format!("路由 [{key}] 没有可用候选 IP({host})"));
     }
@@ -308,7 +289,7 @@ pub async fn serial_dial_skip(
             return Err(ERR_ALL_CLAIMED.to_string());
         }
         return Err(format!(
-            "[{key}] {host} 无可拨候选: 共 {total_candidates} 个, {occupied_n} 个已有通道被跳过, \
+            "[{key}] {host} 无可拨候选: 共 {total_candidates} 个, \
              {dead_skipped} 个死亡冷却"
         ));
     }
@@ -427,7 +408,6 @@ pub async fn h2_from_dialed(
         owner: Some(host.to_string()),
         max_streams,
         inflight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        overflow: false,
         close,
         send,
     })
@@ -436,18 +416,13 @@ pub async fn h2_from_dialed(
 /* ---------- h2 建连：单腿串发与多路竞速 ---------- */
 
 /// 单通道拨号：串发选 IP → boring 握手（SNI 骗墙，证书按锚点校验）→ h2。
-pub(crate) async fn h2_dial(
-    host: &str,
-    log: &LogFn,
-    skip_ips: &[String],
-) -> Result<H2Upstream, String> {
+pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
     use hands::{cursor_note, note_dead};
     let t_dial = std::time::Instant::now();
     let (conn_io, ip) = serial_dial_skip(
         DialSkip {
             host,
             tls_handshake: true,
-            skip_ips,
         },
         Some(log),
     )
@@ -491,7 +466,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
     let cands = hands::dial_candidates(host);
     if cands.len() < 2 {
         // 候选不足两条：退回单腿串发。
-        return h2_dial(host, log, &[]).await;
+        return h2_dial(host, log).await;
     }
     (log)(&format!(
         "[建连] {host} {} 路竞速(原地并发, 首胜即收)",
@@ -583,7 +558,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
             }
             // 全灭兜底：池内现成通道骑走（他人刚建好的）。
             for ip in &started {
-                if let Some(up) = ledger::pooled_normal(ip) {
+                if let Some(up) = ledger::pooled(ip) {
                     (log)(&format!("[建连] {host} 竞速全败, 骑池内现成 {ip}"));
                     return Ok(up);
                 }
@@ -602,7 +577,7 @@ async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
         let host = host.to_string();
         let log2 = log.clone();
         async move {
-            let r = h2_dial(&host, &log2, &[]).await;
+            let r = h2_dial(&host, &log2).await;
             let _ = tx.send(r).await;
         }
     });
@@ -638,11 +613,8 @@ pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String
     if targets.is_empty() {
         return Err(format!("{host} 候选 IP 全部在边冷却中, 走 fallback"));
     }
-    // 内容域/下载域：多路竞速首胜即收；其余单腿串发。
-    if matches!(
-        host_class(host),
-        HostClass::Content | HostClass::Download
-    ) {
+    // 竞速域：多路竞速首胜即收；其余单腿串发。
+    if host_class(host) == HostClass::Race {
         return race_build(host, log).await;
     }
     dial_h2_race(host, log).await
@@ -702,11 +674,8 @@ async fn dial_name_race(
                 let tls = hands::dial_one_sni(&ip, &host)
                     .await
                     .map_err(|e| (ip.clone(), format!("{ip} 拨号失败({e})")))?;
-                hands::require_alpn_h2(match &tls {
-                    hands::Dialed::Tls(t) => t,
-                    hands::Dialed::Plain(_) => unreachable!("dial_one_sni 恒 TLS"),
-                }, &ip).map_err(|e| (ip.clone(), e))?;
-                let up = h2_from_dialed(&host, tls, &ip, &log)
+                hands::require_alpn_h2(&tls, &ip).map_err(|e| (ip.clone(), e))?;
+                let up = h2_from_dialed(&host, hands::Dialed::Tls(tls), &ip, &log)
                     .await
                     .map_err(|e| (ip.clone(), format!("{ip} h2 失败({e})")))?;
                 Ok((ip, up))

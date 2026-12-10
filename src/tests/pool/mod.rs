@@ -347,8 +347,8 @@ fn grouped_routes_format_readable_and_download_classed() {
     );
     assert_eq!(
         crate::robot::host_class("codeload.github.com"),
-        crate::robot::HostClass::Download,
-        "download 分组应落成下载域"
+        crate::robot::HostClass::Race,
+        "download 分组应落成竞速域"
     );
     assert_eq!(
         crate::robot::host_class("api.github.com"),
@@ -512,7 +512,6 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         crate::robot::DialSkip {
             host: "github.com",
             tls_handshake: false,
-            skip_ips: &[],
         },
         None,
     )
@@ -535,7 +534,6 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         crate::robot::DialSkip {
             host: "github.com",
             tls_handshake: false,
-            skip_ips: &[],
         },
         None,
     )

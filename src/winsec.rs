@@ -114,3 +114,7 @@ unsafe fn get_token_user_sid(token: HANDLE) -> Result<(PSID, Vec<u8>), String> {
     let user = buf.as_ptr().cast::<TOKEN_USER>().read();
     Ok((user.User.Sid, buf))
 }
+
+#[cfg(test)]
+#[path = "tests/winsec.rs"]
+mod tests;
