@@ -22,7 +22,6 @@ flowchart LR
     end
     subgraph 代理服务
         SRV[server/mod.rs]
-        PROTO[server/protocol.rs]
         UP[server/upstream.rs]
         ST[server/status.rs]
     end
@@ -80,7 +79,7 @@ flowchart LR
     DESK --> SET
 ```
 
-`util.rs` 是最底层（日志回调、毫秒时间、锁自愈），不依赖任何业务模块；`protocol.rs` 是两个子系统的公共类型（`BoxBody`、请求预算），让 `mitm` 与 `upstream` 不必互相引用实现。
+`util.rs` 是最底层（日志回调、毫秒时间、锁自愈），不依赖任何业务模块；`upstream.rs` 除 h2 通道外还承载两个子系统共用的体类型与请求预算（`BoxBody`/`Incoming`/`empty_body`/`full_body`/`REQUEST_BUDGET`）。
 
 ## 2. 启动时序
 
@@ -209,7 +208,7 @@ stateDiagram-v2
     焚毁 --> [*]
 ```
 
-关键约束：**每 IP 恒 1 条通道**（会话域与内容域都是 1）；候选 IP 全占时不开溢出通道，骑在满载通道上排队，由 h2 服务端配额兜。
+关键约束：**每 IP 恒 1 条通道**（会话域与内容域都是 1）；候选 IP 全占时不开第二条，后到连接当场作废、骑在现有通道上排队，由 h2 服务端配额兜。
 
 ## 6. 孤岛下载器：多镜像多线程落盘
 
@@ -351,8 +350,7 @@ gitport-github/
    │   └─ seeds.json       内嵌最小路由表（只做首启引导与补边）
    ├─ server/
    │   ├─ mod.rs           监听、CONNECT 分流、明文 HTTP、bogon 过滤、隧道
-   │   ├─ protocol.rs      BoxBody/Incoming 类型与请求预算
-   │   ├─ upstream.rs      h2 通道：池、配额、选路、请求/响应
+   │   ├─ upstream.rs      h2 通道：池、配额、选路、请求/响应；BoxBody/Incoming 类型与请求预算
    │   ├─ status.rs        30s 通道账本（在途/上限、暂缓剩余）
    │   └─ mitm/
    │       ├─ mod.rs           MITM 主流程：缓冲、善后、缓存失效、写路由
