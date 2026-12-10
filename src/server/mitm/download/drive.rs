@@ -37,9 +37,8 @@ pub(crate) enum Wake {
 }
 pub(crate) type WakeFuture = Pin<Box<dyn Future<Output = Wake> + Send>>;
 
-/// 确保流有连接可跑：把 dial_host 交给池子 channel_for（表内竞速/串发、表外 by-name），
-/// 池里现成连接直接复用、没有才由池子去建。下载器只认 host、不碰 IP、不建通道。
-/// 连接用毕即弃、不挂在流上；别的流出错也不摘这条连接。
+/// 把 dial_host 交给池子 channel_for 取连接（现成复用，没有才建）。下载器只认 host、不碰 IP。
+/// 连接用完即弃、不挂流上；别的流出错不摘它。
 pub(crate) fn pump_span(
     arc: &Arc<Mutex<ChanRec>>,
     wakes: &mut FuturesUnordered<WakeFuture>,

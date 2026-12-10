@@ -1,8 +1,6 @@
-//! 聚合第三方域名解析：对外点名要什么就问什么。
-//! 要 IP 走 ips()（系统 DNS + 三家 DoH 四路并发，去重滤内网/保留地址，端口恒 443）；
-//! 要 ECH 钥匙走 ech()（阿里 + DNSPod 两家 DoH 先到先用，按名缓存半小时）；
-//! 系统 DNS 单独走 system()（镜像拨号/代理直拨用）。robot 与 server 共用。
-//! TLS 传输工具（client_ssl/tls_handshake）借自 hands——拨号公用，住在那边。
+//! 点名解析：ips() 要 IP（系统 DNS+三家 DoH 四路并发、去重滤内网、端口恒 443）；
+//! ech() 要 ECH 钥匙（阿里+DNSPod 先到先用、缓存半小时）；system() 单独系统 DNS。
+//! TLS 工具借自 hands。
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use boring::base64::decode_block;
@@ -135,9 +133,7 @@ pub(crate) fn bogon_addr(ip: std::net::IpAddr) -> bool {
     }
 }
 
-// ---- DoH（DNS over HTTPS，JSON API）----
-// 表外域名解析不再单吊系统 DNS：并发问系统 DNS + 三家 DoH，去重合并。
-// JSON API（application/dns-json）免二进制协议，serde_json 直接解析，零新依赖。
+// ---- DoH（JSON API）：系统 DNS + 三家 DoH 并发去重，serde_json 直解，零新依赖 ----
 
 /// (直连 IP, SNI/Host, 查询路径)——直连 IP 免 DNS；SNI 用各家真域名。
 const DOH_PROVIDERS: &[(&str, &str, &str)] = &[

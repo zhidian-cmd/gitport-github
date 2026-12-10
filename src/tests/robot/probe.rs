@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 use std::sync::Arc;
 
 // 路由表未装载：测速目标为空 → 立即返回且防重入标志复位（不拨号、无网络）。

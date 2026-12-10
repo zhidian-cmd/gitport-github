@@ -318,7 +318,6 @@ pub async fn dial_tls_simple(host: &str) -> std::io::Result<BoringTls> {
 // ---------- 公共拨号簿记：游标 / 死亡退避 / 拨号认领 / 候选表 ----------
 // h2 机器人与 h1.1 通道架共用同一份状态：一台 IP 死了大家都看得见。
 
-use crate::pool::edges;
 use crate::pool::route;
 use crate::util::lock;
 use std::collections::HashSet;
@@ -367,7 +366,6 @@ pub fn cursor_note(host: &str, ip: &str, ok: bool) {
         if track {
             t.cursor.insert(key, ip.to_string());
         }
-        edges::clear(ip, &row.key); // 成功只清短冷却(超时/421)；风控冷却不可清，只随时间过期
         return;
     }
     // 失败：前移到下一候选（整圈后复测）；内容域不挪游标。

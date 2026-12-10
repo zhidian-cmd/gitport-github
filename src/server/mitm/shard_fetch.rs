@@ -232,9 +232,8 @@ fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
     out
 }
 
-/// 单段拉取：失败重试一次，两拨皆败放弃本段（整批随之放弃）。
-/// 全套一致性校验：accept-encoding 与初片同锚（压缩表示一致段才拼得拢），
-/// 段定位与总长不得漂移（防上游中途换版错位）。
+/// 单段拉取失败重试一次，两败则整批放弃。校验 accept-encoding 与初片同锚（压缩一致才拼得拢）、
+/// 段定位与总长不漂移（防上游换版错位）。
 async fn pull_range_h2(
     up: &crate::pool::ledger::H2Upstream,
     url: &str,

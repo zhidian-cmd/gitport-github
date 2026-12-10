@@ -1,6 +1,5 @@
-//! 首包胜出下载（codeload 专用）：这类压缩包不认 Range，一刀切成多段会全军覆没。
-//! 改为多源同时发普通 GET，谁先吐出第一帧就骑谁，其余当场掐断；
-//! 赢家那一条流从首帧一路写到尾，不切段、不拼接。
+//! 首包胜出（codeload 专用）：这类包不认 Range，切段全灭；改为多源普通 GET，
+//! 首帧先到者赢、其余掐断，赢家一条流从头写到尾。
 
 use super::HEAD_BUDGET;
 use crate::pool::ledger::H2Upstream;

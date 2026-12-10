@@ -1,6 +1,5 @@
 ﻿//! 连接池：通道收录/门房分配/闲置焚毁，统一入口 get_or_build；登记处 route.rs 在侧。
 //! 造通道归机器人（src/robot/），本层只存货接申请。
-pub mod edges;
 pub mod ledger;
 pub mod route;
 
@@ -498,9 +497,6 @@ pub fn report_failure(up: &crate::pool::ledger::H2Upstream, host: &str, fresh: b
     }
     // 先挪游标再拉黑。
     cursor_note(host, &up.ip, false);
-    if let Some(row) = route::route_for(host) {
-        edges::mark_stall(&up.ip, &row.key);
-    }
 }
 
 /// 通道获取总入口：路由表内走表内建连（竞速/串发），表外（镜像站）走 by-name。

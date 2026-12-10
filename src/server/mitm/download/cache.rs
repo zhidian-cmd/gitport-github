@@ -1,7 +1,5 @@
-//! 下载缓存：exe 同目录 `.cache/tmp`，每片一个 `{起点}.part`，边下边追加。
-//! 断点 = 该文件当前长度；掐通道后文件留着，续传从「起点 + 长度」接着要。
-//! 注意：续传只在**单次任务内**成立；`reset()` 会在新任务开始时清空整个 tmp 目录，
-//! 跨任务不接着上次的进度。全部片到齐后按起点排序拼成目标文件。
+//! 分片缓存：.cache/tmp 下每片 {起点}.part 追加写，断点=文件当前长度。
+//! 续传只在单次任务内成立（reset 在新任务清空 tmp）；片齐后按起点排序拼成目标文件。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -101,9 +99,7 @@ fn contiguous_len(parts: &[(u64, u64)]) -> Result<u64, String> {
     Ok(expect)
 }
 
-/// 合并：所有片按起点排序拼进目标文件，返回最终大小。
-/// 动目标文件之前先自检（首尾相接 + 总长恰为 total），缺口/重叠/总长不符
-/// 精确报出来，不写半个坏文件。
+/// 按起点排序拼进目标文件。动文件前先自检首尾相接+总长吻合，不符即报错，不写半个坏文件。
 pub fn merge(target: &Path, total: u64) -> Result<u64, String> {
     let parts = existing_parts();
     if parts.is_empty() {

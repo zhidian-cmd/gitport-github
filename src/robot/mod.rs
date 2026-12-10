@@ -141,16 +141,7 @@ pub async fn serial_dial_skip(
     let key = row.key.clone();
     // 与 cursor_note 同闸：内容域不记游标，退回串发也不写孤儿游标。
     let track = !row.content;
-    let mut circle = route::dial_targets(host).unwrap_or_default();
-    if circle.is_empty() {
-        // 候选全在边冷却（421/风控/超时）：垫底全试一遍，绝不秒拒浏览器。
-        circle = route::dial_targets_all(host).unwrap_or_default();
-        if !circle.is_empty() {
-            if let Some(l) = log {
-                l(&format!("[串发] {host} 候选全在冷却, 垫底全试 {} 个", circle.len()));
-            }
-        }
-    }
+    let circle = route::dial_targets(host).unwrap_or_default();
     if circle.is_empty() {
         return Err(format!("路由 [{key}] 没有可用候选 IP({host})"));
     }
@@ -234,14 +225,8 @@ pub async fn serial_dial_skip(
 pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
     use hands::{dial_candidates, dial_one};
     let cands = dial_candidates(host);
-    let cands = if cands.is_empty() {
-        // 候选全在边冷却：垫底全试一遍，绝不秒拒浏览器。
-        route::dial_targets_all(host).unwrap_or_default()
-    } else {
-        cands
-    };
     if cands.is_empty() {
-        return Err(format!("{host} 候选 IP 全部在边冷却中, 走兜底"));
+        return Err(format!("{host} 没有可用候选 IP, 走兜底"));
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(Dialed, String), String>>(cands.len());
     for node in cands {
@@ -514,21 +499,10 @@ async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
 
 /// 建连统一入口：表内候选试完全败才报错，调用方走兜底。
 pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    let mut targets =
+    let targets =
         route::dial_targets(host).ok_or_else(|| format!("域名不在路由表({host})"))?;
     if targets.is_empty() {
-        // 候选全在边冷却（421/风控/超时）：垫底全试一遍，绝不秒拒。
-        targets = route::dial_targets_all(host)
-            .ok_or_else(|| format!("域名不在路由表({host})"))?;
-        if !targets.is_empty() {
-            (log)(&format!(
-                "[建连] {host} 候选全在冷却, 垫底全试 {} 个",
-                targets.len()
-            ));
-        }
-    }
-    if targets.is_empty() {
-        return Err(format!("{host} 候选 IP 全部在边冷却中, 走 fallback"));
+        return Err(format!("{host} 表内没有可用候选 IP, 走 fallback"));
     }
     // 竞速域：多路竞速首胜即收；其余单腿串发。
     if host_class(host) == HostClass::Race {
