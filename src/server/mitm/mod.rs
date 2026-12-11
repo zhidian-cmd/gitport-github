@@ -379,8 +379,11 @@ fn write_upstream(
     host: &str,
     path: &str,
 ) -> axum::response::Response<BoxBody> {
-    // 每请求一行日志（host+路径+状态+路由）。
-    (log)(&format!("[请求] {host}{path} -> {} ({route})", resp.status()));
+    // 每请求一行日志（host+路径+状态+路由）；遥测是本地吞掉的 204 黑洞（不转发、
+    // 无可失败环节），零信息量却每分钟刷几十条超长 URL，不上日志。
+    if route != "telemetry" {
+        (log)(&format!("[请求] {host}{path} -> {} ({route})", resp.status()));
+    }
     let (mut parts, body) = resp.into_parts();
     parts.headers.remove("connection");
     parts.headers.remove("transfer-encoding");
