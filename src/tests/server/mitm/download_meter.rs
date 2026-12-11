@@ -55,6 +55,27 @@ fn rate_is_steady_state_measured() {
 
 // ---- 端到端：账本游标 == 分片文件长度，release 重派不重叠不遗漏 ------------------------------
 
+/// 冻结退回的不变量：游标=段起点（一个字节没下）时整段原样退回，仍可见、可派、可接手。
+/// 不能走 shrink+complete+insert_unowned——尾巴与残留零长段同起点必拒，整段字节会从账本消失。
+#[test]
+fn released_untouched_span_stays_dispatchable() {
+    let (start, end) = (1000u64, 9000u64);
+    let mut ledger = Ledger::new(start, end);
+    ledger.seed(vec![(start, end)]);
+    assert!(ledger.assign(start, 7));
+    // 一个字节没下就冻结：release 原样退回。
+    ledger.release(7);
+    assert_eq!(ledger.holder_span(7), None, "持有权已释放");
+    assert_eq!(
+        ledger.largest_unowned(),
+        Some((start, end, start)),
+        "退回的整段必须对派发器可见"
+    );
+    assert_eq!(ledger.done(), start, "一个字节没下，落盘停在首片");
+    // 新持有者能从游标接手。
+    assert!(ledger.assign(start, 8), "退回的段必须可重新指派");
+}
+
 #[test]
 fn release_and_redispatch_keeps_part_files_contiguous() {
     // 模拟一个段 [1000, 9000) 的生命周期，分片文件起点恒为段起点 1000。

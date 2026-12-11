@@ -722,6 +722,9 @@ let mut corrected_at: Option<Instant> = None;
                 {
                     expand(&mut ledger, &mut reg, &mut wakes, max_chans, log);
                 }
+                // 派发兜底：唤醒事件驱动之外，巡检拍也派一次——回收/冻结留下的无主尾巴，
+                // 若此时已无在跑流，就再不会有唤醒来派它。
+                dispatch_idle(&mut ledger, &mut reg, &mut wakes, max_chans, log);
             }
         }
     }
@@ -992,8 +995,39 @@ fn dispatch_tail(
             }
         }
         // 排队赢/无候选 或指派失败：尾巴留账本不动——在跑的流完成后的同一唤醒里自然接走。
-        _ => false,
+        _ => {
+            // 死巷留痕：没有任何在跑的流、也开不出新流——这根尾巴永远派不出去。
+            if queue.is_empty() && build.is_empty() && reg.all().is_empty() {
+                dead_end_note(log, start, end, reg);
+            }
+            false
+        }
     }
+}
+
+/// 死巷留痕（按内容去重，同一状态只报一次）：谁在干活、谁能开流、各源估速——排障用。
+fn dead_end_note(log: &LogFn, start: u64, end: u64, reg: &Registry) {
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    let rows: Vec<String> = reg
+        .sources
+        .iter()
+        .map(|s| {
+            format!(
+                "{}(est {}K/s,败{},在传{})",
+                s.label,
+                (s.last_rate / 1024.0) as u64,
+                s.fail_count,
+                s.chans.len()
+            )
+        })
+        .collect();
+    let msg = format!("[下载器] 尾巴 [{start},{end}) 无源可派: {}", rows.join(" | "));
+    let mut last = LAST.lock().unwrap();
+    if last.as_deref() == Some(msg.as_str()) {
+        return;
+    }
+    (log)(&msg);
+    *last = Some(msg);
 }
 
 /// 给通道指派一段：打开分片文件、游标对齐磁盘、重置测速记账。
@@ -1065,13 +1099,16 @@ fn sample_one(
     if new_streak >= 3 {
         // 零速三击：余量交回账本重派，文件句柄与在传数据一并弃。
         // 连接归池子不动（连接健康），同源其他条目照用。
-        let tail = ledger.shrink(id, cursor);
+        // 用 release 原样退回整段余量：段不动、游标保留，下一个持有者从游标续传。
+        // 不能 shrink+complete+insert_unowned——游标=段起点时尾巴与残留零长段同起点，
+        // insert_unowned 必拒且返回值被吞，整段字节从账本消失（压测三轮卡死 91.7% 的根因）。
+        let remain = end - cursor;
         {
             let mut g = arc.lock().unwrap();
             g.file = None;
             g.body = None;
         }
-        ledger.complete_span(id);
+        ledger.release(id);
         let si = reg.find_src(id).map(|(si, _)| si);
         crate::server::mitm::download::channel::retire_chan(reg, id);
         // 冻结源退出派发候选：源级估速清零（retire 会落非零稳态均值，必须在其后）。
@@ -1079,10 +1116,7 @@ fn sample_one(
             reg.sources[si].last_rate = 0.0;
         }
         let label = arc.lock().unwrap().label.clone();
-        (log)(&format!("[下载器] {label} 零速三击: 余量 {}B 交回重派", tail.len()));
-        if tail.len() > 0 {
-            let _ = ledger.insert_unowned(tail.start, tail.end);
-        }
+        (log)(&format!("[下载器] {label} 零速三击: 余量 {remain}B 交回重派"));
         return false; // 段已了结，不再续测
     }
     true
