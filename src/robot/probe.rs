@@ -42,7 +42,7 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
         return "路由表未装载，无 IP 可测".into();
     }
     (log)(&format!(
-        "[IP 测速] 开始：{} 个 IP 串发建通道（TCP+TLS，建完即断）{}",
+        "[IP 测速] 开始：{} 个 IP{}",
         targets.len(),
         if skipped > 0 {
             format!("，跳过 {skipped} 个 ech 节点(无 SNI 探不通)")

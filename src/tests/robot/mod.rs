@@ -1,20 +1,6 @@
-//! 机器人模块测试：类别判定与单通道文案。
+//! 机器人模块测试：类别判定与尝试顺序。
 
-use super::{host_class, single_channel_reason, dial_order, HostClass};
-
-/// 单通道日志须区分「串发规则」与「候选不足」。
-#[test]
-fn single_channel_reason_separates_rule_from_shortage() {
-    let rule = single_channel_reason(HostClass::Session);
-    assert!(rule.contains("单通道"), "串发单通道要说清");
-    assert!(rule.contains("不开第二条"), "规则单通道要说清是不开，不是没得开");
-
-    let short = single_channel_reason(HostClass::Race);
-    assert!(short.contains("候选"), "候选不足单独说");
-    assert!(!short.contains("单通道串发"), "候选不足不许冒充串发规则");
-
-    assert_ne!(rule, short, "两种原因不能印成同一句话");
-}
+use super::{host_class, dial_order, HostClass};
 
 /// host 两分类：内容域/下载域同归竞速；会话域单通道串发。
 #[test]

@@ -59,14 +59,6 @@ pub(crate) fn host_class(host: &str) -> HostClass {
     }
 }
 
-/// 单通道原因文案。
-fn single_channel_reason(class: HostClass) -> String {
-    match class {
-        HostClass::Session => "单通道串发: 不开第二条".to_string(),
-        HostClass::Race => "内容域候选不足: 单通道".to_string(),
-    }
-}
-
 /* ---------- 串发制度（圈式：游标起步逐个试） ---------- */
 
 /// 尝试顺序：游标 IP 优先，其余按延迟升序、未测垫底保持表序；内容域竞速不看。
@@ -183,16 +175,13 @@ pub async fn serial_dial_skip(
             release_dial(&p.ip);
         }
         let dt = t0.elapsed();
-        // 每次尝试留一行日志（限速）。
-        if let Some(log) = log {
+        // 失败留一行（限速）；成功腿必有 [上游] 行，不再双报。
+        if let (Some(log), Err(e)) = (log, &result) {
             if serial_try_allowed(host) {
-                let verdict = match &result {
-                    Ok(_) => "成功".to_string(),
-                    Err(e) => format!("失败({})", brief_err(&e.to_string())),
-                };
                 log(&format!(
-                    "[串发] {host} 试 {} {verdict} {}ms [{tried}/{}]",
+                    "[串发] {host} 试 {} 失败({}) {}ms [{tried}/{}]",
                     p.ip,
+                    brief_err(&e.to_string()),
                     dt.as_millis(),
                     order.len()
                 ));
@@ -318,7 +307,6 @@ pub async fn h2_from_dialed(
     Ok(H2Upstream {
         ip: ip.to_string(),
         id,
-        owner: Some(host.to_string()),
         max_streams,
         inflight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         close,
@@ -347,18 +335,16 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, Strin
     if dial_ms as u64 >= DIAL_SLOW_MS {
         cursor_note(host, &ip, false);
     }
-    let t_h2 = std::time::Instant::now();
     let up = h2_from_dialed(host, conn_io, &ip, log).await?;
-    let h2_ms = t_h2.elapsed().as_millis();
     // 先入库再交付：调用方拿到池里那条；别人已建好则丢弃自己拨的。
     let up = ledger::store_h2(&ip, up);
-    // 分段计时落一行（拨号 vs h2 握手）；ECH 腿按候选实况打标，不冒充无SNI。
+    // ECH 腿按候选实况打标，不冒充无SNI。
     let via_ech = route::dial_targets(host)
         .and_then(|ts| ts.iter().find(|p| p.ip == ip).and_then(|p| p.ech.clone()))
         .is_some();
     (log)(&format!(
-        "[上游] {host} <- {ip} ({}, h2, 拨{dial_ms}ms+握手{h2_ms}ms)",
-        if via_ech { "ECH 双信封" } else { "无SNI直连" }
+        "[上游] {host} <- {ip} {}拨{dial_ms}ms",
+        if via_ech { "(ECH 双信封) " } else { "" }
     ));
     Ok(up)
 }
@@ -380,10 +366,6 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
         // 候选不足两条：退回单腿串发。
         return h2_dial(host, log).await;
     }
-    (log)(&format!(
-        "[建连] {host} {} 路竞速(原地并发, 首胜即收)",
-        cands.len()
-    ));
     // 认领上移父级：认上的 IP 才出生，任务内不碰认领，中止任务不漏释放。
     let mut started: Vec<String> = Vec::new();
     let mut pending: Vec<tokio::task::JoinHandle<Result<RaceLeg, String>>> = Vec::new();
@@ -458,8 +440,10 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
     match winner {
         Some(leg) => {
             (log)(&format!(
-                "[建连] {host} 竞速首胜: {}(拨{}ms)",
-                leg.ip, leg.dial_ms
+                "[建连] {host} 竞速首胜 {} 拨{}ms({} 路试)",
+                leg.ip,
+                leg.dial_ms,
+                started.len()
             ));
             Ok(ledger::store_h2(&leg.ip, leg.up))
         }
@@ -493,10 +477,6 @@ async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
             let _ = tx.send(r).await;
         }
     });
-    (log)(&format!(
-        "[建连] {host} 单通道({})",
-        single_channel_reason(host_class(host))
-    ));
     // 等串发结果用绝对硬窗（同 BUILD_WAIT_SECS）；串发独立跑，超窗只影响本请求。
     let dl = tokio::time::Instant::now() + Duration::from_secs(BUILD_WAIT_SECS);
     let mut last: Option<String> = None;

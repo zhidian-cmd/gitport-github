@@ -107,8 +107,6 @@ fn run() {
             .expect("tokio runtime 创建失败"),
     );
 
-    server::status::start_ticker(log_fn.clone());
-
     let srv = Arc::new(server::ProxyServer {
         log: log_fn.clone(),
         authority: ca.clone(),

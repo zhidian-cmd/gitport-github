@@ -159,7 +159,7 @@ async fn fetch_full(
         let remaining = total - SEGMENT_BYTES;
         let strands = strand_count(remaining);
         (log)(&format!(
-            "[分片] {name} 总 {total}B, 头到即开 {strands} 段并发{}, 初片 {SEGMENT_BYTES}B 同步收",
+            "[分片] {name} 总 {total}B, 头到即开 {strands} 段并发{}",
             leg.tag()
         ));
         let enc = parts

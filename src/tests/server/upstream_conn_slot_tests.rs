@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 use crate::pool::ledger::{
     cached_h2_in, conn_pool, drop_h2_id, spawn_conn_driver, store_h2, ConnDriver, H2Upstream,
     NEXT_ID,
@@ -21,7 +21,6 @@ async fn mk_up(ip: &str) -> H2Upstream {
     H2Upstream {
         ip: ip.to_string(),
         id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        owner: None,
         max_streams: 100,
         inflight: Arc::new(AtomicU32::new(0)),
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -59,7 +58,6 @@ async fn live_conn(ip: &str) -> H2Upstream {
     H2Upstream {
         ip: ip.to_string(),
         id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        owner: None,
         max_streams: 100,
         inflight: Arc::new(AtomicU32::new(0)),
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -75,13 +73,11 @@ async fn one_ip_one_channel() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let ip = "9.9.9.1";
-    let mut first = mk_up(ip).await;
-    first.owner = Some("github.com".to_string()); // 会话域 → cap 1
+    let first = mk_up(ip).await;
     let first_id = first.id;
     assert_eq!(store_h2(ip, first).id, first_id, "第一条应入库");
 
-    let mut second = mk_up(ip).await;
-    second.owner = Some("github.com".to_string());
+    let second = mk_up(ip).await;
     let second_id = second.id;
     let kept = store_h2(ip, second);
     assert_eq!(kept.id, first_id, "会话域同 IP 的第二条必须作废, 返回已有连接");
@@ -111,13 +107,11 @@ async fn content_ip_keeps_single_channel() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let ip = "9.9.9.2";
-    let mut a = mk_up(ip).await;
-    a.owner = Some("raw.githubusercontent.com".to_string());
+    let a = mk_up(ip).await;
     let a_id = a.id;
     assert_eq!(store_h2(ip, a).id, a_id, "第一条应入库");
 
-    let mut b = mk_up(ip).await;
-    b.owner = Some("raw.githubusercontent.com".to_string());
+    let b = mk_up(ip).await;
     let b_id = b.id;
     let kept = store_h2(ip, b);
     assert_ne!(kept.id, b_id, "同 IP 第二条必须作废");
@@ -481,7 +475,6 @@ async fn conn_end_removes_itself_from_pool() {
     let up = H2Upstream {
         ip: ip.to_string(),
         id,
-        owner: None,
         max_streams: 100,
         inflight: Arc::new(AtomicU32::new(0)),
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -532,8 +525,7 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
         .expect("种子表必有 github.com 行")[0]
         .ip
         .clone();
-    let mut up = mk_up(&ip).await;
-    up.owner = Some("github.com".to_string());
+    let up = mk_up(&ip).await;
     let id = up.id;
     store_h2(&ip, up);
     let log: LogFn = Arc::new(|_| {});

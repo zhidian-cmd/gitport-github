@@ -1,7 +1,6 @@
 //! 代理服务：CONNECT 隧道（TLS 透传 / 池内域名 MITM）+ 明文 HTTP 转发。
 
 pub mod mitm;
-pub mod status;
 pub mod upstream;
 
 use crate::certgen::Authority;

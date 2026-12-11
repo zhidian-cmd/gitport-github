@@ -14,8 +14,6 @@ pub struct H2Upstream {
     pub ip: String,
     /// 进程内唯一 ID：驱动结束时按它自摘出池。
     pub id: u64,
-    /// 建连 host：会话域靠它认自建通道。
-    pub owner: Option<String>,
     /// 服务端在 SETTINGS 里下发的并发上限（`MAX_CONCURRENT_STREAMS`）。
     pub max_streams: u32,
     /// 在途流数：发请求 +1、流收尾 -1；选路按占用率挑最闲的。
@@ -126,28 +124,6 @@ pub fn drop_h2(ip: &str) {
     }
 }
 
-/// 状态行快照：池内通道按 owner 归组，返回 (host, [(ip, 在途流, 流上限, 空闲秒)])，host 稳定排序。
-pub(crate) fn channels_snapshot() -> Vec<(String, Vec<(String, u32, u32, u64)>)> {    let mut groups: std::collections::HashMap<String, Vec<(String, u32, u32, u64)>> =
-        std::collections::HashMap::new();
-    {
-        let g = lock(conn_pool());
-        for (ip, h) in g.iter() {
-            for c in h.iter() {
-                let host = c.up.owner.clone().unwrap_or_else(|| ip.clone());
-                let idle = now_secs().saturating_sub(c.last_used);
-                let inflight = c.up.inflight.load(std::sync::atomic::Ordering::Relaxed);
-                groups
-                    .entry(host)
-                    .or_default()
-                    .push((ip.clone(), inflight, c.up.max_streams.max(1), idle));
-            }
-        }
-    }
-    let mut out: Vec<(String, Vec<(String, u32, u32, u64)>)> = groups.into_iter().collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
-}
-
 /// 驱动清扫用：(闲置秒数, 在途流数)；不在池里 = (0,0)。
 fn conn_probe_state(ip: &str, id: u64) -> (u64, u32) {
     let g = lock(conn_pool());
@@ -213,7 +189,7 @@ where
         // 唯一出口：按 id 自摘（已被摘过则 no-op）。
         drop_h2_id(&ip, id);
         if session {
-            log(&format!("[会话通道] {ip}#{id} 断开出池({why}), 下次会话请求重拨"));
+            log(&format!("[会话通道] {ip}#{id} 断开出池({why})"));
         }
     });
 }
