@@ -1,0 +1,31 @@
+//! merge：分片拼装纯工具——乱序分片按起始位置拼成完整字节，校验无缺口无重叠总长一致；
+//! 不联网不落盘，成品给谁调用方自便。
+
+/// 校验并拼装：segments 可乱序；缺口/重叠/总长不符返回 Err。
+pub(crate) fn assemble(
+    mut segments: Vec<(u64, Vec<u8>)>,
+    expected_total: u64,
+) -> Result<Vec<u8>, String> {
+    segments.sort_by_key(|(s, _)| *s);
+    let mut pos = 0u64;
+    let mut out = Vec::with_capacity(expected_total.min(u64::from(u32::MAX)) as usize);
+    for (start, data) in segments {
+        if start != pos {
+            return Err(format!(
+                "分片不连续: 期望起点 {pos}, 实得 {start} (缺口 {}, 重叠 {})",
+                start.saturating_sub(pos),
+                pos.saturating_sub(start)
+            ));
+        }
+        pos += data.len() as u64;
+        out.extend_from_slice(&data);
+    }
+    if pos != expected_total {
+        return Err(format!("拼装总长 {pos} ≠ 标称 {expected_total}"));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[path = "../../../tests/server/mitm/merge_tests.rs"]
+mod merge_tests;
