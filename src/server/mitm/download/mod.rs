@@ -497,15 +497,15 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     TOTAL_DONE.store(head.len() as u64, Ordering::Relaxed);
     let mut ledger = Ledger::new(head.len() as u64, total);
 
-    // ③ K 与起步均分：账本注入分段，每源通道直接指派（起步不派发，均分即可）。
-    let by_size = (total / INITIAL_PIECE).max(1) as usize;
+    // ③ 起步均分：每个活源一段，起步不看线程数——活着的镜像闲置就是浪费速度。
+    let by_size = (total / INITIAL_PIECE).max(1) as usize; // 仅 K=0 自动档时当扩容天花板
     let k = crate::settings::download_threads() as usize;
     let max_chans = if k > 0 { k.min(MAX_K) } else { by_size.min(MAX_K) };
     // 段与来源按天然顺序对齐——首响应者与源快慢无关。
-    let n0 = built.len().min(max_chans);
+    let n0 = built.len();
     ledger.seed(deal_spans(head.len() as u64, total, n0 as u32));
     (log)(&format!(
-        "[下载器] 总 {total}B, 首片 {}B, 起步均分 {} 段 (K={max_chans})",
+        "[下载器] 总 {total}B, 首片 {}B, 起步均分 {} 段",
         head.len(),
         ledger.spans().len()
     ));
