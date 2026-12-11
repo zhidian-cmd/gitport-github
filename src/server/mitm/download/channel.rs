@@ -200,19 +200,22 @@ pub(crate) fn first_byte_ttfb(
     (ttfb_ms, false)
 }
 
-/// 速度采样（可单测）。
+/// 速度采样（可单测）：平滑值 + 连续零速拍数（回字节即清零）。
 pub(crate) fn sample_speed(
     speeds: &VecDeque<f64>,
     delta: u64,
     ever_out: bool,
     zero_streak: u32,
-) -> (f64, bool, u32) {
+) -> (f64, u32) {
     let inst = delta as f64 * 2.0;
     let prev = speeds.back().copied().unwrap_or(0.0);
     let smooth = prev * 0.6 + inst * 0.4;
-    let stall = ever_out && delta == 0;
-    let new_streak = if stall { zero_streak + 1 } else { 0 };
-    (smooth, stall && zero_streak == 0, new_streak)
+    let new_streak = if ever_out && delta == 0 {
+        zero_streak + 1
+    } else {
+        0
+    };
+    (smooth, new_streak)
 }
 
 #[cfg(test)]

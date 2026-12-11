@@ -31,38 +31,35 @@ fn ttfb_recorded_on_first_output_only() {
 fn speed_smoothing_starts_on_first_byte_beat() {
     // 首字节那一拍：序列空 → prev 0，inst = 2×delta，smooth = 0.6×0 + 0.4×inst。
     let empty = VecDeque::new();
-    let (s0, stall0, streak0) = sample_speed(&empty, 1000, false, 0);
+    let (s0, streak0) = sample_speed(&empty, 1000, false, 0);
     assert!((s0 - 800.0).abs() < 1e-6, "首拍 smooth={s0}");
-    assert!(!stall0);
     assert_eq!(streak0, 0);
 
     // 第二拍 delta=2000：inst=4000，prev=800 → smooth=0.6×800+0.4×4000=2080。
     let mut seq = VecDeque::new();
     seq.push_back(800.0);
-    let (s1, _, _) = sample_speed(&seq, 2000, true, 0);
+    let (s1, _) = sample_speed(&seq, 2000, true, 0);
     assert!((s1 - 2080.0).abs() < 1e-6, "次拍 smooth={s1}");
 }
 
 #[test]
-fn stall_notified_once_then_cleared_on_output() {
-    // 本期已有产出 + 连续零速：第一拍通知，第二拍不重复。
+fn zero_speed_strikes_accumulate_and_clear_on_output() {
+    // 三击协议：连续零速 1、2 拍只累计（供主流程警告），第 3 拍供主流程动手。
     let seq = VecDeque::from(vec![100.0]);
-    let (_, stall1, streak1) = sample_speed(&seq, 0, true, 0);
-    assert!(stall1);
-    assert_eq!(streak1, 1);
-    let (_, stall2, streak2) = sample_speed(&seq, 0, true, 1);
-    assert!(!stall2, "只通知一次");
-    assert_eq!(streak2, 2);
+    let (_, streak1) = sample_speed(&seq, 0, true, 0);
+    assert_eq!(streak1, 1, "第一击");
+    let (_, streak2) = sample_speed(&seq, 0, true, 1);
+    assert_eq!(streak2, 2, "第二击");
+    let (_, streak3) = sample_speed(&seq, 0, true, 2);
+    assert_eq!(streak3, 3, "第三击：主流程在此冻结重派");
 
-    // 首字节等待期（本期无产出）零速不通知。
-    let (_, stall3, streak3) = sample_speed(&seq, 0, false, 0);
-    assert!(!stall3, "等待期不触发 Stall");
-    assert_eq!(streak3, 0);
+    // 首字节等待期（本期无产出）零速不计击。
+    let (_, streak_wait) = sample_speed(&seq, 0, false, 0);
+    assert_eq!(streak_wait, 0, "等待期不计击");
 
     // 恢复产出：零速计数清零，速度序列继续。
-    let (_, stall4, streak4) = sample_speed(&seq, 500, true, 2);
-    assert!(!stall4);
-    assert_eq!(streak4, 0);
+    let (_, streak_ok) = sample_speed(&seq, 500, true, 2);
+    assert_eq!(streak_ok, 0, "回字节清零重计");
 }
 
 #[test]
@@ -70,7 +67,7 @@ fn speed_series_caps_at_sixteen_newest() {
     // 序列超过 16 淘汰最旧：外部取最新值仍正确。
     let mut seq: VecDeque<f64> = (0..SPEED_SERIES_LEN).map(|i| i as f64).collect();
     for n in 16..20u64 {
-        let (s, _, _) = sample_speed(&seq, n, true, 0);
+        let (s, _) = sample_speed(&seq, n, true, 0);
         seq.push_back(s);
         while seq.len() > SPEED_SERIES_LEN {
             seq.pop_front();

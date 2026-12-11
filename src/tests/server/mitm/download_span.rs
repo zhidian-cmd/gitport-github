@@ -1,4 +1,4 @@
-//! 段账本 + 调度公式单测：起步均分、修正切尾（min_ect+0.8）、扩容选源。
+//! 段账本 + 调度公式单测：起步均分、修正切尾（对齐全场最小 ect）、扩容选源。
 
 use super::*;
 use std::time::Duration;
@@ -42,36 +42,40 @@ fn deal_spans_edges() {
     assert!(deal_spans(100, 100, 4).is_empty());
 }
 
-// ---- 修正切尾（min_ect + 0.8 豁免线）----------------------------------------------------------
+// ---- 修正切尾（对齐全场最小 ect，无豁免）----------------------------------------------------------
 
 fn view(id: u32, speed: f64, pos: u64, end: u64) -> ChanView {
     ChanView { id, speed, pos, remain: end - pos, ramp_ms: 0 }
 }
 
 #[test]
-fn cuts_exempt_within_slack_of_fastest() {
-    // 三通道速度同为 1MB/s：min_ect = 200KB÷1MB/s = 0.1953125s，豁免线 ≈ 0.9953s。
-    // ect 0.195s 与 0.805s（≤豁免线）豁免；ect 2s 的切到 pos + 0.9953×1MB = 2092236。
+fn cuts_align_every_stream_to_min_ect() {
+    // 三通道速度同为 1MB/s：min_ect = 200KB÷1MB/s = 0.1953125s。
+    // id1、id2 的 ect 超线 → 全部切到 pos + 0.1953125×1MB，全场与 id0 同刻完工。
     let cands = vec![
         view(0, MB as f64, 0, 200 * 1024),
         view(1, MB as f64, 200 * 1024, MB),
         view(2, MB as f64, MB, 3 * MB),
     ];
     let cuts = plan_cuts(&cands);
-    assert_eq!(cuts, vec![(2, 2_092_236)]);
+    assert_eq!(
+        cuts,
+        vec![(1, 200 * 1024 + 204800), (2, MB + 204800)],
+        "每条超线流的保留产出 = min_ect×速度"
+    );
 }
 
 #[test]
-fn cuts_slow_to_min_ect_plus_slack() {
-    // 慢通道 ect 远超豁免线：切到 pos + (min_ect+0.8)×速度。
+fn cuts_slow_to_min_ect() {
+    // 慢通道 ect 远超对齐线：切到 pos + min_ect×速度。
     // A: 100KB/s 持 8MB → ect 80s；B: 10MB/s 持 1MB → ect 0.1s。
-    // 豁免线 = 0.9s → A 切到 pos + 0.9×100KB = 90KB。
+    // 对齐线 = 0.1s → A 切到 pos + 0.1×100KB = 10KB。
     let cands = vec![
         view(0, 100.0 * 1024.0, 0, 8 * MB),
         view(1, 10.0 * MB as f64, 8 * MB, 9 * MB),
     ];
     let cuts = plan_cuts(&cands);
-    assert_eq!(cuts, vec![(0, 90 * 1024)]);
+    assert_eq!(cuts, vec![(0, 10 * 1024)]);
 }
 
 #[test]
@@ -101,14 +105,14 @@ fn trickle_straggler_still_cut() {
 
 #[test]
 fn cuts_from_current_position_not_span_start() {
-    // 切点从已写位置起算：A 已下到 5MB（段 [0,30)），豁免线份 4.2MB → 切点 = 5+4.2 = 9.2MB。
+    // 切点从已写位置起算：A 已下到 5MB（段 [0,30)），对齐线份 10MB÷3 ≈ 3.33MB → 切点 = 5+3.33 = 8.33MB。
     let cands = vec![view(0, MB as f64, 5 * MB, 30 * MB), view(1, 3.0 * MB as f64, 30 * MB, 40 * MB)];
-    // min_ect = B 的 10MB÷3MB/s ≈ 3.33s，豁免线 ≈ 4.13s → A 切到 5MB + 4.13MB。
+    // min_ect = B 的 10MB÷3MB/s ≈ 3.33s → A 切到 5MB + 3.33MB。
     let cuts = plan_cuts(&cands);
     assert_eq!(cuts.len(), 1);
     assert_eq!(cuts[0].0, 0);
-    let expect = 5 * MB + (4.133_333 * MB as f64) as u64;
-    assert!((cuts[0].1 as i64 - expect as i64).abs() < 4096, "切点 ≈ 9.13MB: {:?}", cuts);
+    let expect = 5 * MB + (10.0 * MB as f64 / 3.0) as u64;
+    assert!((cuts[0].1 as i64 - expect as i64).abs() < 4096, "切点 ≈ 8.33MB: {:?}", cuts);
 }
 
 // ---- 派发公式（统一 ect：排队 vs 开新流）----------------------------------------------------

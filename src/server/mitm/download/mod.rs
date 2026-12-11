@@ -563,8 +563,10 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut no_progress_rounds = 0u32;
     let mut last_done = 0u64;
-    // 修正只跑一次：起跑闸门过线后的第一拍执行，之后不再反复切（反复切是碎段循环的源头）。
-    let mut rebalanced = false;
+// 修正只跑一次：起跑闸门过线后的第一拍执行，之后不再反复切（反复切是碎段循环的源头）。
+let mut rebalanced = false;
+// 修正落定时刻：扩容在修正后 1s 才开——让切尾派发先稳定成一拍样本再决策。
+let mut corrected_at: Option<Instant> = None;
     loop {
         tokio::select! {
             Some(wake) = wakes.next() => {
@@ -712,9 +714,14 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     // 规则① 修正：切尾（账本缩段即全部，不碰文件）——整个任务只修这一次。
                     rebalance(&mut ledger, &mut reg, &mut wakes, max_chans, log);
                     rebalanced = true;
+                    corrected_at = Some(Instant::now());
                 }
-                // 规则② 扩容：循环切最臃肿补满 K；不受闸门限制（等样本本来就是它的前置）。
-                expand(&mut ledger, &mut reg, &mut wakes, max_chans, log);
+                // 规则② 扩容：修正落定 1s 后才开（让切尾派发先稳定成一拍样本），循环切最臃肿补满 K。
+                if corrected_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
+                {
+                    expand(&mut ledger, &mut reg, &mut wakes, max_chans, log);
+                }
             }
         }
     }
@@ -815,8 +822,8 @@ fn rebalance(
 /// 规则② 扩容：在传条目数不满 K 就继续切。
 /// reg.len() = 各来源在传条目总数。条目 = 一段数据在传期间的记账记录，数据传完
 /// 条目即清——所以它就是"当前同时在传几段"，不是历史累计开过的数量。
-/// 每轮找 ect = 在途÷速度+爬坡 最大的持段条目；剩余 > 全场最小地板×2.4 才对半切
-/// （地板 = 爬坡×速度，全场取最小——闸门故意放宽，防碎切即可）。
+/// 每轮找剩余÷速度最大的持段条目；剩余 > 全场最小地板×2.0 才切——切量按修正期同款
+/// 公式（对齐全场最小 ect），不机械对半（地板 = 爬坡×速度，全场取最小，防碎切）。
 /// 尾巴走两路派发：开新流赢=新条目拿尾巴（继续循环），排队赢=尾巴留账本、本轮收工
 /// （不再制造没人接的尾巴）。每轮重算最大者，捐赠条目被切半后自动退位。
 fn expand(
@@ -848,8 +855,8 @@ fn expand(
     }
     let Some(min_accept) = min_accept else { return };
     while reg.len() < k {
-        // 每轮重新快照：捐赠通道被切半、空闲通道接了尾巴，最大者会变。
-        let mut holders: Vec<(u32, f64, u64)> = Vec::new();
+        // 每轮重新快照：捐赠通道被切尾、空闲通道接了尾巴，最大者会变。
+        let mut holders: Vec<(u32, f64, u64, u64)> = Vec::new(); // (id, 速度, 剩余, 爬坡ms)
         for arc in reg.all() {
             let g = arc.lock().unwrap();
             let rate = g.rate();
@@ -857,23 +864,37 @@ fn expand(
                 continue; // 没速度样本不参选——不用假速度
             }
             if let Some((_start, end, cursor)) = ledger.holder_span(g.id) {
-                holders.push((g.id, rate, end - cursor));
+                holders.push((g.id, rate, end - cursor, reg.sources[g.src].ramp_ms));
             }
         }
-        // ect = 在途÷速度+爬坡 最大者即为最臃肿（爬坡同源为常数，排序不受影响），下一刀砍它。
-        let Some((id, _rate, _remain)) = holders
-            .into_iter()
-            .max_by(|a, b| (a.2 as f64 / a.1).total_cmp(&(b.2 as f64 / b.1)))
+        if holders.is_empty() {
+            break;
+        }
+        // 切尾按修正期同款公式：对齐全场最小 ect——捐赠者留下 min_ect 的产出，
+        // 尾巴 = (自身ect−最小ect)×速度 交派发器；最大者（剩余÷速度）先挨刀。
+        let min_ect = holders
+            .iter()
+            .map(|&(_, rate, remain, ramp)| remain as f64 / rate + ramp as f64 / 1000.0)
+            .fold(f64::INFINITY, f64::min);
+        let Some(&(id, rate, _remain, ramp)) = holders
+            .iter()
+            .max_by(|a, b| {
+                let ea = a.2 as f64 / a.1;
+                let eb = b.2 as f64 / b.1;
+                ea.total_cmp(&eb)
+            })
         else {
             break;
         };
         let Some((_start, end, cursor)) = ledger.holder_span(id) else { break };
         let remain = end - cursor;
-        if (remain as f64) <= min_accept as f64 * 2.4 {
+        if (remain as f64) <= min_accept as f64 * 2.0 {
             break; // 剩余不值一刀了
         }
-        let mid = cursor + remain / 2;
-        let tail = ledger.shrink(id, mid);
+        // 切尾 = (自身ect−最小ect)×速度：捐赠者留下 min_ect 的产出，全场向最快完工时刻对齐。
+        let produce_secs = (min_ect - ramp as f64 / 1000.0).max(0.0);
+        let cut_end = cursor + (produce_secs * rate) as u64;
+        let tail = ledger.shrink(id, cut_end);
         if tail.len() == 0 {
             break;
         }
@@ -1033,15 +1054,23 @@ fn sample_one(
         g.last_pos = cursor;
         sampled
     };
-    if let Some((smooth, first_stall, new_streak)) = sampled {
+    if let Some((smooth, new_streak)) = sampled {
         let mut g = arc.lock().unwrap();
         if g.speeds.len() == SPEED_SERIES_LEN {
             g.speeds.pop_front();
         }
         g.speeds.push_back(smooth);
         g.zero_streak = new_streak;
-        if first_stall {
-            // 零速冻结：余量交回账本，文件句柄与在传数据一并弃。
+        // 三击协议：零速第 1、2 拍只警告（网络打嗝不动作，中途回字节清零重计），
+        // 第 3 拍（连续 1.5s 零字节）冻结重派。
+        if new_streak == 1 || new_streak == 2 {
+            let label = g.label.clone();
+            drop(g);
+            (log)(&format!("[下载器] {label} 零速(第 {new_streak} 次)"));
+            return true; // 再观察一拍
+        }
+        if new_streak >= 3 {
+            // 零速三击：余量交回账本重派，文件句柄与在传数据一并弃。
             // 连接归池子不动（连接健康），同源其他条目照用。
             let tail = ledger.shrink(id, cursor);
             g.file = None;
@@ -1049,7 +1078,7 @@ fn sample_one(
             let label = g.label.clone();
             drop(g);
             ledger.complete_span(id);
-            (log)(&format!("[下载器] {label} 零速冻结: 余量 {}B 交回", tail.len()));
+            (log)(&format!("[下载器] {label} 零速三击: 余量 {}B 交回重派", tail.len()));
             if tail.len() > 0 {
                 let _ = ledger.insert_unowned(tail.start, tail.end);
             }

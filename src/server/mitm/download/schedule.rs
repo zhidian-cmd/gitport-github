@@ -41,11 +41,10 @@ pub struct ChanView {
     pub ramp_ms: u64,
 }
 
-/// 修正切尾：全场最小 ect+0.8s 为豁免线，超线者切到 pos+(豁免线−爬坡)×速度，尾巴交出。
+/// 修正切尾：全场最小 ect 为对齐线，超线者切到 pos+(对齐线−爬坡)×速度，尾巴交出——
+/// 尾巴派给 ect 最小的通道并行消化，没有损失，全场对齐最快完工时刻。
 /// 锚定实测最小值、不碰总剩余（它会被无主尾巴撑大）；单流自身最小即恒豁免。返回 (流 id, 新 end)。
 pub fn plan_cuts(cands: &[ChanView]) -> Vec<(u32, u64)> {
-    /// 豁免线富余：各流允许的完工错峰（秒）。
-    const CUT_SLACK_SECS: f64 = 0.8;
     let min_ect = cands
         .iter()
         .filter(|c| c.speed > 0.0)
@@ -54,17 +53,16 @@ pub fn plan_cuts(cands: &[ChanView]) -> Vec<(u32, u64)> {
     if !min_ect.is_finite() {
         return Vec::new();
     }
-    let target = min_ect + CUT_SLACK_SECS;
     cands
         .iter()
         .filter(|c| c.speed > 0.0)
         .filter_map(|c| {
             let e = ect(c.remain, 0, c.speed, c.ramp_ms);
-            if e <= target {
+            if e <= min_ect {
                 return None;
             }
-            // 切点是产出时间×速度，爬坡不是产出，先从豁免线里扣掉。
-            let produce_secs = (target - c.ramp_ms as f64 / 1000.0).max(0.0);
+            // 切点是产出时间×速度，爬坡不是产出，先从对齐线里扣掉。
+            let produce_secs = (min_ect - c.ramp_ms as f64 / 1000.0).max(0.0);
             Some((c.id, c.pos + (produce_secs * c.speed) as u64))
         })
         .collect()
