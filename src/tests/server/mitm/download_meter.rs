@@ -62,13 +62,17 @@ fn rate_is_steady_state_measured() {
         (stalled - 0.125 * MB as f64).abs() < 0.01 * MB as f64,
         "停摆后速度应诚实衰减, 得 {stalled}"
     );
-    // 窗口未开（无首字节 / 还在爬坡）→ 0，不参与派发候选（不用假速度）。
+    // 窗口未开（无首字节）→ 0，不参与派发候选（不用假速度）。
     assert_eq!(rec(None, MB).rate(), 0.0, "无首字节无稳态窗口");
+    // 首字节后未满一拍（500ms）不出速度——防"产出÷ε"假尖峰。
     assert_eq!(
-        rec(Some(Instant::now() + Duration::from_secs(1)), 0).rate(),
+        rec(Some(Instant::now() - Duration::from_millis(100)), 50_000).rate(),
         0.0,
-        "爬坡期内速度为 0"
+        "未满一拍不出速度"
     );
+    // 但完工结算不受一拍限制：快镜像一拍内传完也留下真实速度。
+    let fast = rec(Some(Instant::now() - Duration::from_millis(100)), 50_000);
+    assert!(fast.lifetime_rate() > 0.0, "全生命周期均值不受一拍限制");
 }
 
 // ---- 端到端：账本游标 == 分片文件长度，release 重派不重叠不遗漏 ------------------------------

@@ -5,7 +5,7 @@
 use crate::server::upstream::BoxBody;
 use std::fs::File;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 一条流的状态（主流程独占读写，无子任务）。段区间/游标不存这里——每帧向账本要边界、
 /// 写多少进多少，切尾/扩容只改账本，无第二份可漂移状态。
@@ -26,7 +26,7 @@ pub(crate) struct ChanRec {
     pub(crate) dial_host: String,
     /// 首字节到达（相对被给出时刻，毫秒）。
     pub(crate) ttfb_ms: Option<u64>,
-    /// 稳态窗口起点：首字节时刻 + 爬坡（源级实测值）。窗口内的产出才计入稳态速度。
+    /// 稳态窗口起点 = 首字节时刻。启动/爬坡全在首字节之前（即 ttfb_ms），之后全是稳态。
     pub(crate) steady_end_at: Option<Instant>,
     /// 稳态窗口内累计产出（字节）。
     pub(crate) steady_written: u64,
@@ -48,18 +48,32 @@ pub(crate) struct ChanRec {
     pub(crate) span_t0: Instant,
 }
 
+/// 稳态窗口最短时长（= 一拍 500ms）：未满一拍不出速度。
+/// 否则首字节瞬间"产出÷ε"会出假尖峰，把修正/派发带沟里。
+const MIN_STEADY_WINDOW: Duration = Duration::from_millis(500);
+
 impl ChanRec {
-    /// 速度对外 = 稳态实测：爬坡结束后的累计产出 ÷ 稳态时长。
-    /// 窗口未开（还在爬坡）= 0，不参与派发候选；停摆时 written 不涨、时长在涨，
+    /// 速度对外 = 稳态实测：首字节后的累计产出 ÷ 稳态时长。
+    /// 无首字节或窗口未满一拍 = 0，不参与派发候选；停摆时 written 不涨、时长在涨，
     /// 速度诚实衰减归零——没有任何估计尾巴。
     pub(crate) fn rate(&self) -> f64 {
-        let Some(end_at) = self.steady_end_at else { return 0.0 };
-        // 饱和式：窗口起点未到（还在爬坡）得零时长。
-        let elapsed = Instant::now().duration_since(end_at);
-        if elapsed.is_zero() {
+        let Some(t0) = self.steady_end_at else { return 0.0 };
+        let elapsed = Instant::now().duration_since(t0); // 饱和式：未到起点得零
+        if elapsed < MIN_STEADY_WINDOW {
             return 0.0;
         }
         self.steady_written as f64 / elapsed.as_secs_f64()
+    }
+
+    /// 全生命周期稳态均值（完工结算用）：不受"未满一拍"限制——
+    /// 快镜像一拍内传完整段，也要把真实速度留给源级估速供后续派发。
+    pub(crate) fn lifetime_rate(&self) -> f64 {
+        let Some(t0) = self.steady_end_at else { return 0.0 };
+        let elapsed = Instant::now().duration_since(t0).as_secs_f64();
+        if elapsed <= 0.0 {
+            return 0.0;
+        }
+        self.steady_written as f64 / elapsed
     }
 }
 
@@ -181,7 +195,8 @@ pub(crate) fn retire_chan(reg: &mut Registry, id: u32) {
     {
         let g = arc.lock().unwrap();
         reg.sources[si].done_bytes += g.written;
-        let rate = g.rate();
+        // 完工结算走全生命周期均值（不受"未满一拍"限制）：快镜像也要留下真实速度。
+        let rate = g.lifetime_rate();
         if rate > 0.0 {
             reg.sources[si].last_rate = rate;
         }

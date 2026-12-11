@@ -1047,10 +1047,9 @@ fn sample_one(
         g.ttfb_ms = t;
         if first {
             g.ever_out = true;
-            // 稳态窗口起点 = 首字节 + 爬坡（源级实测）；爬坡期产出不计入稳态速度，
-            // 爬坡耗时由 ect 的 ramp_ms 项单独计。
-            g.steady_end_at =
-                Some(now + Duration::from_millis(reg.sources[g.src].ramp_ms));
+            // 稳态窗口从首字节起算：启动/爬坡全在首字节之前（ttfb_ms，即 ect 的 ramp 项），
+            // 首字节之后全是稳态。
+            g.steady_end_at = Some(now);
         }
         g.last_pos = cursor;
         if let Some(end_at) = g.steady_end_at {
