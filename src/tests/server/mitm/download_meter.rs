@@ -1,5 +1,4 @@
-//! 测速任务单测：TTFB 记录、序列推进/淘汰、零速首报一次、不跳拍。
-//! 全部走 mod.rs 里抽出的纯函数，不依赖真实网络与 500ms 时钟。
+//! 测速任务单测：TTFB 记录、稳态实测速度。全部走纯函数，不依赖真实网络与 500ms 时钟。
 
 use super::*;
 use crate::server::mitm::download::ledger::Ledger;
@@ -28,61 +27,9 @@ fn ttfb_recorded_on_first_output_only() {
 }
 
 #[test]
-fn speed_smoothing_starts_on_first_byte_beat() {
-    // 首字节那一拍：序列空 → prev 0，inst = 2×delta，smooth = 0.6×0 + 0.4×inst。
-    let empty = VecDeque::new();
-    let (s0, streak0) = sample_speed(&empty, 1000, false, 0);
-    assert!((s0 - 800.0).abs() < 1e-6, "首拍 smooth={s0}");
-    assert_eq!(streak0, 0);
-
-    // 第二拍 delta=2000：inst=4000，prev=800 → smooth=0.6×800+0.4×4000=2080。
-    let mut seq = VecDeque::new();
-    seq.push_back(800.0);
-    let (s1, _) = sample_speed(&seq, 2000, true, 0);
-    assert!((s1 - 2080.0).abs() < 1e-6, "次拍 smooth={s1}");
-}
-
-#[test]
-fn zero_speed_strikes_accumulate_and_clear_on_output() {
-    // 三击协议：连续零速 1、2 拍只累计（供主流程警告），第 3 拍供主流程动手。
-    let seq = VecDeque::from(vec![100.0]);
-    let (_, streak1) = sample_speed(&seq, 0, true, 0);
-    assert_eq!(streak1, 1, "第一击");
-    let (_, streak2) = sample_speed(&seq, 0, true, 1);
-    assert_eq!(streak2, 2, "第二击");
-    let (_, streak3) = sample_speed(&seq, 0, true, 2);
-    assert_eq!(streak3, 3, "第三击：主流程在此冻结重派");
-
-    // 首字节等待期（本期无产出）零速不计击。
-    let (_, streak_wait) = sample_speed(&seq, 0, false, 0);
-    assert_eq!(streak_wait, 0, "等待期不计击");
-
-    // 恢复产出：零速计数清零，速度序列继续。
-    let (_, streak_ok) = sample_speed(&seq, 500, true, 2);
-    assert_eq!(streak_ok, 0, "回字节清零重计");
-}
-
-#[test]
-fn speed_series_caps_at_sixteen_newest() {
-    // 序列超过 16 淘汰最旧：外部取最新值仍正确。
-    let mut seq: VecDeque<f64> = (0..SPEED_SERIES_LEN).map(|i| i as f64).collect();
-    for n in 16..20u64 {
-        let (s, _) = sample_speed(&seq, n, true, 0);
-        seq.push_back(s);
-        while seq.len() > SPEED_SERIES_LEN {
-            seq.pop_front();
-        }
-    }
-    assert_eq!(seq.len(), SPEED_SERIES_LEN);
-    // 初始 0..16，push 4 次后最旧的 0、1、2、3 被淘汰。
-    assert_eq!(seq.front(), Some(&4.0), "最旧的 4 个已淘汰");
-    assert!(*seq.back().unwrap() > 0.0, "最新值在尾");
-}
-
-#[test]
-fn rate_reads_series_newest_only() {
-    // 速度序列只取最新值：用一个最简 ChanRec（连接占位由 helper 造）。
-    let mut rec = ChanRec {
+fn rate_is_steady_state_measured() {
+    const MB: u64 = 1 << 20;
+    let rec = |steady_end_at: Option<Instant>, steady_written: u64| ChanRec {
         id: 0,
         src: 0,
         label: String::new(),
@@ -92,7 +39,8 @@ fn rate_reads_series_newest_only() {
         url: String::new(),
         dial_host: String::new(),
         ttfb_ms: Some(1),
-        speeds: VecDeque::from(vec![100.0, 250.0, 500.0]),
+        steady_end_at,
+        steady_written,
         given_at: None,
         written: 0,
         ever_out: true,
@@ -102,9 +50,25 @@ fn rate_reads_series_newest_only() {
         reconnects: 0,
         span_t0: Instant::now(),
     };
-    assert_eq!(rec.rate(), 500.0, "只取最新值，不取均值/窗口");
-    rec.speeds.clear();
-    assert_eq!(rec.rate(), 0.0, "无样本不参与派发");
+    // 稳态 2 秒产出 1MB → 0.5MB/s（纯实测：产出÷时长，无平滑系数）。
+    let r = rec(Some(Instant::now() - Duration::from_secs(2)), MB).rate();
+    assert!(
+        (r - 0.5 * MB as f64).abs() < 0.02 * MB as f64,
+        "稳态 2s 产 1MB 应约 0.5MB/s, 得 {r}"
+    );
+    // 停摆：产出不涨、时长在涨 → 速度诚实衰减（同产出拉长到 8 秒 → 0.125MB/s）。
+    let stalled = rec(Some(Instant::now() - Duration::from_secs(8)), MB).rate();
+    assert!(
+        (stalled - 0.125 * MB as f64).abs() < 0.01 * MB as f64,
+        "停摆后速度应诚实衰减, 得 {stalled}"
+    );
+    // 窗口未开（无首字节 / 还在爬坡）→ 0，不参与派发候选（不用假速度）。
+    assert_eq!(rec(None, MB).rate(), 0.0, "无首字节无稳态窗口");
+    assert_eq!(
+        rec(Some(Instant::now() + Duration::from_secs(1)), 0).rate(),
+        0.0,
+        "爬坡期内速度为 0"
+    );
 }
 
 // ---- 端到端：账本游标 == 分片文件长度，release 重派不重叠不遗漏 ------------------------------

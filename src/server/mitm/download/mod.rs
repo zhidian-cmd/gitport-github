@@ -13,7 +13,7 @@ pub(crate) mod schedule;
 use crate::pool::ledger::H2Upstream;
 use crate::server::upstream::{self};
 use crate::util::LogFn;
-use channel::{Factory, Registry, SPEED_SERIES_LEN, first_byte_ttfb, sample_speed, spawn_chan};
+use channel::{Factory, Registry, first_byte_ttfb, spawn_chan};
 use drive::{
     Wake, WakeFuture, fail_span, on_frame, pump_span, register_frame, retry_span, send_span,
 };
@@ -1039,52 +1039,58 @@ fn sample_one(
     let Some(arc) = reg.find(id) else { return false };
     let Some((_start, _end, cursor)) = ledger.holder_span(id) else { return false };
     let now = Instant::now();
-    // 单锁采全量：读旧值 → 定 TTFB/游标 → 就地算平滑速度（免克隆速度序列）。
-    let sampled = {
+    // 单锁采全量：定 TTFB → 开稳态窗口 → 稳态产出记账 → 连击计数。无平滑、无估计尾巴。
+    let new_streak = {
         let mut g = arc.lock().unwrap();
         let delta = cursor.saturating_sub(g.last_pos);
         let (t, first) = first_byte_ttfb(g.ttfb_ms, delta, g.given_at, now);
-        let ever = g.ever_out;
-        let streak = g.zero_streak;
-        let sampled = t.is_some().then(|| sample_speed(&g.speeds, delta, ever, streak));
         g.ttfb_ms = t;
         if first {
             g.ever_out = true;
+            // 稳态窗口起点 = 首字节 + 爬坡（源级实测）；爬坡期产出不计入稳态速度，
+            // 爬坡耗时由 ect 的 ramp_ms 项单独计。
+            g.steady_end_at =
+                Some(now + Duration::from_millis(reg.sources[g.src].ramp_ms));
         }
         g.last_pos = cursor;
-        sampled
+        if let Some(end_at) = g.steady_end_at {
+            if now >= end_at {
+                g.steady_written += delta;
+            }
+        }
+        let s = if g.ever_out && delta == 0 { g.zero_streak + 1 } else { 0 };
+        g.zero_streak = s;
+        s
     };
-    if let Some((smooth, new_streak)) = sampled {
-        let mut g = arc.lock().unwrap();
-        if g.speeds.len() == SPEED_SERIES_LEN {
-            g.speeds.pop_front();
-        }
-        g.speeds.push_back(smooth);
-        g.zero_streak = new_streak;
-        // 三击协议：零速第 1、2 拍只警告（网络打嗝不动作，中途回字节清零重计），
-        // 第 3 拍（连续 1.5s 零字节）冻结重派。
-        if new_streak == 1 || new_streak == 2 {
-            let label = g.label.clone();
-            drop(g);
-            (log)(&format!("[下载器] {label} 零速(第 {new_streak} 次)"));
-            return true; // 再观察一拍
-        }
-        if new_streak >= 3 {
-            // 零速三击：余量交回账本重派，文件句柄与在传数据一并弃。
-            // 连接归池子不动（连接健康），同源其他条目照用。
-            let tail = ledger.shrink(id, cursor);
+    // 三击协议：零速第 1、2 拍只警告（网络打嗝不动作，中途回字节清零重计），
+    // 第 3 拍（连续 1.5s 零字节）冻结重派。
+    if new_streak == 1 || new_streak == 2 {
+        let label = arc.lock().unwrap().label.clone();
+        (log)(&format!("[下载器] {label} 零速(第 {new_streak} 次)"));
+        return true; // 再观察一拍
+    }
+    if new_streak >= 3 {
+        // 零速三击：余量交回账本重派，文件句柄与在传数据一并弃。
+        // 连接归池子不动（连接健康），同源其他条目照用。
+        let tail = ledger.shrink(id, cursor);
+        {
+            let mut g = arc.lock().unwrap();
             g.file = None;
             g.body = None;
-            let label = g.label.clone();
-            drop(g);
-            ledger.complete_span(id);
-            (log)(&format!("[下载器] {label} 零速三击: 余量 {}B 交回重派", tail.len()));
-            if tail.len() > 0 {
-                let _ = ledger.insert_unowned(tail.start, tail.end);
-            }
-            crate::server::mitm::download::channel::retire_chan(reg, id);
-            return false; // 段已了结，不再续测
         }
+        ledger.complete_span(id);
+        let si = reg.find_src(id).map(|(si, _)| si);
+        crate::server::mitm::download::channel::retire_chan(reg, id);
+        // 冻结源退出派发候选：源级估速清零（retire 会落非零稳态均值，必须在其后）。
+        if let Some(si) = si {
+            reg.sources[si].last_rate = 0.0;
+        }
+        let label = arc.lock().unwrap().label.clone();
+        (log)(&format!("[下载器] {label} 零速三击: 余量 {}B 交回重派", tail.len()));
+        if tail.len() > 0 {
+            let _ = ledger.insert_unowned(tail.start, tail.end);
+        }
+        return false; // 段已了结，不再续测
     }
     true
 }

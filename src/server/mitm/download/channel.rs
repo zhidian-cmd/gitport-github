@@ -3,15 +3,11 @@
 //! 出错只弃这条流、不摘连接（同源其他流照用）。
 
 use crate::server::upstream::BoxBody;
-use std::collections::VecDeque;
 use std::fs::File;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// 速度序列长度（每 500ms 一个平滑值，超长淘汰最旧）。
-pub(crate) const SPEED_SERIES_LEN: usize = 16;
-
-/// 一条流的状态（主循环独占读写，无子任务）。段区间/游标不存这里——每帧向账本要边界、
+/// 一条流的状态（主流程独占读写，无子任务）。段区间/游标不存这里——每帧向账本要边界、
 /// 写多少进多少，切尾/扩容只改账本，无第二份可漂移状态。
 pub(crate) struct ChanRec {
     /// 全局 id（= 账本持有者 id），单调递增，删除后不复用。
@@ -30,8 +26,10 @@ pub(crate) struct ChanRec {
     pub(crate) dial_host: String,
     /// 首字节到达（相对被给出时刻，毫秒）。
     pub(crate) ttfb_ms: Option<u64>,
-    /// 每时刻平滑速度，最新在尾，外部一律取最新。
-    pub(crate) speeds: VecDeque<f64>,
+    /// 稳态窗口起点：首字节时刻 + 爬坡（源级实测值）。窗口内的产出才计入稳态速度。
+    pub(crate) steady_end_at: Option<Instant>,
+    /// 稳态窗口内累计产出（字节）。
+    pub(crate) steady_written: u64,
     /// 被给出时刻（TTFB 基准）。
     pub(crate) given_at: Option<Instant>,
     /// 累计写入（UI 用）。
@@ -51,9 +49,17 @@ pub(crate) struct ChanRec {
 }
 
 impl ChanRec {
-    /// 速度对外一律取序列最新值（无样本 = 0，不参与派发候选）。
+    /// 速度对外 = 稳态实测：爬坡结束后的累计产出 ÷ 稳态时长。
+    /// 窗口未开（还在爬坡）= 0，不参与派发候选；停摆时 written 不涨、时长在涨，
+    /// 速度诚实衰减归零——没有任何估计尾巴。
     pub(crate) fn rate(&self) -> f64 {
-        self.speeds.back().copied().unwrap_or(0.0)
+        let Some(end_at) = self.steady_end_at else { return 0.0 };
+        // 饱和式：窗口起点未到（还在爬坡）得零时长。
+        let elapsed = Instant::now().duration_since(end_at);
+        if elapsed.is_zero() {
+            return 0.0;
+        }
+        self.steady_written as f64 / elapsed.as_secs_f64()
     }
 }
 
@@ -153,7 +159,8 @@ pub(crate) fn spawn_chan(reg: &mut Registry, src: usize) -> u32 {
         url,
         dial_host,
         ttfb_ms: None,
-        speeds: VecDeque::new(),
+        steady_end_at: None,
+        steady_written: 0,
         given_at: None,
         written: 0,
         ever_out: false,
@@ -198,24 +205,6 @@ pub(crate) fn first_byte_ttfb(
         }
     }
     (ttfb_ms, false)
-}
-
-/// 速度采样（可单测）：平滑值 + 连续零速拍数（回字节即清零）。
-pub(crate) fn sample_speed(
-    speeds: &VecDeque<f64>,
-    delta: u64,
-    ever_out: bool,
-    zero_streak: u32,
-) -> (f64, u32) {
-    let inst = delta as f64 * 2.0;
-    let prev = speeds.back().copied().unwrap_or(0.0);
-    let smooth = prev * 0.6 + inst * 0.4;
-    let new_streak = if ever_out && delta == 0 {
-        zero_streak + 1
-    } else {
-        0
-    };
-    (smooth, new_streak)
 }
 
 #[cfg(test)]
