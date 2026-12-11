@@ -70,11 +70,17 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
         {
             Err(e) => verdict = format!("请求构造失败: {e}"),
             Ok(req) => {
-                let client = upstream::mirror_client(log);
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(8),
-                    client.request(req),
-                )
+                match tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                    let host = req
+                        .uri()
+                        .host()
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    let tls = crate::robot::hands::dial_host_h1(&host)
+                        .await
+                        .map_err(|e| format!("镜像拨号失败: {e}"))?;
+                    upstream::h1_send(crate::robot::hands::Dialed::Tls(tls), req).await
+                })
                 .await
                 {
                     Err(_) => verdict = "响应头预算超时".to_string(),

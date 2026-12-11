@@ -11,7 +11,7 @@ pub(crate) mod probe;
 pub(crate) mod schedule;
 
 use crate::pool::ledger::H2Upstream;
-use crate::server::upstream::{self, BROWSER_UA};
+use crate::server::upstream::{self};
 use crate::util::LogFn;
 use channel::{Factory, Registry, SPEED_SERIES_LEN, first_byte_ttfb, sample_speed, spawn_chan};
 use drive::{
@@ -164,40 +164,27 @@ fn resolve_location(base: &str, loc: &str) -> String {
     if loc.starts_with("http://") || loc.starts_with("https://") {
         return loc.to_string();
     }
-    if let Some(scheme_at) = base.find("://") {
-        let scheme = &base[..scheme_at];
-        let rest = &base[scheme_at + 3..];
-        let host_end = rest.find('/').unwrap_or(rest.len());
-        let authority = &rest[..host_end];
-        if loc.starts_with('/') {
-            return format!("{scheme}://{authority}{loc}");
-        }
-        let base_path = if host_end < rest.len() {
-            &rest[host_end..]
-        } else {
-            "/"
-        };
-        let dir = base_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        return format!("{scheme}://{authority}{dir}/{loc}");
+    let Ok(u) = http::Uri::try_from(base) else {
+        return loc.to_string();
+    };
+    let (Some(scheme), Some(authority)) = (u.scheme_str(), u.authority()) else {
+        return loc.to_string();
+    };
+    if loc.starts_with('/') {
+        return format!("{scheme}://{authority}{loc}");
     }
-    loc.to_string()
+    let dir = u.path().rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    format!("{scheme}://{authority}{dir}/{loc}")
 }
 
-/// 构造一个 GET+Range 请求（绝对 URI + UA + Range）。
-/// h2 客户端从 URI 取 :scheme/:authority/:path——直接用绝对 URL，不拆 origin-form。
-/// 下载器全部 Range 请求（续传/探测/首包胜出/0-0 探路）由此一处出。
+/// 下载器的 Range 惯例：to 为开区间端点；转含端后走统一构造器。
+/// 全部 Range 请求（续传/探测/首包胜出/0-0 探路）由此一处出。
 pub(crate) fn range_req(
     url: &str,
     from: u64,
     to: u64,
-) -> Result<hyper::Request<crate::server::upstream::BoxBody>, String> {
-    hyper::Request::builder()
-        .method(http::Method::GET)
-        .uri(url)
-        .header(http::header::USER_AGENT, BROWSER_UA)
-        .header(http::header::RANGE, format!("bytes={from}-{}", to.saturating_sub(1)))
-        .body(crate::server::upstream::empty_body())
-        .map_err(|e| e.to_string())
+) -> Result<hyper::Request<upstream::BoxBody>, String> {
+    upstream::get_range(url, from, to.saturating_sub(1), std::iter::empty())
 }
 
 /// 下载器与首包胜出共用来源清单+探路：镜像注册表（on/未标红）→ 直连跟跳
@@ -284,15 +271,15 @@ async fn resolve_final(url: &str, log: &LogFn) -> String {
     cur
 }
 
-/// 从 URL 取 host。
+/// 从 URL 取 host（authority 原样含端口；无 scheme 的裸串回退按 `/` 切首段）。
 fn host_of(url: &str) -> String {
-    url.split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or(url)
-        .to_string()
+    match http::Uri::try_from(url) {
+        Ok(u) => u
+            .authority()
+            .map(|a| a.as_str().to_string())
+            .unwrap_or_default(),
+        Err(_) => url.split('/').next().unwrap_or_default().to_string(),
+    }
 }
 
 /// 保存路径按文件夹处理：建好文件夹，拼上给的名字。

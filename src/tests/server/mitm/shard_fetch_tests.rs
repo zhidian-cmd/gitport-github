@@ -52,7 +52,7 @@ fn use_h1_list() {
 /// 上请求行且不补 Host，无 Host 会被 GitHub 边缘路由到默认后端回 4B "OK"）。
 #[test]
 fn h1_origin_form_rewrites_uri_and_host() {
-    use super::h1_origin_form;
+    use crate::server::upstream::h1_origin_form;
     use crate::server::upstream::empty_body;
     let build = |uri: &str| {
         hyper::Request::builder()

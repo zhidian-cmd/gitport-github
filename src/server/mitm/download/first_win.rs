@@ -76,7 +76,7 @@ fn has_token(url: &str) -> bool {
 const RANGE_END: u64 = 1_000_000_000;
 
 /// 从响应头读总长：206 看 Content-Range 的 `/总长`，200 看 Content-Length；都没有返回 0。
-fn total_of<B>(resp: &hyper::Response<B>) -> u64 {
+pub(super) fn total_of<B>(resp: &hyper::Response<B>) -> u64 {
     if let Some(cr) = resp
         .headers()
         .get(http::header::CONTENT_RANGE)

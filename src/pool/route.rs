@@ -79,7 +79,7 @@ impl RouteRow {
         let lower = key.to_ascii_lowercase();
         let (sub_only, bare) = match lower.strip_prefix("*.") {
             Some(rest) => (true, rest.to_string()),
-            None => (false, lower.clone()),
+            None => (false, lower),
         };
         if bare.is_empty() {
             return Err(format!("key {key:?} 缺域名"));
@@ -98,7 +98,6 @@ impl RouteRow {
         if !bare.contains('.') || bare.starts_with('.') {
             return Err(format!("key {key:?} 不像域名（至少一个点）"));
         }
-        let _ = lower;
         Ok(Self {
             rank: bare.len(),
             key: key.to_string(),
@@ -259,18 +258,13 @@ pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
     Some(out)
 }
 
-/// 按具体 IP 找节点。
-fn node_index_by_ip(topo: &Topology, ip: &str) -> Option<usize> {
-    topo.nodes.iter().position(|n| n.ip == ip)
-}
-
 /// 测速直写：latency 覆盖为实测毫秒（0 = 未测，排序垫底保表序）。
 pub fn set_latency(ip: &str, ms: u64) {
     let topo = match lock(&TABLE).as_ref() {
         Some(t) => t.clone(),
         None => return,
     };
-    let Some(i) = node_index_by_ip(&topo, ip) else {
+    let Some(i) = topo.nodes.iter().position(|n| n.ip == ip) else {
         return;
     };
     topo.nodes[i].latency.store(ms, Ordering::Relaxed);

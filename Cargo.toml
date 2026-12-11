@@ -27,12 +27,11 @@ rustls-pki-types = "1"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 h2 = "0.4"
 flate2 = "1"
 # br 解码（defuse 风控页窥探 / page_cache 门检）：纯 Rust 只解压，无 C 依赖链。
 brotli-decompressor = "4"
-tower-service = "0.3"
 tokio-util = "0.7"
 bytes = "1"
 futures-util = "0.3"

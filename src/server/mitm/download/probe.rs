@@ -3,7 +3,7 @@
 //! （起步通道克隆它零等待开流）。职责到 total+首片为止。
 
 use super::HEAD_BUDGET;
-use super::first_win::first_data_frame;
+use super::first_win::{first_data_frame, total_of};
 use crate::pool::ledger::H2Upstream;
 use crate::server::upstream::{self};
 use crate::util::LogFn;
@@ -21,16 +21,6 @@ pub struct ProbeOut {
     pub first_src: u32,
     pub ttfb_ms: u64,
     pub head: Vec<u8>,
-}
-
-/// 从 Content-Range 读总大小。
-fn content_total<B>(resp: &hyper::Response<B>) -> u64 {
-    resp.headers()
-        .get(http::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit('/').next())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0)
 }
 
 /// 给一个来源拿通道：统一走池子（表内竞速/串发，表外 memo+by-name）。
@@ -66,7 +56,7 @@ pub async fn first_head(
             if !(resp.status().is_success() || resp.status().is_redirection()) {
                 return;
             }
-            let total = content_total(&resp);
+            let total = total_of(&resp);
             if total == 0 {
                 return;
             }

@@ -54,7 +54,7 @@ pub fn cached_h2_in(ips: &[String]) -> Option<H2Upstream> {
         for c in h.iter() {
             let inflight = c.up.inflight.load(std::sync::atomic::Ordering::Relaxed);
             let cap = c.up.max_streams.max(1);
-            let score = channel_score(inflight, cap);
+            let score = (inflight as f64 + 1.0) / cap as f64; // 占用率最小者胜
             cands.push((score, inflight >= cap, c.up.clone()));
         }
     }
@@ -70,11 +70,6 @@ pub fn cached_h2_in(ips: &[String]) -> Option<H2Upstream> {
         .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
         .map_or(0, |(i, _)| i);
     Some(cands.remove(pick).2)
-}
-
-/// 通道打分（pick/channels_for 共用）：占用率最小者胜；调用方须已持 conn_pool 锁。
-fn channel_score(inflight: u32, cap: u32) -> f64 {
-    (inflight as f64 + 1.0) / cap as f64
 }
 
 /// 该 IP 池内现成通道（竞速全败兜底骑走）。

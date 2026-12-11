@@ -853,49 +853,48 @@ struct GitEntry {
     raw: String,
 }
 
-/// 值反转义：\\ \" \n \t \b 之外一律拒绝（同 git）。
-fn git_unescape(s: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('b') => out.push('\u{8}'),
-            Some(other) => return Err(format!("非法转义 \\{other}")),
-            None => return Err("转义符后无字符".into()),
-        }
-    }
-    Ok(out)
-}
-
-/// 引号段逐字符读取：读到未转义的 `"` 为止，内嵌转义就地解码。
-/// 全值表含 \n \t \b（sub=false）；段头子节只认 \\ 与 \"（sub=true）。返回 (内容, 引号后余文)。
-fn read_quoted<'a>(s: &'a str, sub: bool, what: &str, body: &str) -> Result<(String, &'a str), String> {
+/// 转义解码核心：对 Chars 流就地解 \\ \" \n \t \b（sub=true 只认 \\ \"，同 git 段头子节）。
+/// terminator=Some(c) 时遇未转义 c 即收束（引号段的 `"`）；None 一路解到流尾（裸值）。
+/// ctx 进错误文案（引号段带定位，裸值为空）。返回 (内容, 是否以终止符收束)。
+fn unescape_into(
+    it: &mut std::str::Chars<'_>,
+    sub: bool,
+    terminator: Option<char>,
+    ctx: &str,
+) -> Result<(String, bool), String> {
     let mut out = String::new();
-    let mut it = s.chars();
     loop {
         match it.next() {
-            Some('"') => return Ok((out, it.as_str())),
+            None => return Ok((out, false)),
+            Some(c) if Some(c) == terminator => return Ok((out, true)),
             Some('\\') => match it.next() {
                 Some('\\') => out.push('\\'),
                 Some('"') => out.push('"'),
                 Some('n') if !sub => out.push('\n'),
                 Some('t') if !sub => out.push('\t'),
                 Some('b') if !sub => out.push('\u{8}'),
-                Some(other) => return Err(format!("{what}非法转义 \\{other} {body:?}")),
-                None => return Err(format!("{what}未闭合 {body:?}")),
+                Some(other) => return Err(format!("非法转义 \\{other}{ctx}")),
+                None => return Err(format!("转义符后无字符{ctx}")),
             },
             Some(c) => out.push(c),
-            None => return Err(format!("{what}未闭合 {body:?}")),
         }
     }
+}
+
+/// 值反转义：\\ \" \n \t \b 之外一律拒绝（同 git）。
+fn git_unescape(s: &str) -> Result<String, String> {
+    Ok(unescape_into(&mut s.chars(), false, None, "")?.0)
+}
+
+/// 引号段逐字符读取：读到未转义的 `"` 为止，内嵌转义就地解码。
+/// 全值表含 \n \t \b（sub=false）；段头子节只认 \\ 与 \"（sub=true）。返回 (内容, 引号后余文)。
+fn read_quoted<'a>(s: &'a str, sub: bool, what: &str, body: &str) -> Result<(String, &'a str), String> {
+    let mut it = s.chars();
+    let (out, closed) = unescape_into(&mut it, sub, Some('"'), &format!("[{what}] {body:?}"))?;
+    if !closed {
+        return Err(format!("{what}未闭合 {body:?}"));
+    }
+    Ok((out, it.as_str()))
 }
 
 /// 值转义：对 \ " 换行 制表 退格转义，其余原样。

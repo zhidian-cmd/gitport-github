@@ -1,5 +1,6 @@
 use super::*;
 use crate::server::upstream::full_body;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 
 /// gzip;q=0 是明确拒绝。
 #[test]

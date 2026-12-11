@@ -239,8 +239,8 @@ pub async fn serial_dial_skip(
 
 /// 内容域 TCP 竞速（仅 MITM 关隧道用）：并发拨 TCP，首个通的开管；不认领、不错峰、不建池；会话域不进。
 pub async fn tcp_race_connect(host: &str) -> Result<(Dialed, String), String> {
-    use hands::{dial_candidates, dial_one};
-    let cands = dial_candidates(host);
+    use hands::dial_one;
+    let cands = route::dial_targets(host).unwrap_or_default();
     if cands.is_empty() {
         return Err(format!("{host} 没有可用候选 IP, 走兜底"));
     }
@@ -375,7 +375,7 @@ const RACE_WINDOW_SECS: u64 = 8;
 
 /// 内容域竞速：全部候选 IP 一 IP 一腿原地并发，首胜即收，其余当场斩杀。
 async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    let cands = hands::dial_candidates(host);
+    let cands = route::dial_targets(host).unwrap_or_default();
     if cands.len() < 2 {
         // 候选不足两条：退回单腿串发。
         return h2_dial(host, log).await;
@@ -385,9 +385,8 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
         cands.len()
     ));
     // 认领上移父级：认上的 IP 才出生，任务内不碰认领，中止任务不漏释放。
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<RaceLeg, String>>(cands.len());
     let mut started: Vec<String> = Vec::new();
-    let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut pending: Vec<tokio::task::JoinHandle<Result<RaceLeg, String>>> = Vec::new();
     for node in cands {
         if !hands::claim_dial(&node.ip) {
             continue; // 同 IP 别的腿在拨，本腿不出场。
@@ -395,62 +394,64 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
         started.push(node.ip.clone());
         let host2 = host.to_string();
         let log2 = log.clone();
-        let tx2 = tx.clone();
-        handles.push(tokio::spawn(async move {
+        pending.push(tokio::spawn(async move {
             let t0 = Instant::now();
-            let conn = match hands::dial_one(&node.ip, true).await {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx2.send(Err(format!("{} 拨号失败({e})", node.ip))).await;
-                    return;
-                }
-            };
+            let conn = hands::dial_one(&node.ip, true)
+                .await
+                .map_err(|e| format!("{} 拨号失败({e})", node.ip))?;
             let dial_ms = t0.elapsed().as_millis() as u64;
-            let up = match h2_from_dialed(&host2, conn, &node.ip, &log2).await {
-                Ok(u) => u,
-                Err(e) => {
-                    let _ = tx2.send(Err(format!("{} h2 失败({e})", node.ip))).await;
-                    return;
-                }
-            };
-            let _ = tx2
-                .send(Ok(RaceLeg {
-                    ip: node.ip.clone(),
-                    dial_ms,
-                    up,
-                }))
-                .await;
+            let up = h2_from_dialed(&host2, conn, &node.ip, &log2)
+                .await
+                .map_err(|e| format!("{} h2 失败({e})", node.ip))?;
+            Ok(RaceLeg {
+                ip: node.ip.clone(),
+                dial_ms,
+                up,
+            })
         }));
     }
-    drop(tx);
-    // 首胜即收：首个成功腿当场交付，不等排名陪跑。
+    // 首胜即收：首个成功腿当场交付，不等排名陪跑；全灭/窗到点收摊。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(RACE_WINDOW_SECS);
     let mut winner: Option<RaceLeg> = None;
     let mut last: Option<String> = None;
     let mut attempted = 0usize;
-    while winner.is_none() {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(Ok(leg))) => winner = Some(leg),
-            Ok(Some(Err(e))) => {
-                attempted += 1;
-                last = Some(e);
+    loop {
+        if winner.is_some() || pending.is_empty() {
+            break;
+        }
+        let fut = futures_util::future::select_all(std::mem::take(&mut pending));
+        match tokio::time::timeout_at(deadline, fut).await {
+            Ok((res, _, rest)) => {
+                pending = rest;
+                match res {
+                    Ok(Ok(leg)) => winner = Some(leg),
+                    Ok(Err(e)) => {
+                        attempted += 1;
+                        last = Some(e);
+                    }
+                    Err(_) => {} // 腿任务 panic：同败者，不计入 attempted
+                }
             }
-            Ok(None) => break, // 全部腿报完（全灭或无人参赛）
-            Err(_) => break,   // 窗到点
+            Err(_) => {
+                // 窗到点：select_all 随 future 丢弃 = 腿脱离托管（在途拨号照常走完，
+                // 成品不入池，闲置 20s 由通道驱动焚毁）。竞速窗 8s > 腿最坏 7.5s，
+                // 此路径近乎不可达。
+                break;
+            }
         }
     }
-    // 斩杀在途任务：输家死在握手半途，通道压根不生成；认领父级统一释放。
-    for h in &handles {
+    // 斩杀在途腿：输家死在握手半途，通道压根不生成；认领父级统一释放。
+    for h in &pending {
         h.abort();
     }
-    // 迟到腿后台收尸：斩令前一刻送达的成品腿当场关闭，绝不入池。
-    tokio::spawn(async move {
-        while let Some(r) = rx.recv().await {
-            if let Ok(leg) = r {
+    // 迟到腿收尸：斩令前已完成未认领的成品腿当场关闭，绝不入池。
+    for h in pending {
+        if h.is_finished() {
+            if let Ok(Ok(leg)) = h.await {
                 leg.up.close.notify_one();
             }
         }
-    });
+    }
     for ip in &started {
         hands::release_dial(ip);
     }

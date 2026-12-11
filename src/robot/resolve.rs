@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
-use super::hands::{client_ssl, io_err, tls_handshake};
+use super::hands::{client_ssl, tls_handshake};
 
 // ---- 入口 ----
 
@@ -63,12 +63,12 @@ pub(crate) async fn system(host: &str, port: u16) -> std::io::Result<Vec<SocketA
     let lookup =
         tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host(&addr)).await;
     match lookup {
-        Err(_) => Err(io_err(format!("系统 DNS 解析超时: {host}"))),
-        Ok(Err(e)) => Err(io_err(format!("系统 DNS 解析失败: {host}: {e}"))),
+        Err(_) => Err(std::io::Error::other(format!("系统 DNS 解析超时: {host}"))),
+        Ok(Err(e)) => Err(std::io::Error::other(format!("系统 DNS 解析失败: {host}: {e}"))),
         Ok(Ok(it)) => {
             let addrs: Vec<SocketAddr> = it.filter(|a| !bogon_addr(a.ip())).collect();
             if addrs.is_empty() {
-                Err(io_err(format!("{host} 解析到内网/保留地址, 拒拨")))
+                Err(std::io::Error::other(format!("{host} 解析到内网/保留地址, 拒拨")))
             } else {
                 Ok(addrs)
             }
@@ -250,14 +250,10 @@ fn parse_doh_json(body: &str) -> Result<Vec<IpAddr>, String> {
 /// 多源合并：bogon 过滤 + 按 IP 去重（顺序=来源先后）。
 fn merge_addrs(sources: Vec<Vec<IpAddr>>) -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = Vec::new();
-    for src in sources {
-        for ip in src {
-            if bogon_addr(ip) || out.contains(&ip) {
-                continue;
-            }
-            out.push(ip);
-        }
-    }
+    sources
+        .into_iter()
+        .flatten()
+        .for_each(|ip| if !bogon_addr(ip) && !out.contains(&ip) { out.push(ip) });
     out
 }
 
