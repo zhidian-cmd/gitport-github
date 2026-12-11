@@ -165,8 +165,10 @@ pub async fn serial_dial_skip(
         if proto == DialProto::H1 && p.ech.is_some() {
             continue;
         }
-        // TLS 拨号走全局认领（同 IP 至多一条腿）；TCP 隧道腿不认领。
-        if tls_handshake && !claim_dial(&p.ip) {
+        // 认领只服务 h2 池去重（另一 host 正拨的 IP，等它建好从池里拿现成，不重复拨）；
+        // h1 一段一条连接不进池，同 IP 多条是设计意图，不读认领表。TCP 隧道腿也不认领。
+        let claim = tls_handshake && proto == DialProto::H2;
+        if claim && !claim_dial(&p.ip) {
             continue;
         }
         tried += 1;
@@ -177,7 +179,7 @@ pub async fn serial_dial_skip(
             (DialProto::H2, true, Some(ech_name)) => dial_one_ech(&p.ip, host, ech_name).await,
             _ => dial_one(&p.ip, tls_handshake).await,
         };
-        if tls_handshake {
+        if claim {
             release_dial(&p.ip);
         }
         let dt = t0.elapsed();

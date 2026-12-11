@@ -513,6 +513,40 @@ async fn h1_dial_never_touches_pool() {
     crate::robot::hands::set_dial_port(0); // 复位，别影响别的测试
 }
 
+/// h1 不读认领表：IP 被认领也照常真拨（哨兵 ERR_ALL_CLAIMED 只服务 h2 池去重，
+/// h1 没有池可重查，等了也没有现成的可拿）。
+#[tokio::test]
+async fn h1_dial_ignores_dial_claims() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    crate::robot::hands::set_dial_port(9); // discard 端口，本机连接必拒
+    let dir = tmpdir();
+    std::fs::write(
+        dir.join("routes.json"),
+        r#"{
+  "ips": [{"ip": "127.0.0.1", "hosts": ["github.com"]}],
+  "routes": [{"key": "github.com", "kind": "session"}]
+}"#,
+    )
+    .unwrap();
+    serial_load(&dir, Vec::new(), None);
+
+    assert!(crate::robot::hands::claim_dial("127.0.0.1"), "先占住唯一候选");
+    let r = crate::robot::serial_dial_skip(
+        crate::robot::DialSkip {
+            host: "github.com",
+            tls_handshake: true,
+            proto: crate::robot::DialProto::H1,
+        },
+        None,
+    )
+    .await;
+    crate::robot::hands::release_dial("127.0.0.1"); // 清理，别漏给别的测试
+    let e = r.err().expect("死端口必败");
+    assert!(!e.contains("认领"), "h1 不读认领表，不许拿到哨兵: {e}");
+    assert!(e.contains("全灭"), "应是真拨号错误: {e}");
+    crate::robot::hands::set_dial_port(0); // 复位，别影响别的测试
+}
+
 /// 种子表为二部图格式，新装直接可用。
 #[test]
 fn seeds_are_new_routes_format() {
