@@ -363,12 +363,36 @@ async fn pull_range_h2(
 
 /* ---------- h1 专路（use_h1 名单域）：一段一条连接，用完即弃不进池 ---------- */
 
+/// hyper h1 把 URI 原样上请求行且不自动补 Host：绝对-form 无 Host 会被 GitHub 边缘
+/// 路由到默认后端（实测回 4B "OK"）。发送前改 origin-form + 显式补 Host。
+fn h1_origin_form(mut req: hyper::Request<BoxBody>) -> Result<hyper::Request<BoxBody>, String> {
+    let host = req
+        .uri()
+        .host()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("h1 请求缺 authority: {}", req.uri()))?
+        .to_string();
+    let origin = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    *req.uri_mut() = origin
+        .parse()
+        .map_err(|e| format!("origin-form 改写失败({origin}): {e}"))?;
+    let value = hyper::header::HeaderValue::from_str(&host)
+        .map_err(|e| format!("host 头构造失败({host}): {e}"))?;
+    req.headers_mut().insert("host", value);
+    Ok(req)
+}
+
 /// h1 发送栈：一条连接一个请求。连接随响应体用完即弃，本函数返回后发送端即弃，
 /// 连接任务读完体自灭。
 async fn h1_send(
     dialed: Dialed,
     req: hyper::Request<BoxBody>,
 ) -> Result<hyper::Response<BoxBody>, String> {
+    let req = h1_origin_form(req)?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(dialed))
         .await
         .map_err(|e| format!("h1 握手失败: {e}"))?;

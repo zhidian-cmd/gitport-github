@@ -47,3 +47,35 @@ fn use_h1_list() {
     assert!(!use_h1("camo.githubusercontent.com"));
     assert!(!use_h1("viewscreen.githubusercontent.com.evil.example"));
 }
+
+/// h1 上线请求改写钉子：绝对 URI → origin-form + 显式 Host（hyper h1 把 URI 原样
+/// 上请求行且不补 Host，无 Host 会被 GitHub 边缘路由到默认后端回 4B "OK"）。
+#[test]
+fn h1_origin_form_rewrites_uri_and_host() {
+    use super::h1_origin_form;
+    use crate::server::upstream::empty_body;
+    let build = |uri: &str| {
+        hyper::Request::builder()
+            .uri(uri)
+            .header("accept", "*/*")
+            .body(empty_body())
+            .unwrap()
+    };
+    let req = h1_origin_form(build(
+        "https://viewscreen.githubusercontent.com/markdown/mermaid?docs_host=https%3A%2F%2Fdocs.github.com&color_mode=light",
+    ))
+    .unwrap();
+    assert_eq!(
+        req.uri(),
+        "/markdown/mermaid?docs_host=https%3A%2F%2Fdocs.github.com&color_mode=light",
+        "请求行必须 origin-form"
+    );
+    assert_eq!(
+        req.headers().get("host").unwrap(),
+        "viewscreen.githubusercontent.com",
+        "必须显式带 Host 头"
+    );
+    assert_eq!(req.headers().get("accept").unwrap(), "*/*", "原头不丢");
+    // 缺 authority 的请求 fail-fast（构造 bug 不许静默上线）。
+    assert!(h1_origin_form(build("/no/authority")).is_err());
+}
