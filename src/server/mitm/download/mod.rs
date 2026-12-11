@@ -1037,7 +1037,15 @@ fn sample_one(
     log: &LogFn,
 ) -> bool {
     let Some(arc) = reg.find(id) else { return false };
-    let Some((_start, _end, cursor)) = ledger.holder_span(id) else { return false };
+    let Some((_start, end, cursor)) = ledger.holder_span(id) else { return false };
+    // 已传完：切尾把 end 降到游标之内后，收尾要等下一帧才触发，慢镜像的下一帧可能几秒后才来——
+    // 期间零产出会被三击冤杀（余量 0B 冻结），再被冻结清零放逐出派发候选。
+    // 游标到段尾即磁盘真相齐全，按正常完工结案（源级估速按真实速度结算）。
+    if cursor >= end {
+        ledger.complete_span(id);
+        crate::server::mitm::download::channel::retire_chan(reg, id);
+        return false;
+    }
     // 单锁采全量：游标差 → 连击计数。速度不在这里算（rate() 直接读账本真值 written）。
     let new_streak = {
         let mut g = arc.lock().unwrap();
