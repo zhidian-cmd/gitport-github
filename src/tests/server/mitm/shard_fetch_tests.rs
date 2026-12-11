@@ -37,3 +37,13 @@ fn takes_routing() {
     assert!(!takes("api.github.com", "/repos/x/y"));
     assert!(!takes("github.com", "/search?q=.png")); // query 里的扩展名不算
 }
+
+/// h1 专路名单钉子：viewscreen 精确命中，其余域（含伪装后缀）不命中、仍走 h2 池。
+#[test]
+fn use_h1_list() {
+    use super::use_h1;
+    assert!(use_h1("viewscreen.githubusercontent.com"));
+    assert!(!use_h1("github.githubassets.com"));
+    assert!(!use_h1("camo.githubusercontent.com"));
+    assert!(!use_h1("viewscreen.githubusercontent.com.evil.example"));
+}

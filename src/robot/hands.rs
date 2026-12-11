@@ -142,6 +142,19 @@ pub(crate) fn client_ssl() -> std::io::Result<Ssl> {
     Ssl::new(default_ssl_context()?).map_err(|e| io_err(format!("Ssl 初始化失败: {e}")))
 }
 
+/// 同上，但 ALPN 按传入协议串覆盖上下文默认（h2 优先那串）；wire 格式 = 每协议前缀长度字节。
+pub(crate) fn client_ssl_alpn(protocols: &[&[u8]]) -> std::io::Result<Ssl> {
+    let mut wire = Vec::with_capacity(protocols.iter().map(|p| p.len() + 1).sum::<usize>());
+    for p in protocols {
+        wire.push(p.len() as u8);
+        wire.extend_from_slice(p);
+    }
+    let mut ssl = client_ssl()?;
+    ssl.set_alpn_protos(&wire)
+        .map_err(|e| io_err(format!("ALPN 配置失败: {e}")))?;
+    Ok(ssl)
+}
+
 /// 限时 TLS 握手共用尾：label 进错误文案以区分镜像腿/池腿。
 pub(crate) async fn tls_handshake(
     ssl: Ssl,
@@ -235,6 +248,26 @@ async fn dial_one_inner(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed
 pub async fn dial_one(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     dial_one_inner(ip, tls_handshake).await
+}
+
+/// 拨一条纯 h1：TCP → TLS，ALPN 只报 http/1.1；协商结果必须 http/1.1，否则 fail-fast。
+/// h1 分片专路用：连接不进池，调用方用完即弃。
+pub async fn dial_one_h1(ip: &str) -> std::io::Result<Dialed> {
+    let _permit = gate_acquire().await;
+    let tcp = tcp_connect(ip).await?;
+    let ssl = client_ssl_alpn(&[b"http/1.1"])?;
+    let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?;
+    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
+    if proto != b"http/1.1" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!(
+                "上游未协商出 http/1.1(得到 {:?})",
+                String::from_utf8_lossy(proto)
+            ),
+        ));
+    }
+    Ok(Dialed::Tls(tls))
 }
 
 /// 拨一条带真 SNI 的 TLS（表外镜像域名专用：SNI=host，证书仍不校验）。

@@ -88,10 +88,18 @@ fn dial_order(circle: &[route::NodeIp], start_ip: Option<&str>) -> Vec<usize> {
     order
 }
 
-/// 串发请求描述：拨哪个 host、怎么拨。
+/// 拨号协议：H2 进池复用（默认）；H1 一连接一请求，用完即弃不进池。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DialProto {
+    H2,
+    H1,
+}
+
+/// 串发请求描述：拨哪个 host、怎么拨、什么协议。
 pub struct DialSkip<'a> {
     pub host: &'a str,
     pub tls_handshake: bool,
+    pub proto: DialProto,
 }
 
 /// 串发日志限速：每 host 每 60s 最多 12 行。
@@ -130,10 +138,11 @@ pub async fn serial_dial_skip(
     log: Option<&LogFn>,
 ) -> Result<(Dialed, String), String> {
     use hands::{claim_dial, cursor_advance, cursor_commit, cursor_for, dial_one,
-        dial_one_ech, release_dial};
+        dial_one_ech, dial_one_h1, release_dial};
     let DialSkip {
         host,
         tls_handshake,
+        proto,
     } = req;
     let Some(row) = route::route_for(host) else {
         return Err(format!("域名不在路由表({host})"));
@@ -152,6 +161,10 @@ pub async fn serial_dial_skip(
     let mut tried = 0usize;
     for (oi, &ci) in order.iter().enumerate() {
         let p = &circle[ci];
+        // H1 腿不吃 ech 候选（dial_one_ech 的 ALPN 写死 h2 优先）；现表 h1 域无 ech 行，防漂移。
+        if proto == DialProto::H1 && p.ech.is_some() {
+            continue;
+        }
         // TLS 拨号走全局认领（同 IP 至多一条腿）；TCP 隧道腿不认领。
         if tls_handshake && !claim_dial(&p.ip) {
             continue;
@@ -159,8 +172,9 @@ pub async fn serial_dial_skip(
         tried += 1;
         let t0 = Instant::now();
         // ech 行走双信封拨号（真名锁内层）；TLS 腿才可能触发——纯 TCP 隧道腿照旧。
-        let result = match (&p.ech, tls_handshake) {
-            (Some(ech_name), true) => dial_one_ech(&p.ip, host, ech_name).await,
+        let result = match (proto, tls_handshake, &p.ech) {
+            (DialProto::H1, true, _) => dial_one_h1(&p.ip).await,
+            (DialProto::H2, true, Some(ech_name)) => dial_one_ech(&p.ip, host, ech_name).await,
             _ => dial_one(&p.ip, tls_handshake).await,
         };
         if tls_handshake {
@@ -320,6 +334,7 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, Strin
         DialSkip {
             host,
             tls_handshake: true,
+            proto: DialProto::H2,
         },
         Some(log),
     )

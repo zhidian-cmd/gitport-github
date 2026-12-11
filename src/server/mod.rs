@@ -448,6 +448,7 @@ pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String),
                 crate::robot::DialSkip {
                     host,
                     tls_handshake: false,
+                    proto: crate::robot::DialProto::H2,
                 },
                 None,
             )
