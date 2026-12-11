@@ -26,10 +26,6 @@ pub(crate) struct ChanRec {
     pub(crate) dial_host: String,
     /// 首字节到达（相对被给出时刻，毫秒）。
     pub(crate) ttfb_ms: Option<u64>,
-    /// 稳态窗口起点 = 首字节时刻。启动/爬坡全在首字节之前（即 ttfb_ms），之后全是稳态。
-    pub(crate) steady_end_at: Option<Instant>,
-    /// 稳态窗口内累计产出（字节）。
-    pub(crate) steady_written: u64,
     /// 被给出时刻（TTFB 基准）。
     pub(crate) given_at: Option<Instant>,
     /// 累计写入（UI 用）。
@@ -53,27 +49,35 @@ pub(crate) struct ChanRec {
 const MIN_STEADY_WINDOW: Duration = Duration::from_millis(500);
 
 impl ChanRec {
-    /// 速度对外 = 稳态实测：首字节后的累计产出 ÷ 稳态时长。
-    /// 无首字节或窗口未满一拍 = 0，不参与派发候选；停摆时 written 不涨、时长在涨，
-    /// 速度诚实衰减归零——没有任何估计尾巴。
+    /// 距首字节的时长。首字节时刻 = given_at + ttfb_ms（on_frame 收首帧即记，逐帧真值）；
+    /// 无首字节 = 0。
+    fn since_first_byte(&self) -> Duration {
+        match (self.given_at, self.ttfb_ms) {
+            (Some(given), Some(t)) => Instant::now().duration_since(given + Duration::from_millis(t)),
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// 速度对外 = 稳态实测：首字节后的累计产出 ÷ 距首字节时长。
+    /// 产出取账本真值 written（逐帧维护），不依赖采样拍——流在两拍之间传完、
+    /// 快镜像一拍内传完，都记得上。无首字节或窗口未满一拍 = 0，不参与派发候选；
+    /// 停摆时 written 不涨、时长在涨，速度诚实衰减归零——没有任何估计尾巴。
     pub(crate) fn rate(&self) -> f64 {
-        let Some(t0) = self.steady_end_at else { return 0.0 };
-        let elapsed = Instant::now().duration_since(t0); // 饱和式：未到起点得零
+        let elapsed = self.since_first_byte();
         if elapsed < MIN_STEADY_WINDOW {
             return 0.0;
         }
-        self.steady_written as f64 / elapsed.as_secs_f64()
+        self.written as f64 / elapsed.as_secs_f64()
     }
 
     /// 全生命周期稳态均值（完工结算用）：不受"未满一拍"限制——
     /// 快镜像一拍内传完整段，也要把真实速度留给源级估速供后续派发。
     pub(crate) fn lifetime_rate(&self) -> f64 {
-        let Some(t0) = self.steady_end_at else { return 0.0 };
-        let elapsed = Instant::now().duration_since(t0).as_secs_f64();
-        if elapsed <= 0.0 {
+        let secs = self.since_first_byte().as_secs_f64();
+        if secs <= 0.0 {
             return 0.0;
         }
-        self.steady_written as f64 / elapsed
+        self.written as f64 / secs
     }
 }
 
@@ -173,8 +177,6 @@ pub(crate) fn spawn_chan(reg: &mut Registry, src: usize) -> u32 {
         url,
         dial_host,
         ttfb_ms: None,
-        steady_end_at: None,
-        steady_written: 0,
         given_at: None,
         written: 0,
         ever_out: false,
@@ -205,21 +207,6 @@ pub(crate) fn retire_chan(reg: &mut Registry, id: u32) {
         }
     }
     reg.kill(id);
-}
-
-/// 首字节判定（可单测）。
-pub(crate) fn first_byte_ttfb(
-    ttfb_ms: Option<u64>,
-    delta: u64,
-    given: Option<Instant>,
-    now: Instant,
-) -> (Option<u64>, bool) {
-    if ttfb_ms.is_none() && delta > 0 {
-        if let Some(g) = given {
-            return (Some(now.saturating_duration_since(g).as_millis() as u64), true);
-        }
-    }
-    (ttfb_ms, false)
 }
 
 #[cfg(test)]

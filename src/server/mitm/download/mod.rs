@@ -13,7 +13,7 @@ pub(crate) mod schedule;
 use crate::pool::ledger::H2Upstream;
 use crate::server::upstream::{self};
 use crate::util::LogFn;
-use channel::{Factory, Registry, first_byte_ttfb, spawn_chan};
+use channel::{Factory, Registry, spawn_chan};
 use drive::{
     Wake, WakeFuture, fail_span, on_frame, pump_span, register_frame, retry_span, send_span,
 };
@@ -1038,25 +1038,11 @@ fn sample_one(
 ) -> bool {
     let Some(arc) = reg.find(id) else { return false };
     let Some((_start, _end, cursor)) = ledger.holder_span(id) else { return false };
-    let now = Instant::now();
-    // 单锁采全量：定 TTFB → 开稳态窗口 → 稳态产出记账 → 连击计数。无平滑、无估计尾巴。
+    // 单锁采全量：游标差 → 连击计数。速度不在这里算（rate() 直接读账本真值 written）。
     let new_streak = {
         let mut g = arc.lock().unwrap();
         let delta = cursor.saturating_sub(g.last_pos);
-        let (t, first) = first_byte_ttfb(g.ttfb_ms, delta, g.given_at, now);
-        g.ttfb_ms = t;
-        if first {
-            g.ever_out = true;
-            // 稳态窗口从首字节起算：启动/爬坡全在首字节之前（ttfb_ms，即 ect 的 ramp 项），
-            // 首字节之后全是稳态。
-            g.steady_end_at = Some(now);
-        }
         g.last_pos = cursor;
-        if let Some(end_at) = g.steady_end_at {
-            if now >= end_at {
-                g.steady_written += delta;
-            }
-        }
         let s = if g.ever_out && delta == 0 { g.zero_streak + 1 } else { 0 };
         g.zero_streak = s;
         s
