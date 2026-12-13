@@ -3,8 +3,9 @@ use super::super::upstream::{empty_body, full_body, BoxBody, REQUEST_BUDGET};
 use super::super::upstream::{stream_on, ERR_BUDGET_TIMEOUT};
 use super::{
     gh_defuse, mitm_unavailable, plain_502, page_cache, path_of, quiet, redirect_memo, shard_fetch,
-    store, UpstreamInfo,
+    UpstreamInfo,
 };
+use super::page_cache::store;
 use crate::pool;
 use crate::util::LogFn;
 use bytes::Bytes;

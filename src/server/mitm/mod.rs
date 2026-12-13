@@ -20,7 +20,6 @@ pub(crate) mod download;
 mod entry;
 mod mirror_discover;
  mod page_cache;
-mod store;
  mod switchboard;
 pub(crate) mod quiet;
 mod redirect_memo;

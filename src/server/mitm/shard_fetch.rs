@@ -3,8 +3,8 @@
 //! 每段一条 h1 连接用完即弃不进池，其余域 Leg::H2 骑池通道。
 //! 做法：128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并不落盘；重试一次仍败回 502。
 use super::download::cache::check_sequential;
+use super::page_cache::store;
 use super::plain_502;
-use super::store;
 use crate::robot::{serial_dial_skip, DialProto, DialSkip};
 use crate::server::upstream::{self, BoxBody, Incoming};
 use crate::util::LogFn;
