@@ -126,13 +126,13 @@ pub(super) async fn dispatch(
         }
         // 下载器忙/未配目录：继续走下面的直连，浏览器照常下载。
     }
-    // 分片：GET 且无 Range 且（资产三域 / 媒体后缀）→ 分片拉取器。
+    // 分片：GET 且无 Range 且（资产三域 / 媒体后缀）→ 分片拉取器（githubassets 命中库存记 store）。
     if req.method() == Method::GET
         && !req.headers().contains_key("range")
         && takes(host, path)
     {
-        let resp = shard_fetch::serve(log, req, host).await;
-        return Ok((resp, "shard"));
+        let (resp, route) = shard_fetch::serve(log, req, host).await;
+        return Ok((resp, route));
     }
     let mut resp = match get_direct(log, out_body, host, info, replay).await {
         Ok(r) => r,

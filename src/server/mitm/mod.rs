@@ -15,11 +15,12 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
  mod defuse;
-mod shard_fetch;
+ mod shard_fetch;
 pub(crate) mod download;
 mod entry;
 mod mirror_discover;
  mod page_cache;
+mod store;
  mod switchboard;
 pub(crate) mod quiet;
 mod redirect_memo;

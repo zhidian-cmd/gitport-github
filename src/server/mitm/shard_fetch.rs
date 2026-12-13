@@ -4,6 +4,7 @@
 //! 做法：128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并不落盘；重试一次仍败回 502。
 use super::download::cache::check_sequential;
 use super::plain_502;
+use super::store;
 use crate::robot::{serial_dial_skip, DialProto, DialSkip};
 use crate::server::upstream::{self, BoxBody, Incoming};
 use crate::util::LogFn;
@@ -25,50 +26,162 @@ fn use_h1(host: &str) -> bool {
     host == "viewscreen.githubusercontent.com"
 }
 
-/// 门入口：接管拉取，成功回完整内容响应，失败回 502。use_h1 域走 h1 直拨，其余骑 h2 池。
+/// 门入口：接管拉取，成功回完整内容响应，失败回 502。返回 (响应, 路由名)——
+/// 库存命中/在途合并记 "store"，其余记 "shard"。
 pub(super) async fn serve(
     log: &LogFn,
     req: &hyper::Request<Incoming>,
     host: &str,
-) -> axum::response::Response<BoxBody> {
+) -> (axum::response::Response<BoxBody>, &'static str) {
     let path = super::path_of(req.uri());
     let url = format!("https://{host}{path}");
-    let fetched = if use_h1(host) {
-        // h1 专路：不进池，初片与每段各拨一条自己的连接。
-        fetch_full(&Leg::H1 { host }, log, &url, req).await
+    let referer = req
+        .headers()
+        .get("referer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let conds: Vec<(String, String)> = ["if-none-match", "if-modified-since"]
+        .iter()
+        .filter_map(|c| {
+            req.headers()
+                .get(*c)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| (c.to_string(), v.to_string()))
+        })
+        .collect();
+    if use_h1(host) {
+        // h1 专路：不进池，初片与每段各拨一条自己的连接；条件请求照传（304 直回）。
+        let fetched = fetch_retried(&Leg::H1 { host }, host, &url, referer.as_deref(), &conds, log)
+            .await;
+        (to_response(log, host, &path, fetched), "shard")
+    } else if store::is_cacheable(host) {
+        // ⓪ 库存秒回。
+        if let Some(c) = store::take(&url) {
+            return (cached_response(&c), "store");
+        }
+        // ① 在途合并：已有任务就订阅同一份；没有就登记并派独立拉取任务。
+        //    任务与请求解耦：浏览器中途掐断只丢等待者，拉取照常入库（下个访问者秒回）。
+        let rx = match store::join(&url) {
+            Some(rx) => rx,
+            None => {
+                let rx = store::start(&url);
+                let (u, h, r, lg) = (url.clone(), host.to_string(), referer.clone(), log.clone());
+                tokio::spawn(async move {
+                    let res = match crate::pool::get_or_build(&h, &lg).await {
+                        Ok((up, _)) => {
+                            let leg = Leg::H2(up);
+                            // 库存路径不带条件头：要全量 200 才好入库。
+                            let out = fetch_retried(&leg, &h, &u, r.as_deref(), &[], &lg).await;
+                            match out {
+                                Ok((st, hdrs, body)) => {
+                                    store::put(&u, st, &hdrs, &body);
+                                    let p = path_of_url(&u);
+                                    if super::quiet::first_time("storeput", &p) {
+                                        (lg)(&format!(
+                                            "[库存] {p} 后台拉取入库 ({}B)",
+                                            body.len()
+                                        ));
+                                    }
+                                    Ok(store::Cached {
+                                        status: st,
+                                        hdrs,
+                                        body,
+                                    })
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(format!("要通道失败: {e}")),
+                    };
+                    store::finish(&u, res);
+                });
+                rx
+            }
+        };
+        // ② 等在途结果。
+        let res = match store::wait(rx).await {
+            Some(res) => res,
+            None => Err("拉取任务消失".to_string()),
+        };
+        match res {
+            Ok(c) => (cached_response(&c), "store"),
+            Err(e) => {
+                (log)(&format!("[分片] {host}{path} 拉取放弃({e})"));
+                (plain_502(), "shard")
+            }
+        }
     } else {
-        // ① 通道：池里有现成的就用，没有现场建。
+        // 非 githubassets（camo 等）：原路直取，条件请求照传。
         match crate::pool::get_or_build(host, log).await {
             Ok((up, _fresh)) => {
                 let leg = Leg::H2(up);
-                let mut fetched = fetch_full(&leg, log, &url, req).await;
-                // 上游拒流(并发顶格/边缘减载)：通道压着在途流在排空，等 500ms 即有空位，
-                // 原通道复用整单重试至多 3 次；不拆通道——拆了连带断开整条连接的全部在途流。
-                let mut n = 0;
-                loop {
-                    let refused = matches!(&fetched, Err(e) if e.contains("refused stream"));
-                    if !refused || n == 3 {
-                        break;
-                    }
-                    n += 1;
-                    (log)(&format!(
-                        "[分片] {host}{path} 上游拒流, 等 500ms 原通道重试({n}/3)"
-                    ));
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    fetched = fetch_full(&leg, log, &url, req).await;
-                }
-                fetched
+                let fetched = fetch_retried(&leg, host, &url, referer.as_deref(), &conds, log).await;
+                (to_response(log, host, &path, fetched), "shard")
             }
-            Err(e) => Err(format!("要通道失败: {e}")),
+            Err(e) => {
+                (log)(&format!("[分片] {host}{path} 拉取放弃(要通道失败: {e})"));
+                (plain_502(), "shard")
+            }
         }
-    };
+    }
+}
+
+/// H2 整单拉取 + 拒流重试：上游拒流(并发顶格/边缘减载)时通道压着在途流在排空，
+/// 等 500ms 即有空位——原通道复用整单重试至多 3 次，不拆通道（拆了连带断开整条
+/// 连接的全部在途流）。h1 无 h2 拒流语义，直拉。
+async fn fetch_retried(
+    leg: &Leg<'_>,
+    host: &str,
+    url: &str,
+    referer: Option<&str>,
+    conds: &[(String, String)],
+    log: &LogFn,
+) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
+    let mut fetched = fetch_bytes(leg, log, url, referer, conds).await;
+    if matches!(leg, Leg::H2(_)) {
+        let path = path_of_url(url);
+        let mut n = 0;
+        loop {
+            let refused = matches!(&fetched, Err(e) if e.contains("refused stream"));
+            if !refused || n == 3 {
+                break;
+            }
+            n += 1;
+            (log)(&format!(
+                "[分片] {host}{path} 上游拒流, 等 500ms 原通道重试({n}/3)"
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            fetched = fetch_bytes(leg, log, url, referer, conds).await;
+        }
+    }
+    fetched
+}
+
+/// 拉取结果组装响应；失败留痕回 502。
+fn to_response(
+    log: &LogFn,
+    host: &str,
+    path: &str,
+    fetched: Result<(u16, Vec<Vec<String>>, Bytes), String>,
+) -> axum::response::Response<BoxBody> {
     match fetched {
-        Ok(resp) => resp,
+        Ok((st, hdrs, body)) => {
+            super::page_cache::response_from_strings(st, &hdrs, body, None)
+        }
         Err(e) => {
             (log)(&format!("[分片] {host}{path} 拉取放弃({e})"));
             plain_502()
         }
     }
+}
+
+/// 库存条目组装响应。
+fn cached_response(c: &store::Cached) -> axum::response::Response<BoxBody> {
+    super::page_cache::response_from_strings(c.status, &c.hdrs, c.body.clone(), None)
+}
+
+fn path_of_url(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
 }
 
 /// 分片拨腿：h2 骑池通道复用；h1 一段一条连接现拨用完即弃不进池。
@@ -114,22 +227,19 @@ impl Leg<'_> {
     }
 }
 
-/// 拉取全程：腿(池通道/h1 直拨) → 初片探大小 → 按需开段 → 合并 → 组响应。
-async fn fetch_full(
+/// 拉取全程：腿(池通道/h1 直拨) → 初片探大小 → 按需开段 → 合并，返回 (状态, 头快照, 体)。
+/// 响应组装在调用方（库存路径要入库后再组装）。conds 空表 = 不带条件请求头
+/// （库存路径要拿全量 200 入库，不替浏览器做 304 舞）。
+async fn fetch_bytes(
     leg: &Leg<'_>,
     log: &LogFn,
     url: &str,
-    req: &hyper::Request<Incoming>,
-) -> Result<axum::response::Response<BoxBody>, String> {
+    referer: Option<&str>,
+    conds: &[(String, String)],
+) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
     let name = url.rsplit('/').next().unwrap_or(url);
-    // 防盗链域（如 pximg）每次请求都验 Referer——初片与续段都得带。
-    let referer = req
-        .headers()
-        .get("referer")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    // ② 初片请求：br + Range 首段；透传浏览器的条件请求头（304 才拿得到）。
-    let req2 = probe_request(url, req)?;
+    // ② 初片请求：br + Range 首段；防盗链域（如 pximg）带上 Referer。
+    let req2 = probe_request(url, referer, conds)?;
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(HEAD_STALL_SECS),
         leg.send(req2, log),
@@ -138,15 +248,10 @@ async fn fetch_full(
     .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
     let (parts, body) = resp.into_parts();
 
-    // ③ 304：浏览器缓存仍有效，原样回（空体）。
+    // ③ 304：浏览器条件请求命中（仅 conditional=true 路径），原样回（空体）。
     if parts.status == StatusCode::NOT_MODIFIED {
         let hdrs = replay_headers(&parts.headers, 0);
-        return Ok(super::page_cache::response_from_strings(
-            StatusCode::NOT_MODIFIED.as_u16(),
-            &hdrs,
-            Bytes::new(),
-            None,
-        ));
+        return Ok((StatusCode::NOT_MODIFIED.as_u16(), hdrs, Bytes::new()));
     }
     // ④ 206：响应头免费探明总大小，按大小分流。
     if parts.status == StatusCode::PARTIAL_CONTENT {
@@ -166,12 +271,7 @@ async fn fetch_full(
             }
             let hdrs = replay_headers(&parts.headers, first.len());
             (log)(&format!("[分片] {name} 初片即全部 ({}B)", first.len()));
-            return Ok(super::page_cache::response_from_strings(
-                StatusCode::OK.as_u16(),
-                &hdrs,
-                first,
-                None,
-            ));
+            return Ok((StatusCode::OK.as_u16(), hdrs, first));
         }
         // 大文件：头一到就开段并发，不等初片收完——初片流继续收着当 1 号分片，
         // 与并发段同时跑（首包即切，省一整段 128KB 的串行等待）。
@@ -199,7 +299,7 @@ async fn fetch_full(
                 b,
                 total,
                 enc.as_deref(),
-                referer.as_deref(),
+                referer,
                 log,
             ));
         }
@@ -229,12 +329,7 @@ async fn fetch_full(
             full.len()
         ));
         let hdrs = replay_headers(&parts.headers, full.len());
-        return Ok(super::page_cache::response_from_strings(
-            StatusCode::OK.as_u16(),
-            &hdrs,
-            Bytes::from(full),
-            None,
-        ));
+        return Ok((StatusCode::OK.as_u16(), hdrs, Bytes::from(full)));
     }
     // ⑤ 其余状态码（200 不理 Range / 404 等）：收体原样回。
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
@@ -244,12 +339,7 @@ async fn fetch_full(
     if parts.status == StatusCode::OK {
         (log)(&format!("[分片] {name} 整包 {}B (200)", collected.len()));
     }
-    Ok(super::page_cache::response_from_strings(
-        parts.status.as_u16(),
-        &hdrs,
-        collected,
-        None,
-    ))
+    Ok((parts.status.as_u16(), hdrs, collected))
 }
 
 /// 逐帧收体：只设停滞界不设总时限，单帧停滞超时判装死。
@@ -291,19 +381,36 @@ fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
     out
 }
 
-/// 初片请求构造（h1/h2 两路共用）：Range 首段；透传浏览器的条件请求头（304 才拿得到）。
+/// 初片请求构造（h1/h2 两路共用）：Range 首段；防盗链域带 Referer；
+/// conds = 浏览器的条件请求头（304 舞），库存路径传空表（要全量 200 入库）。
 fn probe_request(
     url: &str,
-    req: &hyper::Request<Incoming>,
+    referer: Option<&str>,
+    conds: &[(String, String)],
 ) -> Result<hyper::Request<BoxBody>, String> {
     let mut extra: Vec<(&'static str, hyper::header::HeaderValue)> = vec![
         ("accept", hyper::header::HeaderValue::from_static("*/*")),
         ("accept-encoding", hyper::header::HeaderValue::from_static("br")),
     ];
-    for cond in ["if-none-match", "if-modified-since", "referer"] {
-        if let Some(v) = req.headers().get(cond) {
-            extra.push((cond, v.clone()));
-        }
+    for (k, v) in conds {
+        // 名字回映到 'static 字面量（conds 只会来自这两个固定头名）。
+        let name: &'static str = if k == "if-modified-since" {
+            "if-modified-since"
+        } else {
+            "if-none-match"
+        };
+        extra.push((
+            name,
+            hyper::header::HeaderValue::from_str(v)
+                .map_err(|e| format!("条件头 {k} 构造失败: {e}"))?,
+        ));
+    }
+    if let Some(r) = referer {
+        extra.push((
+            "referer",
+            hyper::header::HeaderValue::from_str(r)
+                .map_err(|e| format!("referer 头构造失败: {e}"))?,
+        ));
     }
     upstream::get_range(url, 0, SEGMENT_BYTES - 1, extra)
 }
