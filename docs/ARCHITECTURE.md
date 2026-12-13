@@ -27,11 +27,9 @@ flowchart LR
     subgraph 解密与分流
         MITM[server/mitm/mod.rs]
         SWB[server/mitm/switchboard.rs]
-        SHARD[server/mitm/shard_fetch.rs]
+        CACHE[server/mitm/cache/ 取·存·管·拉]
         DL[server/mitm/download/ 孤岛下载器]
         MIR[server/mitm/mirror_discover.rs]
-        PC[server/mitm/page_cache.rs]
-        ENTRY[server/mitm/entry.rs]
         DEF[server/mitm/defuse.rs]
         QUIET[server/mitm/quiet.rs]
     end
@@ -57,14 +55,11 @@ flowchart LR
     SRV --> UP
     SRV --> MITM
     MITM --> SWB
-    MITM --> PC
     MITM --> DEF
     MITM --> QUIET
-    MITM --> RM
-    SWB --> SHARD
+    SWB --> CACHE
     SWB --> DL
     SWB --> MIR
-    PC --> ENTRY
     UP --> POOL
     POOL --> LEDGER
     POOL --> ROUTE
@@ -121,13 +116,12 @@ flowchart TB
     D -- 开 --> F[本地终结 TLS<br/>CA 签发叶子证书]
     F --> G[switchboard 按 URL 分诊]
     G -- 遥测埋点 --> G1[本地 204，零字节出网]
-    G -- 库存/首页骨架 近路 --> H[page_cache 秒答]
     G -- 发布资产/仓库zip<br/>GET 无 Range --> I1[转交孤岛下载器<br/>文件落保存目录<br/>忙/败回落直连]
-    G -- 资产三域/媒体后缀<br/>GET 无 Range --> I[shard_fetch 分片拉取<br/>128KB 段并发·内存合并]
+    G -- GET 无 Range 无 no-cache<br/>缓存门 --> H[cache::take 取<br/>URL 表命中 store / 随请求 direct / 表外分片 shard]
     G -- 其余 --> J[get_direct 直连<br/>风控页 gh_defuse 重试]
 ```
 
-分诊的"谁去哪个科室"只写在 `server/mitm/switchboard.rs`；`mitm/mod.rs` 只管缓冲与响应善后（写缓存路由、补诊断头）。这是刻意的分层。
+分诊的"谁去哪个科室"只写在 `server/mitm/switchboard.rs`（遥测/下载转交/缓存门/直连）；缓存内部的取/存/管/拉在 `server/mitm/cache/`（总机只调 `cache::take::get` 一句）。这是刻意的分层。
 
 **带 Range 的请求不进下载器、不进分片**——断点续传/分段拉取由请求方自己负责，总机原样直连。
 
@@ -344,11 +338,15 @@ gitport-github/
    │   ├─ upstream.rs      h2 通道：池、配额、选路、请求/响应；BoxBody/Incoming 类型与请求预算
    │   └─ mitm/
    │       ├─ mod.rs           MITM 主流程：缓冲、善后、写路由
-   │       ├─ switchboard.rs   URL 级分诊（唯一政策点）：近路/分片/转交/直连
-   │       ├─ shard_fetch.rs   通用分片拉取器：128KB 段并发拉资产/媒体，内存合并
+   │       ├─ switchboard.rs   URL 级分诊（唯一政策点）：遥测/下载转交/缓存门/直连
+   │       ├─ cache/           缓存层（见 CACHE.md）：总机只调 take::get 一句
+   │       │   ├─ mod.rs       封面：缓存实例（根目录+管的邮箱）、URL 表、资格表
+   │       │   ├─ take.rs      取：查表命中交回+投邮箱，未命中按拉法叫存
+   │       │   ├─ store.rs     存：库存夹层、在途合并、随请求落盘、响应构造器
+   │       │   ├─ manage.rs    管：过期判定（资源重拉/首页删）+ 10 分钟清扫
+   │       │   ├─ fetch.rs     分片拉取器：128KB 段并发拉整包，纯拉取不认识缓存
+   │       │   └─ entry.rs     条目编解码（4B 头长 + json 头 + 体）
    │       ├─ mirror_discover.rs 镜像用法模板探测 + fill_template（下载器共用）
-   │       ├─ entry.rs         页面缓存磁盘条目编解码（4B 头长 + json 头 + 体）
-   │       ├─ page_cache.rs    库存夹层（资产/图片）+ 首页骨架落盘 7 天；数据请求一律回源
    │       ├─ defuse.rs        风控页识别（403 restricted / 400 Whoa）与换 IP
    │       ├─ quiet.rs         日志降噪（同 host 只留首条 / 按分钟聚合）
    │       └─ download/        孤岛下载器（见第 6 节）
@@ -368,7 +366,7 @@ gitport-github/
 2. `pool/route.rs` → `pool/mod.rs` → `server/upstream.rs`：路由图怎么变成一条连接。
 3. `server/mod.rs`：CONNECT 的四条出口。
 4. `server/mitm/mod.rs` → `switchboard.rs`：解密后按 URL 分诊。
-5. `shard_fetch.rs`（浏览器侧资产加速）→ `download/mod.rs`（孤岛下载器）：两条加速管线的主入口。
+5. `cache/fetch.rs`（浏览器侧资产加速）→ `download/mod.rs`（孤岛下载器）：两条加速管线的主入口。
 6. `settings.rs`：系统写入与还原的判定（这里出错最容易被用户察觉）。
 7. `certgen.rs` + `winsec.rs`：安全边界。
 
@@ -395,6 +393,6 @@ gitport-github/
 | 通道池 | `config.rs` 常量、`pool/mod.rs` | 常量是架构不是旋钮 |
 | 下载器调度 | `download/schedule.rs`、`mod.rs`（切尾/扩容/回收） | 账本不变量破坏=重叠/零洞；面板生命周期规则 B |
 | 总机转交 | `switchboard.rs` 的 `dl_takes` 名单 | 下载器忙必须回落直连；带 Range 不得误入 |
-| 缓存 | `page_cache.rs` 键与目录、清盘阈值 | 键含会话身份，跨账号串页是硬伤；禁止回加"html 缓存/引用冻结"（白屏教训，见 CACHE.md） |
+| 缓存 | `cache/` 键与目录、保鲜期、清扫阈值 | 键含会话身份，跨账号串页是硬伤；禁止回加"html 缓存/引用冻结"（白屏教训，见 CACHE.md） |
 | 系统写入 | `settings.rs` 备份/还原判定 | "只还原自己写的"不能松 |
 | CA | `certgen.rs` 签发范围、`winsec.rs` ACL | ACL 失败必须禁用 MITM |

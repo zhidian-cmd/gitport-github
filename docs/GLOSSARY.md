@@ -72,7 +72,7 @@
 
 | 名词 | 大白话 |
 | --- | --- |
-| 诊断头 | 响应带 `x-gitport-route`：`cache` / `dlhandoff` / `shard` / `dns` / `direct` / `stream` / `telemetry` |
+| 诊断头 | 响应带 `x-gitport-route`：`store` / `direct` / `dlhandoff` / `shard` / `dns` / `stream` / `telemetry` |
 
 ## 边界数字
 
@@ -101,10 +101,10 @@
 | 扩容闸门 | 剩余 > 全场最小可接受×2.4（最小可接受=(拨号+爬坡)×速度 取全场最小）才对半切；通道总数 ≤ 32 | download/mod.rs |
 | 零速冻结 | 有产出后一拍 0 字节 → 段交回账本、流句柄弃用（工厂连接不动） | download/mod.rs |
 | 下载看门狗 | 120 拍 ≈ 60 秒零进展 → 任务失败报错 | download/mod.rs |
-| 分片拉取器段粒度 | 128KB：初片探大小兼首段，剩余等分，段数无上限 | shard_fetch.rs |
-| 分片拉取器停滞 | 头 30s / 体 30s 无数据判装死；失败重试一次→502 | shard_fetch.rs |
-| 页面缓存总量 | 1MB 内存；单条 HTML 超 2MB 不收 | page_cache.rs |
-| XHR/搜索页内存缓存 | 15 分钟 TTL + 5MB 上限 | page_cache.rs |
-| 首页框架页缓存 | 7 天，过期交旧壳同时后台重拉新壳 | page_cache.rs |
+| 分片拉取器段粒度 | 128KB：初片探大小兼首段，剩余等分，段数无上限 | cache/fetch.rs |
+| 分片拉取器停滞 | 头 30s / 体 30s 无数据判装死；失败重试一次→502 | cache/fetch.rs |
+| 首页快照缓存 | 7 天，过期管直接删条目，下一次访问随请求存新 | cache/store.rs |
+| 资产库存淘汰 | 总量超 256MB 按 mtime 从旧到新删到 224MB；单条 8MB 上限 | cache/store.rs |
+| 图片库存保鲜 | raw 10 分钟、私图 30 分钟、其余 24h；超期后台重拉，超"保鲜期+7 天"清扫删 | cache/store.rs |
 | MITM 现签证书的缓存 | 512 张，满淘汰最旧 | certgen.rs |
 | 浏览器下载弹窗 | downloadPopup 默认开：开=唤起托盘窗口切下载页，关=204 静默 | settings.rs |
