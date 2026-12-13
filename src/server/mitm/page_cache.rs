@@ -31,6 +31,9 @@ fn is_document_nav<B>(req: &hyper::Request<B>) -> bool {
         .unwrap_or(true)
 }
 
+/// [诊断] 回退跳页判定：true = 数据内存缓存停读（全部回源取新数据），验证后改回 false 恢复。
+const XHR_READ_DISABLED: bool = true;
+
 /// 取侧桶选择：搜索页文档导航→"-p"，非文档导航按 Accept→"-j"/"-h"，其余文档导航→None（首页走 keep，仓库页回源）。
 fn xhr_lookup_kind<B>(req: &hyper::Request<B>, accept: Option<&str>) -> Option<&'static str> {
     if is_search_page(req.uri().path()) && is_document_nav(req) {
@@ -122,10 +125,15 @@ pub(super) fn cache_take<B>(
     let enc = upstream::encoding_bucket(req);
 
     // ① XHR 内存命中（15 分钟，键含身份标签）：搜索页整页 "-p" / JSON "-j" / 片段 "-h" 三键互斥。
+    //    [诊断] XHR_READ_DISABLED=true 时一律当未命中（回源取新数据），落入下方骨架/回源路径。
     let accept = req.headers().get("accept").and_then(|v| v.to_str().ok());
     if let Some(kind) = xhr_lookup_kind(req, accept) {
-        if let Some((status, hdrs, body)) =
+        let hit = if XHR_READ_DISABLED {
+            None
+        } else {
             xhr_take(&xhr_cache_key(req.uri(), host, cookies, enc, kind))
+        };
+        if let Some((status, hdrs, body)) = hit
         {
             if super::quiet::first_time("xhrhit", &path) {
                 (log)(&format!(
