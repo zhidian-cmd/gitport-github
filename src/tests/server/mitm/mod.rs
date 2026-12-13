@@ -151,3 +151,107 @@ fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
         "连接已断(h2 发送: connection closed)"
     );
 }
+
+/// 掐断监视日志收集器。
+fn abort_log() -> (LogFn, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let lines: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let sink = lines.clone();
+    let log: LogFn = std::sync::Arc::new(move |s: &str| {
+        sink.lock().unwrap().push(s.to_string());
+    });
+    (log, lines)
+}
+
+fn has_line(lines: &std::sync::Mutex<Vec<String>>, needle: &str) -> bool {
+    lines.lock().unwrap().iter().any(|l| l.contains(needle))
+}
+
+/// 未交付完就被丢 = 记一行「[放弃]」；读完再丢、304、资产域 = 静默。
+#[tokio::test]
+async fn abort_watch_logs_only_when_delivery_incomplete() {
+    let (log, lines) = abort_log();
+    let info = UpstreamInfo::default();
+
+    // ① github.com GET，体没读就丢 → 记。
+    let resp = hyper::Response::builder()
+        .status(200)
+        .body(upstream::full_body(Bytes::from_static(b"payload")))
+        .unwrap();
+    let resp = write_upstream(&log, resp, "direct", &info, "github.com", "/abort-pending", true);
+    drop(resp);
+    assert!(
+        has_line(&lines, "[放弃] github.com/abort-pending"),
+        "未交付完被丢必须留痕"
+    );
+
+    // ② 读到流末再丢 → 不记。
+    let resp = hyper::Response::builder()
+        .status(200)
+        .body(upstream::full_body(Bytes::from_static(b"payload")))
+        .unwrap();
+    let resp = write_upstream(&log, resp, "direct", &info, "github.com", "/abort-drained", true);
+    let (_, body) = resp.into_parts();
+    let collected = http_body_util::BodyExt::collect(body).await.unwrap();
+    assert_eq!(collected.to_bytes(), &b"payload"[..]);
+    assert!(
+        !has_line(&lines, "[放弃] github.com/abort-drained"),
+        "交付完成不许记掐断, 实录: {:?}",
+        lines.lock().unwrap()
+    );
+
+    // ③ 304 无体，未读即丢 → 不记。
+    let resp = hyper::Response::builder()
+        .status(304)
+        .body(upstream::empty_body())
+        .unwrap();
+    let resp = write_upstream(&log, resp, "direct", &info, "github.com", "/abort-notmod", true);
+    drop(resp);
+    assert!(
+        !has_line(&lines, "[放弃] github.com/abort-notmod"),
+        "无体响应没有掐断语义"
+    );
+
+    // ④ 资产域不在监视范围。
+    let resp = hyper::Response::builder()
+        .status(200)
+        .body(upstream::full_body(Bytes::from_static(b"js")))
+        .unwrap();
+    let resp = write_upstream(
+        &log,
+        resp,
+        "shard",
+        &info,
+        "github.githubassets.com",
+        "/assets/a.js",
+        true,
+    );
+    drop(resp);
+    assert!(
+        !has_line(&lines, "[放弃] github.githubassets.com/assets/a.js"),
+        "资产域不包监视"
+    );
+}
+
+/// 上游错误帧透传：错在上游不怪浏览器，不当掐断记。
+#[tokio::test]
+async fn abort_watch_ignores_upstream_errors() {
+    let (log, lines) = abort_log();
+    let info = UpstreamInfo::default();
+    let err_body: upstream::BoxBody = BoxBody::new(http_body_util::StreamBody::new(
+        futures_util::stream::once(async {
+            Err::<Frame<Bytes>, _>(std::io::Error::other("upstream boom"))
+        }),
+    ));
+    let resp = hyper::Response::builder()
+        .status(200)
+        .body(err_body)
+        .unwrap();
+    let resp = write_upstream(&log, resp, "direct", &info, "github.com", "/abort-err", true);
+    let (_, body) = resp.into_parts();
+    assert!(http_body_util::BodyExt::collect(body).await.is_err());
+    assert!(
+        !has_line(&lines, "[放弃] github.com/abort-err"),
+        "上游错帧不许记成浏览器掐断, 实录: {:?}",
+        lines.lock().unwrap()
+    );
+}

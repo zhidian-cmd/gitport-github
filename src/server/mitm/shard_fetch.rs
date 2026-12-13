@@ -39,7 +39,21 @@ pub(super) async fn serve(
     } else {
         // ① 通道：池里有现成的就用，没有现场建。
         match crate::pool::get_or_build(host, log).await {
-            Ok((up, _fresh)) => fetch_full(&Leg::H2(up), log, &url, req).await,
+            Ok((up, _fresh)) => {
+                let (ip, id) = (up.ip.clone(), up.id);
+                match fetch_full(&Leg::H2(up), log, &url, req).await {
+                    // 上游拒流(并发流顶格)：段内重试骑原通道必再被拒——拆通道换一条整单重来。
+                    Err(e) if e.contains("refused stream") => {
+                        crate::pool::ledger::drop_h2_id(&ip, id);
+                        (log)(&format!("[分片] {host}{path} 上游拒流, 拆通道换一条重拉"));
+                        match crate::pool::get_or_build(host, log).await {
+                            Ok((up2, _)) => fetch_full(&Leg::H2(up2), log, &url, req).await,
+                            Err(e2) => Err(format!("要通道失败: {e2}")),
+                        }
+                    }
+                    other => other,
+                }
+            }
             Err(e) => Err(format!("要通道失败: {e}")),
         }
     };

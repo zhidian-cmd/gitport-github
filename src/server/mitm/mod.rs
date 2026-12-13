@@ -6,9 +6,12 @@ use crate::pool;
 use crate::util::LogFn;
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode};
+use http_body::Frame;
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioExecutor;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
  mod defuse;
@@ -220,7 +223,7 @@ async fn proxy_http(
             HeaderValue::from_static("no-store"),
         );
     }
-    write_upstream(&log, resp, route, &info, &host, &path)
+    write_upstream(&log, resp, route, &info, &host, &path, req.method() == &Method::GET)
 }
 /// 只在 github.com 认 codeload 别名死路径（/owner/repo/(zip|tar.gz)/refs/... 规范路径
 /// 只在 codeload 存在，出现在主站一律甩给 codeload 应答）。
@@ -337,7 +340,8 @@ async fn stream_passthrough(
                 "[流式] {host}{path} 直通({reason}), 响应头 {}ms",
                 t0.elapsed().as_millis()
             ));
-            write_upstream(&log, resp, "stream", info, host, &path)
+            // git 智能协议 POST：请求侧流式，不在掐断诊断范围。
+            write_upstream(&log, resp, "stream", info, host, &path, false)
         }
         Ok(Err(e)) => {
             if let Some(h) = &pump {
@@ -378,6 +382,7 @@ fn write_upstream(
     info: &UpstreamInfo,
     host: &str,
     path: &str,
+    is_get: bool,
 ) -> axum::response::Response<BoxBody> {
     // 每请求一行日志（host+路径+状态+路由）；遥测是本地吞掉的 204 黑洞（不转发、
     // 无可失败环节），零信息量却每分钟刷几十条超长 URL，不上日志。
@@ -407,7 +412,74 @@ fn write_upstream(
     } else {
         upstream::prepend_body(prefix, body)
     };
+    // 掐断监视：github.com 的 GET 交付途中被浏览器丢弃 = 软导航取数被取消的信号，
+    // 回退跳页诊断的取证点；资产域跳转掐断是常态噪音不包。无体响应（204/304/HEAD）不包。
+    let out_body = if is_get
+        && host == "github.com"
+        && !matches!(parts.status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
+    {
+        BoxBody::new(AbortWatch {
+            inner: out_body,
+            host: host.to_string(),
+            path: path.to_string(),
+            log: log.clone(),
+            done: false,
+        })
+    } else {
+        out_body
+    };
     axum::response::Response::from_parts(parts, out_body)
+}
+
+/// 响应体掐断监视：poll 出流末标 done；Drop 时未 done = 没交付完就被丢 = 浏览器中途放弃。
+/// 上游错误帧透传时标 done（错在上游不怪浏览器，不当掐断记）。
+struct AbortWatch {
+    inner: BoxBody,
+    host: String,
+    path: String,
+    log: LogFn,
+    done: bool,
+}
+
+impl http_body::Body for AbortWatch {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(None) => {
+                self.done = true;
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(e))) => {
+                self.done = true;
+                Poll::Ready(Some(Err(e)))
+            }
+            other => other,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for AbortWatch {
+    fn drop(&mut self) {
+        if !self.done && quiet::first_time("abort", &self.path) {
+            (self.log)(&format!(
+                "[放弃] {}{} 浏览器中途掐断, 响应未交付完",
+                self.host, self.path
+            ));
+        }
+    }
 }
 fn mitm_unavailable(
     req: &hyper::Request<Incoming>,
