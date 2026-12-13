@@ -1,45 +1,3 @@
-/// 骨架拦截三态：正常/零结果页含 embeddedData 则缓存，限流骨架缺则拦截。
-#[test]
-fn search_skeleton_gate() {
-    let k = "GET github.com/search?q=x&type=repositories-gz";
-    let full = "<html>{}react-app.embeddedData{}</html>".to_string();
-    assert!(
-        !is_search_skeleton(k, full.as_bytes(), "identity"),
-        "含结果载体的正常页应缓存"
-    );
-    assert!(
-        is_search_skeleton(k, b"<html>Your search did not match</html>", "identity"),
-        "无结果载体的骨架应拦截"
-    );
-    // 非 /search? 键不受此判定。
-    assert!(!is_search_skeleton(
-        "GET github.com/search/count?q=x",
-        b"{}",
-        "identity"
-    ));
-}
-
-/// gzip 分支:全量解压后判定,明文尾部才有的载体标志不漏判。
-#[test]
-fn search_skeleton_gate_gzip() {
-    use flate2::write::GzEncoder;
-    use std::io::Write;
-    let k = "GET github.com/search?q=x&type=repositories-gz";
-    let mut enc = GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    enc.write_all(b"<html>padding</html>react-app.embeddedData<html>/</html>")
-        .unwrap();
-    let gz = enc.finish().unwrap();
-    assert!(
-        !is_search_skeleton(k, &gz, "gzip"),
-        "gzip 正常页解压后应命中载体标志"
-    );
-    let mut enc = GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    enc.write_all(b"<html>Your search did not match any</html>")
-        .unwrap();
-    let gz = enc.finish().unwrap();
-    assert!(is_search_skeleton(k, &gz, "gzip"), "gzip 骨架应拦截");
-}
-
 use super::*;
 
 #[test]
@@ -70,7 +28,6 @@ fn sweep_expired_keep_deletes_old_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 带 no-cache 直通回源；max-age=0 不算；github.com GET 全候选准入。
 #[test]
 fn no_cache_header_bypasses_cache() {
     for path in ["/", "/search", "/octocat/repo/issues", "/octocat/repo"] {
@@ -92,7 +49,6 @@ fn no_cache_header_bypasses_cache() {
     assert!(!cache_eligible_rules("github.com", &Method::POST, None));
 }
 
-/// /search 查询串归一化：p=1/参数重排同键；其他路径原样；键不含身份标签/会话号。
 #[test]
 fn search_query_normalization() {
     let mk = |path: &str, q: Option<&str>| {
@@ -130,7 +86,6 @@ fn search_query_normalization() {
     assert!(!base.contains("-s"), "keep 键不得含会话号: {base}");
 }
 
-/// 统一准入：github.com 的 GET 全候选（软导航/文档导航/列表页/仓库页），只有 Ctrl+F5 直通。
 #[test]
 fn eligible_regardless_of_nav_kind_and_path() {
     for path in [
@@ -347,7 +302,6 @@ async fn roundtrip_gates_and_self_heal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// B. 清空：page_cache_clear 后 keep 条目全没（清空工具是测试专用）。
 #[test]
 fn capacity_wipe_on_growth() {
     let (dir, _dir_guard) = own_dir("cap");
@@ -502,7 +456,6 @@ async fn keys_invalidation_and_pollution() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-/// D. 手删缓存目录：读 miss、写自愈重建、各类删除/淘汰不得报错或停摆。
 #[test]
 fn survives_manual_cache_delete() {
     let (dir, _g) = own_dir("manual");
@@ -517,7 +470,6 @@ fn survives_manual_cache_delete() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// E. keep 对象收敛：只有首页与搜索页两个键形态；仓库/列表/详情页不进 keep。
 #[test]
 fn keep_scope_is_home_and_search_only() {
     let mk = |path: &str, variant: &str| {
@@ -534,7 +486,6 @@ fn keep_scope_is_home_and_search_only() {
     assert!(repo.ends_with("-k"), "{repo}");
 }
 
-/// 截断 keep 骨架须读失败并删文件自愈。
 #[test]
 fn truncated_keep_entry_self_destructs() {
     let (dir, _g) = own_dir("trunc");
@@ -561,30 +512,6 @@ fn truncated_keep_entry_self_destructs() {
     assert!(load_disk_entry_reason(ck).is_ok(), "完整骨架必须命中");
 }
 
-/// 大 Cookie 被 h2 拆多行：user_session 在第二行也必须认出登录态（XHR 键的身份标签与 keep 无关）。
-#[test]
-fn split_cookie_headers_still_fingerprint_account() {
-    let req = hyper::Request::builder()
-        .method(hyper::Method::GET)
-        .uri("https://github.com/")
-        .header("cookie", "_gh_sess=abc; _device_id=xyz")
-        .header("cookie", "user_session=tok123; dotcom_user=zhidian-cmd")
-        .body(())
-        .unwrap();
-    let joined = all_cookies(req.headers()).expect("应有 cookie");
-    assert!(
-        joined.contains("_gh_sess=abc") && joined.contains("user_session=tok123"),
-        "两行 cookie 都要在: {joined}"
-    );
-    assert_eq!(session_value(Some(&joined)), Some("tok123"));
-    assert_eq!(
-        session_fingerprint(Some(&joined)),
-        format!("-cs{}", crate::util::stable_hash16("tok123")),
-        "自报账号名(dotcom_user)不参与指纹，只认会话号摘要"
-    );
-}
-
-/// 资产缓存已删除；本测试仅钉页面缓存键不含资产域。
 #[test]
 fn asset_cache_is_removed_by_design() {
     // 只钉页面缓存键从不含资产域。
@@ -595,7 +522,6 @@ fn asset_cache_is_removed_by_design() {
     );
 }
 
-/// no-store 不落盘；private 不拒。
 #[test]
 fn no_store_responses_are_never_saved() {
     let mk = |cc: &str| {
@@ -609,7 +535,6 @@ fn no_store_responses_are_never_saved() {
     assert!(!resp_no_store(&http::HeaderMap::new()));
 }
 
-/// 写失效改标过期（keep 骨架）：mtime 拨过期，重拉覆盖后解除。
 #[test]
 fn write_invalidation_marks_keep_snapshot_expired() {
     let (dir, _g) = own_dir("stalemark");
@@ -653,25 +578,6 @@ fn write_invalidation_marks_keep_snapshot_expired() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 软导航 HTML 片段：局部 HTML（无 <html 根）且体积在上限内才收；整页 HTML / 超限不收。
-#[test]
-fn html_fragment_gate() {
-    let ct = "text/html; charset=utf-8";
-    assert!(is_html_fragment(ct, b"<div id=\"results\">partial</div>", "identity"));
-    assert!(is_html_fragment(ct, b"<turbo-frame id=\"x\">ok</turbo-frame>", "identity"));
-    assert!(
-        !is_html_fragment(ct, b"<!DOCTYPE html><html><body>full</body></html>", "identity"),
-        "整页 HTML 不得当片段收"
-    );
-    assert!(
-        !is_html_fragment("application/json", b"{}", "identity"),
-        "非 HTML 类型不是片段"
-    );
-    let big = vec![b'x'; HTML_FRAGMENT_MAX_BYTES + 1];
-    assert!(!is_html_fragment(ct, &big, "identity"), "超限不收");
-}
-
-/// 文档导航判定：只有 sec-fetch-dest=document 是整页；无该头保守按整页处理（curl/Git）。
 #[test]
 fn document_nav_gate() {
     let mk = |dest: Option<&str>| {
@@ -688,121 +594,6 @@ fn document_nav_gate() {
     assert!(!is_document_nav(&mk(Some("iframe"))), "iframe 子文档按片段路径");
 }
 
-/// XHR 搜索 JSON 不得给文档导航回放成裸 JSON；整页 "-p" 桶与 "-j" 键互斥。
-#[test]
-fn document_nav_must_not_take_xhr() {
-    let _g = serial(); // 直接读写全局 XHR 池，必须与其他缓存用例串行
-    let uri: http::Uri = "https://github.com/search?q=hakim_regression&type=repositories&p=1"
-        .parse()
-        .unwrap();
-    let key = xhr_cache_key(&uri, "github.com", None, "gzip", "-j");
-    xhr_store(
-        &key,
-        200,
-        vec![vec![
-            "content-type".to_string(),
-            "application/json".to_string(),
-        ]],
-        Bytes::from_static(b"{\"payload\":1}"),
-    );
-    // 键里没有请求形态：同一 URL 的 JSON 确实能被取到，桶隔离是唯一防线。
-    assert!(xhr_take(&key).is_some(), "JS 取数的 JSON 应确实在 XHR 池里");
-
-    let mk = |dest: Option<&str>| {
-        let mut b = hyper::Request::builder().uri(uri.clone());
-        if let Some(d) = dest {
-            b = b.header("sec-fetch-dest", d);
-        }
-        b.body(upstream::empty_body()).unwrap()
-    };
-    // 文档导航只认 "-p" 整页桶，绝不落到存着 JSON 的 "-j" 桶。
-    assert_eq!(xhr_lookup_kind(&mk(Some("document")), None), Some("-p"));
-    assert_eq!(xhr_lookup_kind(&mk(None), None), Some("-p"));
-    assert_eq!(
-        xhr_lookup_kind(&mk(Some("empty")), Some("application/json")),
-        Some("-j")
-    );
-    assert_eq!(
-        xhr_lookup_kind(&mk(Some("iframe")), Some("application/json")),
-        Some("-j")
-    );
-    // "-p" 键与 "-j" 键不同：JSON 正文不会被当成整页回放。
-    let page_key = xhr_cache_key(&uri, "github.com", None, "gzip", "-p");
-    assert_ne!(page_key, key, "整页桶与 JSON 桶必须互斥");
-    assert!(xhr_take(&page_key).is_none(), "整页桶不该里有 JSON");
-}
-
-/// 文档导航按 xhr_lookup_kind 选 "-p" 桶取回完整 HTML，不回放成裸 JSON。
-#[test]
-fn search_nav_replays_full_page_from_own_bucket() {
-    let _g = serial();
-    page_cache_clear();
-    let uri: http::Uri = "https://github.com/search?q=relay&type=repositories"
-        .parse()
-        .unwrap();
-    let cookies = Some("user_session=relayuser");
-    let enc = "gzip";
-    let full_html = b"<html>react-app.embeddedData results</html>".as_slice();
-
-    // 存侧：整页 → -p；JS 取数的 JSON → -j（两者共存）
-    let pkey = xhr_cache_key(&uri, "github.com", cookies, enc, "-p");
-    let jkey = xhr_cache_key(&uri, "github.com", cookies, enc, "-j");
-    xhr_store(
-        &pkey,
-        200,
-        vec![vec!["content-type".into(), "text/html; charset=utf-8".into()]],
-        Bytes::copy_from_slice(full_html),
-    );
-    xhr_store(
-        &jkey,
-        200,
-        vec![vec!["content-type".into(), "application/json".into()]],
-        Bytes::from_static(b"{\"payload\":{\"count\":42}}"),
-    );
-
-    // 取侧：文档导航选 -p，取回完整 HTML（不是 JSON）
-    let nav = hyper::Request::builder()
-        .uri(uri.clone())
-        .header("sec-fetch-dest", "document")
-        .header("cookie", "user_session=relayuser")
-        .body(upstream::empty_body())
-        .unwrap();
-    let nav_cookies = all_cookies(nav.headers());
-    let kind = xhr_lookup_kind(&nav, Some("text/html,application/xhtml+xml"));
-    assert_eq!(kind, Some("-p"));
-    let (_, hdrs, body) = xhr_take(&xhr_cache_key(
-        &uri,
-        "github.com",
-        nav_cookies.as_deref(),
-        enc,
-        kind.unwrap(),
-    ))
-    .expect("文档导航应命中整页桶");
-    assert!(
-        hdrs.iter().any(|h| h[0].eq_ignore_ascii_case("content-type")
-            && h[1].contains("text/html")),
-        "回放的必须是 HTML 整页"
-    );
-    assert_eq!(body.as_ref(), full_html, "不得是裸 JSON");
-    // JSON 桶仍在，供 JS 取数照常命中，互不干扰。
-    assert!(xhr_take(&jkey).is_some(), "JSON 桶不受影响");
-}
-
-/// 首页文档导航不走 XHR（走 keep 7 天骨架），其余路径文档导航回源。
-#[test]
-fn document_nav_outside_search_has_no_xhr_bucket() {
-    for uri in ["https://github.com/", "https://github.com/octocat/repo"] {
-        let uri: http::Uri = uri.parse().unwrap();
-        let req = hyper::Request::builder()
-            .uri(uri)
-            .header("sec-fetch-dest", "document")
-            .body(upstream::empty_body())
-            .unwrap();
-        assert_eq!(xhr_lookup_kind(&req, Some("text/html")), None);
-    }
-}
-
-/// XHR 正文判定覆盖面：标准 JSON、`+json` 家族、ndjson、纯文本都收；HTML/二进制等不收。
 #[test]
 fn xhr_body_types_cover_json_family_and_ndjson() {
     for ct in [
@@ -827,7 +618,6 @@ fn xhr_body_types_cover_json_family_and_ndjson() {
     }
 }
 
-/// 首页骨架键形状：取侧恒 "-html"，与落盘变体一致才命中。
 #[test]
 fn home_keep_lookup_variant_matches_store() {
     let uri: http::Uri = "https://github.com/".parse().unwrap();
@@ -835,8 +625,6 @@ fn home_keep_lookup_variant_matches_store() {
     assert!(key.contains("-html-k"), "首页骨架键须带 -html 变体: {key}");
 }
 
-/// 回放适配（单条目键配套）：浏览器声明 gzip → 压缩体原样回放；
-/// 无压缩声明的客户端（curl）→ 现解压交明文，剥压缩与长度头。
 #[test]
 fn replay_fits_client_encoding() {
     use hyper::header::{HeaderName, HeaderValue};
@@ -883,114 +671,5 @@ fn replay_fits_client_encoding() {
         "明文长度已变，旧长度头必须剥掉"
     );
     assert_eq!(b2.as_ref(), html, "现解压必须得到原文");
-}
-
-/// 搜索页整页进 "-p" 桶：键带身份、15 分钟 TTL、与 "-j" 互斥；导航只回放完整 HTML。
-#[test]
-fn search_full_page_uses_isolated_identity_scoped_bucket() {
-    let uri: http::Uri = "https://github.com/search?q=rust&type=repositories"
-        .parse()
-        .unwrap();
-    let alice = xhr_cache_key(&uri, "github.com", Some("user_session=abc"), "gzip", "-p");
-    let bob = xhr_cache_key(&uri, "github.com", Some("user_session=xyz"), "gzip", "-p");
-    let json = xhr_cache_key(&uri, "github.com", Some("user_session=abc"), "gzip", "-j");
-    let frag = xhr_cache_key(&uri, "github.com", Some("user_session=abc"), "gzip", "-h");
-    assert_ne!(alice, bob, "搜索页含 csrf_tokens，跨账号必须分键");
-    assert_ne!(alice, json, "整页与 JSON 必须分键");
-    assert_ne!(alice, frag, "整页与软导航片段必须分键");
-    assert!(alice.contains("-p") && !alice.contains("-k"), "整页桶是 -p 且不带磁盘 keep 后缀");
-}
-
-// ---------- XHR 15 分钟内存缓存 ----------
-
-/// 首页/搜索页 JSON 改道 XHR：这两条路径上的 JSON 是数据不是壳，不再送进 keep 分支落盘。
-#[test]
-fn home_search_json_routes_to_xhr_not_keep() {
-    let json = "application/json; charset=utf-8";
-    assert!(!keep_route("/", json), "首页 JSON 必须改道 XHR");
-    assert!(!keep_route("/search", json), "搜索页 JSON 必须改道 XHR");
-    assert!(keep_route("/", "text/html"), "首页 HTML 仍走 keep 骨架");
-    assert!(
-        !keep_route("/search", "text/html"),
-        "搜索页整页 HTML 内嵌结果，必须走 15 分钟内存桶，不再落盘 7 天"
-    );
-    assert!(
-        !keep_route("/octocat/repo", "text/html"),
-        "仓库页 HTML 永不进 keep"
-    );
-    // 取侧键形态不变：XHR 命中先于 keep，-json 变体文件不再产生。
-    let uri: http::Uri = "https://github.com/search?q=rust".parse().unwrap();
-    let key = xhr_cache_key(&uri, "github.com", Some("user_session=abc"), "gzip", "-j");
-    assert!(!key.contains("-k"), "XHR 键不带 keep 后缀");
-}
-
-/// XHR 回放与 TTL：入库即命中（200/头/体原样），过期后 miss 且条目被惰性清除。
-#[tokio::test]
-async fn xhr_cache_ttl_and_replay() {
-    let _g = serial(); // 全局 XHR 池是进程级状态，与容量用例串行
-    let hdrs = vec![vec!["content-type".into(), "application/json".into()]];
-    let key = "GET github.com/conduit/filter-csabc-id";
-    xhr_store(key, 200, hdrs.clone(), Bytes::from_static(b"{\"a\":1}"));
-
-    // 命中：状态/头/体原样
-    let (status, h, body) = xhr_take(key).expect("15 分钟内应命中");
-    assert_eq!(status, 200);
-    assert_eq!(h, hdrs);
-    assert_eq!(body.as_ref(), b"{\"a\":1}");
-
-    // 模拟过期：拨回到期时刻
-    let mut map = lock(&XHR_CACHE);
-    let entry = map.get_mut(key).unwrap();
-    entry.expires = std::time::Instant::now() - std::time::Duration::from_secs(1);
-    drop(map);
-    assert!(xhr_take(key).is_none(), "过期必须 miss");
-    assert!(
-        lock(&XHR_CACHE).get(key).is_none(),
-        "过期条目必须被惰性清除"
-    );
-}
-
-/// XHR 键含身份标签与编码标签：跨登录/跨编码不得互串（通知等数据含账号信息）。
-#[test]
-fn xhr_cache_key_separates_identity_and_encoding() {
-    let mk = |cookies: Option<&str>, enc: &str| {
-        let uri: http::Uri = "https://github.com/notifications/indicator".parse().unwrap();
-        xhr_cache_key(&uri, "github.com", cookies, enc, "-j")
-    };
-    let alice = mk(Some("user_session=abc"), "gzip");
-    let bob = mk(Some("user_session=xyz"), "gzip");
-    assert_ne!(alice, bob, "不同账号必须分键（A 的通知不能给 B）");
-    let gz = mk(Some("user_session=abc"), "br");
-    assert_ne!(gz, alice, "编码不同必须分键");
-    // JSON 与 HTML 片段必须分键，防互相串。
-    let u: http::Uri = "https://github.com/notifications/indicator".parse().unwrap();
-    let json = xhr_cache_key(&u, "github.com", None, "gzip", "-j");
-    let html = xhr_cache_key(&u, "github.com", None, "gzip", "-h");
-    assert_ne!(json, html, "JSON 与 HTML 片段必须分键");
-    assert!(
-        json.contains("-j") && html.contains("-h"),
-        "键里应能看出表示档: {json} / {html}"
-    );
-}
-
-/// XHR 容量护栏：总量超 5MB 按过期时间最早先淘汰；刚入库的条目不自删。
-#[test]
-fn xhr_cache_evicts_oldest_at_cap() {
-    // page_cache_clear 会连磁盘目录一起清，必须与碰缓存的用例串行。
-    let _g = serial();
-    page_cache_clear(); // 清空共享 XHR_CACHE（其他用例可能存过）
-    let hdrs = vec![vec!["content-type".into(), "application/json".into()]];
-    // 6 条 × 1MB（伪随机体高熵）= 6MB > 5MB
-    for i in 0..6 {
-        let body = Bytes::from(pseudo_body(i, 1 << 20));
-        xhr_store(&format!("GET github.com/x{i}"), 200, hdrs.clone(), body);
-    }
-    let total = XHR_BYTES.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(
-        total <= 5 * 1024 * 1024,
-        "总量必须压到 5MB 以内: {total}"
-    );
-    assert!(lock(&XHR_CACHE).len() >= 1, "至少保留刚入库的条目");
-    page_cache_clear();
 }
 

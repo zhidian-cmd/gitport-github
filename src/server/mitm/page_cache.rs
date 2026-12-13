@@ -1,14 +1,13 @@
-//! 页面缓存：首页骨架落盘 7 天（keep/，键无会话号）；数据与整页 HTML 走内存 15 分钟（带身份标签）。
+//! 页面缓存：首页骨架落盘 7 天（keep/，键无会话号）；数据请求一律回源（数据内存缓存已删）。
 //! 闸门页/限流降级页拒存；仓库页零转换直出（防旧 JS 配新数据白屏）。
 use super::BoxBody;
 use crate::server::upstream::{self, Incoming};
 use crate::util::{lock, LogFn};
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashSet;
 use std::sync::mpsc;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 /// 唯一缓存域：github.com。
 const CACHE_HOST: &str = "github.com";
@@ -19,9 +18,6 @@ const WORKER_CHANNEL_CAP: usize = 64; // 任务筐上限，满则丢弃
 /// 骨架保质期 7 天，超期交旧 + 后台重拉（SWR）。
 const KEEP_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-/// 软导航片段上限 256KB，超限不收。
-const HTML_FRAGMENT_MAX_BYTES: usize = 256 * 1024;
-
 /// 文档导航判定：sec-fetch-dest=document；无该头按导航处理。
 fn is_document_nav<B>(req: &hyper::Request<B>) -> bool {
     req.headers()
@@ -31,31 +27,12 @@ fn is_document_nav<B>(req: &hyper::Request<B>) -> bool {
         .unwrap_or(true)
 }
 
-/// [诊断] 回退跳页判定：true = 数据内存缓存停读（全部回源取新数据），验证后改回 false 恢复。
-const XHR_READ_DISABLED: bool = true;
-
-/// 取侧桶选择：搜索页文档导航→"-p"，非文档导航按 Accept→"-j"/"-h"，其余文档导航→None（首页走 keep，仓库页回源）。
-fn xhr_lookup_kind<B>(req: &hyper::Request<B>, accept: Option<&str>) -> Option<&'static str> {
-    if is_search_page(req.uri().path()) && is_document_nav(req) {
-        Some("-p")
-    } else if !is_document_nav(req) {
-        Some(xhr_kind_from_accept(accept))
-    } else {
-        None
-    }
-}
-
 /// 首页：纯骨架，跨会话长寿命缓存。
 fn is_home_path(path: &str) -> bool {
     path == "/" || path.is_empty()
 }
 
-/// 搜索页：整页 HTML 内嵌真实结果，按数据走内存 15 分钟 + 身份标签。
-fn is_search_page(path: &str) -> bool {
-    path == "/search"
-}
-
-/// XHR 数据正文：JSON、`+json` 家族、ndjson、纯文本。
+/// 数据正文：JSON、`+json` 家族、ndjson、纯文本（keep 门用它区分壳与数据）。
 fn is_xhr_body(ct_lower: &str) -> bool {
     ct_lower.starts_with("application/json")
         || ct_lower.starts_with("text/plain")
@@ -63,7 +40,7 @@ fn is_xhr_body(ct_lower: &str) -> bool {
         || ct_lower.contains("ndjson")
 }
 
-/// 落盘骨架路由：仅首页 HTML 进 keep（7 天），其余改道内存。
+/// 落盘骨架路由：仅首页 HTML 进 keep（7 天），其余不缓存。
 fn keep_route(path: &str, ct_lower: &str) -> bool {
     is_home_path(path) && !is_xhr_body(ct_lower)
 }
@@ -106,7 +83,7 @@ fn cache_eligible_rules(host: &str, method: &Method, cache_control: Option<&str>
             .unwrap_or(false)
 }
 
-/// 取路由：XHR 内存→首页 keep→未命中回源。
+/// 取路由：首页 keep→未命中回源。
 pub(super) fn cache_take<B>(
     log: &LogFn,
     req: &hyper::Request<B>,
@@ -122,30 +99,7 @@ pub(super) fn cache_take<B>(
         .unwrap_or_else(|| req.uri().path().to_string());
     let cookies = all_cookies(req.headers());
     let cookies = cookies.as_deref();
-    let enc = upstream::encoding_bucket(req);
 
-    // ① XHR 内存命中（15 分钟，键含身份标签）：搜索页整页 "-p" / JSON "-j" / 片段 "-h" 三键互斥。
-    //    [诊断] XHR_READ_DISABLED=true 时一律当未命中（回源取新数据），落入下方骨架/回源路径。
-    let accept = req.headers().get("accept").and_then(|v| v.to_str().ok());
-    if let Some(kind) = xhr_lookup_kind(req, accept) {
-        let hit = if XHR_READ_DISABLED {
-            None
-        } else {
-            xhr_take(&xhr_cache_key(req.uri(), host, cookies, enc, kind))
-        };
-        if let Some((status, hdrs, body)) = hit
-        {
-            if super::quiet::first_time("xhrhit", &path) {
-                (log)(&format!(
-                    "[缓存] XHR 回放 {path} ({kind} {})",
-                    fmt_size(body.len())
-                ));
-            }
-            return Some(response_from_strings(status, &hdrs, body, Some("xhr")));
-        }
-    }
-
-    // ② keep 命中：仅首页纯骨架（键无会话号）；SWR 过期交旧 + 后台重拉。
     if !is_home_path(req.uri().path()) {
         return None; // 首页以外无磁盘骨架
     }
@@ -186,111 +140,6 @@ fn fmt_size(len: usize) -> String {
     }
 }
 
-// ---------- 内部：XHR 15 分钟内存缓存 ----------
-
-struct XhrEntry {
-    expires: std::time::Instant,
-    status: u16,
-    hdrs: Vec<Vec<String>>,
-    body: Bytes,
-}
-
-static XHR_CACHE: LazyLock<Mutex<HashMap<String, XhrEntry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static XHR_BYTES: AtomicU64 = AtomicU64::new(0);
-const XHR_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-const XHR_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024;
-
-/// 表示档：按 Accept 选 "-j"/"-h"，存侧按实际 Content-Type、取侧预测，预测不中只 miss。
-fn xhr_kind_from_accept(accept: Option<&str>) -> &'static str {
-    match accept {
-        Some(a) if a.to_ascii_lowercase().contains("html") => "-h",
-        _ => "-j",
-    }
-}
-
-fn xhr_cache_key(
-    uri: &http::Uri,
-    host: &str,
-    cookies: Option<&str>,
-    enc: &str,
-    kind: &str,
-) -> String {
-    let path = uri.path();
-    let q = uri
-        .query()
-        .map(|q| format!("?{q}"))
-        .unwrap_or_default();
-    let cookie_tag = session_fingerprint(cookies);
-    let enc_tag = match enc {
-        "br" => "-br",
-        "gzip" => "-gz",
-        _ => "-id",
-    };
-    format!("GET {host}{path}{q}{cookie_tag}{enc_tag}{kind}")
-}
-
-/// XHR 回放：未过期返回 (状态, 头, 体)，过期惰性删除。
-fn xhr_take(key: &str) -> Option<(u16, Vec<Vec<String>>, Bytes)> {
-    let mut map = lock(&XHR_CACHE);
-    let now = std::time::Instant::now();
-    match map.get(key) {
-        Some(e) if e.expires > now => Some((e.status, e.hdrs.clone(), e.body.clone())),
-        Some(_) => {
-            let gone = map.remove(key).expect("刚判定存在");
-            XHR_BYTES.fetch_sub(gone.body.len() as u64, Ordering::Relaxed);
-            None
-        }
-        None => None,
-    }
-}
-
-/// XHR 入库：15 分钟 TTL，总量 5MB，按最早过期先淘汰。
-fn xhr_store(key: &str, status: u16, hdrs: Vec<Vec<String>>, body: Bytes) {
-    let expires = std::time::Instant::now() + XHR_TTL;
-    let mut map = lock(&XHR_CACHE);
-    xhr_sweep_expired(&mut map); // 顺带清扫过期条目
-    if let Some(old) = map.remove(key) {
-        XHR_BYTES.fetch_sub(old.body.len() as u64, Ordering::Relaxed);
-    }
-    XHR_BYTES.fetch_add(body.len() as u64, Ordering::Relaxed);
-    map.insert(
-        key.to_string(),
-        XhrEntry { expires, status, hdrs, body },
-    );
-    // 总量护栏：按最早过期先删。
-    while XHR_BYTES.load(Ordering::Relaxed) > XHR_CACHE_MAX_BYTES && map.len() > 1 {
-        let Some(victim) = map
-            .iter()
-            .min_by_key(|(_, e)| e.expires)
-            .map(|(k, _)| k.clone())
-        else {
-            break;
-        };
-        if victim == key {
-            break; // 刚入库的不自删
-        }
-        if let Some(gone) = map.remove(&victim) {
-            XHR_BYTES.fetch_sub(gone.body.len() as u64, Ordering::Relaxed);
-        }
-    }
-}
-
-/// 过期条目清扫（store 时顺带）。
-fn xhr_sweep_expired(map: &mut HashMap<String, XhrEntry>) {
-    let now = std::time::Instant::now();
-    let gone: Vec<String> = map
-        .iter()
-        .filter(|(_, e)| e.expires <= now)
-        .map(|(k, _)| k.clone())
-        .collect();
-    for k in gone {
-        if let Some(e) = map.remove(&k) {
-            XHR_BYTES.fetch_sub(e.body.len() as u64, Ordering::Relaxed);
-        }
-    }
-}
-
 /// 存路由：可缓存收集体后投递 Save（主路径零磁盘等待）。
 pub(super) async fn cache_put(
     log: &LogFn,
@@ -306,10 +155,7 @@ pub(super) async fn cache_put(
     if resp.status() != StatusCode::OK {
         return resp;
     }
-    let cookies = all_cookies(req.headers());
-    let cookies = cookies.as_deref();
     let path = req.uri().path();
-    let search_page = is_search_page(path);
     // 分类以实际 Content-Type 为准。
     let ct_lower = resp
         .headers()
@@ -317,85 +163,14 @@ pub(super) async fn cache_put(
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_ascii_lowercase())
         .unwrap_or_default();
-
     let doc_nav = is_document_nav(req);
-    // 搜索页整页 HTML → "-p" 内存桶。
-    let search_full_html =
-        search_page && doc_nav && ct_lower.starts_with("text/html");
-    // 软导航 HTML 片段 → 15 分钟内存缓存。
-    let soft_html = !doc_nav && ct_lower.starts_with("text/html");
 
-    // ② keep 骨架：仅首页 HTML，7 天跨会话。
-    if keep_route(path, &ct_lower) && !soft_html {
-        // 编码档按响应实际编码定。
+    // keep 骨架：仅首页 HTML 的文档导航，7 天跨会话。
+    if keep_route(path, &ct_lower) && doc_nav {
         return collect_and_submit_keep(log, req.uri(), host, resp).await;
     }
 
-    // ③ XHR 内存缓存：搜索页整页 + 数据正文 + 软导航片段 15 分钟。
-    if is_xhr_body(&ct_lower) || soft_html || search_full_html {
-        let (mut parts, body) = resp.into_parts();
-        let bytes = match collect_with_peek(&mut parts, body).await {
-            Ok(b) => b,
-            Err(_) => {
-                return hyper::Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .body(upstream::full_body(Bytes::from_static(b"xhr collect failed")))
-                    .unwrap();
-            }
-        };
-        // 带 <html 根或超限 = 整页，不收。
-        if soft_html {
-            let enc = parts
-                .headers
-                .get("content-encoding")
-                .and_then(|v| v.to_str().ok())
-                .map(body_encoding)
-                .unwrap_or("identity");
-            if !is_html_fragment(&ct_lower, &bytes, enc) {
-                return hyper::Response::from_parts(parts, upstream::full_body(bytes));
-            }
-        }
-        // Set-Cookie 只从缓存元数据剔除，响应原样给浏览器。
-        let cache_hdrs: Vec<Vec<String>> = super::snapshot_headers(&parts.headers, &[]);
-        // 按响应实际编码分桶。
-        let enc = response_encoding(&parts.headers);
-        // 三键互斥："-p" 整页 / "-h" 片段 / "-j" 数据。
-        let kind = if search_full_html {
-            "-p"
-        } else if ct_lower.starts_with("text/html") {
-            "-h"
-        } else {
-            "-j"
-        };
-        let key = xhr_cache_key(req.uri(), host, cookies, enc, kind);
-        // 闸门/限流错误与限流降级页拒存，响应照常交回。
-        let reject_reason = if xhr_should_reject(&bytes, enc) {
-            Some("闸门/限流错误")
-        } else if search_full_html && is_search_skeleton(&key, &bytes, enc) {
-            Some("限流骨架")
-        } else {
-            None
-        };
-        if let Some(reason) = reject_reason {
-            if search_full_html {
-                (log)(&format!("[缓存] 搜索页拒存 {path} ({reason})"));
-            } else {
-                (log)(&format!("[缓存] XHR 拒存 {path} ({reason})"));
-            }
-        } else {
-            xhr_store(&key, parts.status.as_u16(), cache_hdrs, bytes.clone());
-            if super::quiet::first_time("xhrstore", path) {
-                (log)(&format!(
-                    "[缓存] {} 入库 {path} ({} {kind}) 15 分钟",
-                    if search_full_html { "搜索页" } else { "XHR" },
-                    fmt_size(bytes.len())
-                ));
-            }
-        }
-        return hyper::Response::from_parts(parts, upstream::full_body(bytes));
-    }
-
-    resp // 其余 Content-Type（图片/二进制等）透传不入
+    resp // 其余（数据请求、图片、二进制等）透传不入
 }
 
 // ---------- 内部：管家线程 ----------
@@ -575,22 +350,6 @@ fn all_cookies(hdrs: &hyper::HeaderMap) -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
-/// 登录态 cookie 值，有值 = 已登录。
-fn session_value(cookies: Option<&str>) -> Option<&str> {
-    cookies?.split(';').map(str::trim).find_map(|kv| {
-        kv.strip_prefix("user_session=")
-            .or_else(|| kv.strip_prefix("__Host-user_session_same_site="))
-    })
-}
-
-/// 身份标签：未登录 -cloggedout，登录 = 会话号摘要。
-fn session_fingerprint(cookies: Option<&str>) -> String {
-    match session_value(cookies) {
-        Some(sess) => format!("-cs{}", crate::util::stable_hash16(sess)),
-        None => "-cloggedout".into(),
-    }
-}
-
 /// keep 骨架键 = 方法 + host + 路径查询 + 变体；编码不分桶，回放按客户端解压能力适配。
 fn live_cache_key(uri: &http::Uri, host: &str, variant: &str) -> String {
     format!("{}{variant}-k", page_cache_key(uri, host))
@@ -647,28 +406,6 @@ fn plain_prefix(bytes: &[u8], enc: &str) -> String {
     String::from_utf8_lossy(&plain).to_lowercase()
 }
 
-/// 限流降级骨架（缺 embeddedData）拒存。
-fn is_search_skeleton(key: &str, bytes: &[u8], enc: &str) -> bool {
-    if !key.contains("/search?") {
-        return false;
-    }
-    if key.contains("-json-") {
-        return false; // 骨架判定只对 HTML 生效
-    }
-    let plain = super::defuse::decompress_partial(bytes, enc, PAGE_CACHE_MAX_BODY_BYTES);
-    let text = String::from_utf8_lossy(&plain);
-    !text.contains("react-app.embeddedData")
-}
-
-/// 软导航片段判定：text/html、无 <html 根、≤256KB。
-fn is_html_fragment(ct_lower: &str, bytes: &[u8], enc: &str) -> bool {
-    if !ct_lower.starts_with("text/html") || bytes.len() > HTML_FRAGMENT_MAX_BYTES {
-        return false;
-    }
-    let p = plain_prefix(bytes, enc);
-    !p.contains("<html") && !p.contains("<!doctype")
-}
-
 /// HTML 完整性：末 2KB 有 </html>，读写两侧都查。
 fn html_complete(bytes: &[u8], enc: &str) -> bool {
     let full = super::defuse::decompress_partial(bytes, enc, 32 << 20);
@@ -691,15 +428,6 @@ const GATE_MARKERS: &[&str] = &[
 
 fn is_gate_page(plain: &str) -> bool {
     GATE_MARKERS.iter().any(|m| plain.contains(m))
-}
-
-/// XHR 入库门检：闸门/限流错误拒存，普通 error 字段照存。
-fn xhr_should_reject(bytes: &[u8], enc: &str) -> bool {
-    let plain = String::from_utf8_lossy(&super::defuse::decompress_partial(bytes, enc, 64 << 10))
-        .to_ascii_lowercase();
-    is_gate_page(&plain)
-        || plain.contains("\"rate_limited\"")
-        || plain.contains("secondary rate limit")
 }
 
 /// 磁盘条目反序列化形态：规范化响应头 + 压缩体（状态码恒 200，decode 已把关）。
@@ -1091,8 +819,6 @@ pub(super) fn invalidate_after_write(log: &LogFn, host: &str, path: &str) {
 /// 清空缓存（测试专用）。
 #[cfg(test)]
 fn page_cache_clear() {
-    lock(&XHR_CACHE).clear();
-    XHR_BYTES.store(0, Ordering::Relaxed);
     let dir = page_cache_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;

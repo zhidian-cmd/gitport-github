@@ -332,15 +332,6 @@ pub fn accepts_brotli<B>(req: &hyper::Request<B>) -> bool {
 }
 
 /// 编码档：br 优先、gzip 兜底、否则 identity；强制编码与缓存解析同源。
-pub fn encoding_bucket<B>(req: &hyper::Request<B>) -> &'static str {
-    if accepts_brotli(req) {
-        "br"
-    } else if accepts_gzip(req) {
-        "gzip"
-    } else {
-        "identity"
-    }
-}
 
 /// 重写上游请求：绝对 URL 化 + 剥代理头；嗅探型 host 强制压缩协商。
 pub fn upstream_request<B>(
