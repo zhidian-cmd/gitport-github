@@ -40,19 +40,24 @@ pub(super) async fn serve(
         // ① 通道：池里有现成的就用，没有现场建。
         match crate::pool::get_or_build(host, log).await {
             Ok((up, _fresh)) => {
-                let (ip, id) = (up.ip.clone(), up.id);
-                match fetch_full(&Leg::H2(up), log, &url, req).await {
-                    // 上游拒流(并发流顶格)：段内重试骑原通道必再被拒——拆通道换一条整单重来。
-                    Err(e) if e.contains("refused stream") => {
-                        crate::pool::ledger::drop_h2_id(&ip, id);
-                        (log)(&format!("[分片] {host}{path} 上游拒流, 拆通道换一条重拉"));
-                        match crate::pool::get_or_build(host, log).await {
-                            Ok((up2, _)) => fetch_full(&Leg::H2(up2), log, &url, req).await,
-                            Err(e2) => Err(format!("要通道失败: {e2}")),
-                        }
+                let leg = Leg::H2(up);
+                let mut fetched = fetch_full(&leg, log, &url, req).await;
+                // 上游拒流(并发顶格/边缘减载)：通道压着在途流在排空，等 500ms 即有空位，
+                // 原通道复用整单重试至多 3 次；不拆通道——拆了连带断开整条连接的全部在途流。
+                let mut n = 0;
+                loop {
+                    let refused = matches!(&fetched, Err(e) if e.contains("refused stream"));
+                    if !refused || n == 3 {
+                        break;
                     }
-                    other => other,
+                    n += 1;
+                    (log)(&format!(
+                        "[分片] {host}{path} 上游拒流, 等 500ms 原通道重试({n}/3)"
+                    ));
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    fetched = fetch_full(&leg, log, &url, req).await;
                 }
+                fetched
             }
             Err(e) => Err(format!("要通道失败: {e}")),
         }
