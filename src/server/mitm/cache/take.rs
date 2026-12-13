@@ -98,16 +98,21 @@ pub(in crate::server::mitm) async fn get(
                 ))
             }
             store::Kind::Content => store::serve_content(log, req, host, path).await,
-            store::Kind::Assets => {
-                let (resp, route) = fetch::serve(log, req, host).await;
-                Ok((resp, route))
-            }
+            store::Kind::Assets => store::serve_assets(log, req, host, path).await,
         });
     }
     // ② 内容资格表（表外媒体：viewscreen、任何域媒体后缀）：分片只拉不存，不登记、不落盘。
     if takes(host, path) {
-        let (resp, route) = fetch::serve(log, req, host).await;
-        return Some(Ok((resp, route)));
+        return Some(match fetch::pull(log, req, host).await {
+            Ok((st, hdrs, body)) => Ok((
+                store::response_from_strings(st, &hdrs, body, None),
+                "shard",
+            )),
+            Err(e) => {
+                (log)(&format!("[分片] {host}{path} 拉取放弃({e})"));
+                Err(super::super::plain_502())
+            }
+        });
     }
     None
 }

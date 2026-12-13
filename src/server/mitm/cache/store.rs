@@ -717,6 +717,75 @@ pub(in crate::server::mitm) fn sweep_keep() {
     }
 }
 
+// ---------- 资产行叫存：在途合并 + 独立任务分片拉取入库 ----------
+
+/// 资产行（githubassets）叫存：未命中登记在途（同 URL 并发等一份），独立任务走
+/// 分片拉取器整包拉取入库——任务与浏览器解耦，跳转掐断不伤入库（下个访问者秒回）。
+/// Ok = (组装好的响应, "store")；Err = 最终 502（拉取放弃）。
+pub(in crate::server::mitm) async fn serve_assets(
+    log: &LogFn,
+    req: &hyper::Request<Incoming>,
+    host: &str,
+    path: &str,
+) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
+    let url = format!("https://{host}{path}");
+    let referer = req
+        .headers()
+        .get("referer")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let rx = match begin(&url) {
+        Begin::Joined(rx) => rx,
+        Begin::Started(rx) => {
+            let (u, h, r, lg) = (url.clone(), host.to_string(), referer.clone(), log.clone());
+            tokio::spawn(async move {
+                let res = match crate::pool::get_or_build(&h, &lg).await {
+                    Ok((up, _)) => match super::fetch::pull_on(up, &u, &h, r.as_deref(), &lg).await
+                    {
+                        Ok((st, hdrs, body)) => {
+                            let p = u.split("//").nth(1).unwrap_or(&u).to_string();
+                            match put(&u, &h, st, &hdrs, &body) {
+                                Ok(_) => {
+                                    if super::super::quiet::first_time("storeput", &p) {
+                                        (lg)(&format!(
+                                            "[库存] {p} 后台拉取入库 ({}B)",
+                                            body.len()
+                                        ));
+                                    }
+                                }
+                                Err(e) => (lg)(&format!("[库存] {p} 入库失败({e})")),
+                            }
+                            Ok(Cached {
+                                status: st,
+                                hdrs,
+                                body,
+                            })
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(format!("要通道失败: {e}")),
+                };
+                finish(&u, res);
+            });
+            rx
+        }
+    };
+    let res = match wait(rx).await {
+        Some(res) => res,
+        None => Err("拉取任务消失".to_string()),
+    };
+    match res {
+        Ok(c) => Ok((
+            response_from_strings(c.status, &c.hdrs, c.body, None),
+            "store",
+        )),
+        Err(e) => {
+            (log)(&format!("[库存] {host}{path} 拉取放弃({e})"));
+            Err(plain_502())
+        }
+    }
+}
+
 // ---------- 在途合并：同 URL 并发等一份 ----------
 
 type PendingTx = tokio::sync::watch::Sender<Option<Result<Cached, String>>>;

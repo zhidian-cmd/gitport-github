@@ -1,9 +1,8 @@
-//! 通用分片拉取器：总机送来的资产单，给 URL 还完整内容；h2 通道并发拉满换速度。
+//! 分片拉取器：给一个 URL 还完整内容；h2 通道并发拉满换速度。
 //! use_h1 名单域（viewscreen：服务端 h2 单连接并发流受限，实验锁定）走 Leg::H1——
 //! 每段一条 h1 连接用完即弃不进池，其余域 Leg::H2 骑池通道。
-//! 做法：128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并不落盘；重试一次仍败回 502。
-use super::store;
-use super::super::plain_502;
+//! 做法：128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并；重试一次仍败报错。
+//! 纯拉取：不认识缓存——不查库存、不登记在途、不落盘，组装与入库都在调用方（取/存）。
 use crate::robot::{serial_dial_skip, DialProto, DialSkip};
 use crate::server::mitm::download::cache::check_sequential;
 use crate::server::upstream::{self, BoxBody, Incoming};
@@ -26,13 +25,13 @@ fn use_h1(host: &str) -> bool {
     host == "viewscreen.githubusercontent.com"
 }
 
-/// 门入口：接管拉取，成功回完整内容响应，失败回 502。返回 (响应, 路由名)——
-/// 库存命中/在途合并记 "store"，其余记 "shard"。
-pub(in crate::server::mitm) async fn serve(
+/// 表外媒体拉取入口（取的资格表分支调）：从浏览器请求提取 referer 与条件头，
+/// 选腿（viewscreen 走 h1 直拨，其余骑池通道）拉整包。失败报错，组装与 502 在调用方。
+pub(in crate::server::mitm) async fn pull(
     log: &LogFn,
     req: &hyper::Request<Incoming>,
     host: &str,
-) -> (axum::response::Response<BoxBody>, &'static str) {
+) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
     let path = super::super::path_of(req.uri());
     let url = format!("https://{host}{path}");
     let referer = req
@@ -51,79 +50,37 @@ pub(in crate::server::mitm) async fn serve(
         .collect();
     if use_h1(host) {
         // h1 专路：不进池，初片与每段各拨一条自己的连接；条件请求照传（304 直回）。
-        let fetched = fetch_retried(&Leg::H1 { host }, host, &url, referer.as_deref(), &conds, log)
-            .await;
-        (to_response(log, host, &path, fetched), "shard")
-    } else if matches!(store::kind(host), Some(store::Kind::Assets)) {
-        // ① 在途合并：已有任务就订阅同一份；没有就登记并派独立拉取任务。
-        //    任务与请求解耦：浏览器中途掐断只丢等待者，拉取照常入库（下个访问者秒回）。
-        //    （磁盘命中已前置到 take.rs 统一查。）
-        let rx = match store::begin(&url) {
-            store::Begin::Joined(rx) => rx,
-            store::Begin::Started(rx) => {
-                let (u, h, r, lg) = (url.clone(), host.to_string(), referer.clone(), log.clone());
-                tokio::spawn(async move {
-                    let res = match crate::pool::get_or_build(&h, &lg).await {
-                        Ok((up, _)) => {
-                            let leg = Leg::H2(up);
-                            // 库存路径不带条件头：要全量 200 才好入库。
-                            let out = fetch_retried(&leg, &h, &u, r.as_deref(), &[], &lg).await;
-                            match out {
-                                Ok((st, hdrs, body)) => {
-                                    let p = path_of_url(&u);
-                                    match store::put(&u, &h, st, &hdrs, &body) {
-                                        Ok(_) => {
-                                            if super::super::quiet::first_time("storeput", &p) {
-                                                (lg)(&format!(
-                                                    "[库存] {p} 后台拉取入库 ({}B)",
-                                                    body.len()
-                                                ));
-                                            }
-                                        }
-                                        Err(e) => (lg)(&format!("[库存] {p} 入库失败({e})")),
-                                    }
-                                    Ok(store::Cached {
-                                        status: st,
-                                        hdrs,
-                                        body,
-                                    })
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                        Err(e) => Err(format!("要通道失败: {e}")),
-                    };
-                    store::finish(&u, res);
-                });
-                rx
-            }
-        };
-        // ② 等在途结果。
-        let res = match store::wait(rx).await {
-            Some(res) => res,
-            None => Err("拉取任务消失".to_string()),
-        };
-        match res {
-            Ok(c) => (cached_response(&c), "store"),
-            Err(e) => {
-                (log)(&format!("[分片] {host}{path} 拉取放弃({e})"));
-                (plain_502(), "shard")
-            }
-        }
+        fetch_retried(&Leg::H1 { host }, host, &url, referer.as_deref(), &conds, log).await
     } else {
-        // 非 githubassets（camo 等）：原路直取，条件请求照传。
-        match crate::pool::get_or_build(host, log).await {
-            Ok((up, _fresh)) => {
-                let leg = Leg::H2(up);
-                let fetched = fetch_retried(&leg, host, &url, referer.as_deref(), &conds, log).await;
-                (to_response(log, host, &path, fetched), "shard")
-            }
-            Err(e) => {
-                (log)(&format!("[分片] {host}{path} 拉取放弃(要通道失败: {e})"));
-                (plain_502(), "shard")
-            }
-        }
+        let (up, _fresh) = crate::pool::get_or_build(host, log).await?;
+        fetch_retried(&Leg::H2(up), host, &url, referer.as_deref(), &conds, log).await
     }
+}
+
+/// 资产任务拉取（存的在途任务用）：调用方给的池通道 + 拒流重试，不带条件头
+/// （库存路径要拿全量 200 入库，不替浏览器做 304 舞），防盗链域带 Referer。
+pub(in crate::server::mitm) async fn pull_on(
+    up: crate::pool::ledger::H2Upstream,
+    url: &str,
+    host: &str,
+    referer: Option<&str>,
+    log: &LogFn,
+) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
+    fetch_retried(&Leg::H2(up), host, url, referer, &[], log).await
+}
+
+/// 资产整包拉取（存的后台重拉用）：池通道 + 拒流重试，不带条件头（要全量 200 入库）。
+pub(in crate::server::mitm) async fn fetch_whole(
+    url: &str,
+    host: &str,
+    log: &LogFn,
+) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
+    let (up, _) = crate::pool::get_or_build(host, log).await?;
+    fetch_retried(&Leg::H2(up), host, url, None, &[], log).await
+}
+
+fn path_of_url(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
 }
 
 /// H2 整单拉取 + 拒流重试：上游拒流(并发顶格/边缘减载)时通道压着在途流在排空，
@@ -155,43 +112,6 @@ async fn fetch_retried(
         }
     }
     fetched
-}
-
-/// 资产整包拉取（存的后台重拉用）：池通道 + 拒流重试，不带条件头（要全量 200 入库）。
-pub(in crate::server::mitm) async fn fetch_whole(
-    url: &str,
-    host: &str,
-    log: &LogFn,
-) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let (up, _) = crate::pool::get_or_build(host, log).await?;
-    fetch_retried(&Leg::H2(up), host, url, None, &[], log).await
-}
-
-/// 拉取结果组装响应；失败留痕回 502。
-fn to_response(
-    log: &LogFn,
-    host: &str,
-    path: &str,
-    fetched: Result<(u16, Vec<Vec<String>>, Bytes), String>,
-) -> axum::response::Response<BoxBody> {
-    match fetched {
-        Ok((st, hdrs, body)) => {
-            store::response_from_strings(st, &hdrs, body, None)
-        }
-        Err(e) => {
-            (log)(&format!("[分片] {host}{path} 拉取放弃({e})"));
-            plain_502()
-        }
-    }
-}
-
-/// 库存条目组装响应。
-fn cached_response(c: &store::Cached) -> axum::response::Response<BoxBody> {
-    store::response_from_strings(c.status, &c.hdrs, c.body.clone(), None)
-}
-
-fn path_of_url(url: &str) -> &str {
-    url.split('?').next().unwrap_or(url)
 }
 
 /// 分片拨腿：h2 骑池通道复用；h1 一段一条连接现拨用完即弃不进池。
