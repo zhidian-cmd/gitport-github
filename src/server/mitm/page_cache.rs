@@ -1348,7 +1348,12 @@ pub(crate) fn take(url: &str) -> Option<Cached> {
 /// 入库；非 200、超单条上限、类型门不过不收。
 /// 台账在写前取基线（写后扫描会把本条算两次），覆盖同名 URL 时扣旧账。
 pub(crate) fn put(url: &str, host: &str, status: u16, hdrs: &[Vec<String>], body: &[u8]) {
-    if status != 200 || body.len() > MAX_ENTRY_BYTES || !storeable_hdrs(host, hdrs) {
+    let assets = host == "github.githubassets.com";
+    if status != 200 {
+        return;
+    }
+    // 资产夹层：单条 8MB 上限 + 内容门；图片夹层：不设上限。
+    if assets && (body.len() > MAX_ENTRY_BYTES || !storeable_hdrs(host, hdrs)) {
         return;
     }
     let dir = dir_for(host);
@@ -1366,7 +1371,56 @@ pub(crate) fn put(url: &str, host: &str, status: u16, hdrs: &[Vec<String>], body
         return;
     }
     set_total(&dir, pre.saturating_sub(existed) + buf.len() as u64);
-    evict_if_over(&dir);
+    if assets {
+        evict_if_over(&dir);
+    } else {
+        sweep_expired(&dir);
+    }
+}
+
+/// 图片夹层只按时间删：写入时顺手清一遍过了保鲜期的条目（各条按自己 host 的保鲜期）。
+fn sweep_expired(dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = crate::util::now_ms();
+    for e in rd.flatten() {
+        let p = e.path();
+        let Some((url, at)) = head_of(&p) else {
+            continue;
+        };
+        let host = url
+            .parse::<http::Uri>()
+            .ok()
+            .and_then(|u| u.host().map(|h| h.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if is_expired(&host, at, now) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// 轻读条目头（4B 长度 + json 元数据），取 (URL, 出生戳)；坏头跳过不删。
+fn head_of(path: &std::path::Path) -> Option<(String, u64)> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut len_buf = [0u8; 4];
+    f.read_exact(&mut len_buf).ok()?;
+    let hlen = u32::from_be_bytes(len_buf) as usize;
+    if hlen == 0 || hlen > 64 * 1024 {
+        return None;
+    }
+    let mut hb = vec![0u8; hlen];
+    f.read_exact(&mut hb).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&hb).ok()?;
+    let url = v.get("key")?.as_str()?.to_string();
+    let arr = v.get("headers")?.as_array()?;
+    for pair in arr {
+        if pair.get(0)?.as_str()? == STORED_AT {
+            return Some((url, pair.get(1)?.as_str()?.parse().ok()?));
+        }
+    }
+    None
 }
 
 // ---------- 在途合并：同 URL 并发等一份 ----------
