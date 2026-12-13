@@ -152,6 +152,32 @@ fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
     );
 }
 
+/// no-store 开闸：出口一律覆写 cache-control，上游的 immutable/must-revalidate 全让位。
+#[test]
+fn write_upstream_forces_no_store() {
+    let (log, _lines) = abort_log();
+    let info = UpstreamInfo::default();
+    let resp = hyper::Response::builder()
+        .status(200)
+        .header("cache-control", "public, max-age=31536000, immutable")
+        .body(upstream::full_body(Bytes::from_static(b"js")))
+        .unwrap();
+    let resp = write_upstream(
+        &log,
+        resp,
+        "shard",
+        &info,
+        "github.githubassets.com",
+        "/assets/a.js",
+        false,
+    );
+    assert_eq!(
+        resp.headers().get("cache-control").unwrap(),
+        "no-store",
+        "出口必须覆写为 no-store"
+    );
+}
+
 /// 掐断监视日志收集器。
 fn abort_log() -> (LogFn, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let lines: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();

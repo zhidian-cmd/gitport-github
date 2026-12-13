@@ -393,6 +393,12 @@ fn write_upstream(
     let (mut parts, body) = resp.into_parts();
     parts.headers.remove("connection");
     parts.headers.remove("transfer-encoding");
+    // no-store 开闸：浏览器缓存（HTTP 缓存 + bfcache）全面让位，一切以代理库存为准——
+    // 资产/图片由库存层接（本机回环毫秒级），回退永远走真实导航（治回退跳页）。
+    // githubassets 的 immutable / 首页的 must-revalidate 在此一律让位。
+    parts
+        .headers
+        .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     // 调用点恒传非空路由名，直写头。
     parts
         .headers
