@@ -14,8 +14,7 @@ use std::time::{Duration, Instant};
 pub(crate) mod cache;
  mod defuse;
 pub(crate) mod download;
-mod mirror_discover;
- mod page_cache;
+ mod mirror_discover;
  mod switchboard;
 pub(crate) mod quiet;
 
@@ -188,7 +187,7 @@ async fn proxy_http(
         None => out,
     };
     // 分诊全在 switchboard（政策单点）；路由名随响应返回，统一包一次诊断头。
-    let (resp, route) =
+    let (mut resp, route) =
         match switchboard::dispatch(&log, &req, &out_body, &host, &path, &info, &replay).await {
             Ok(v) => v,
             Err(bail) => {
@@ -199,8 +198,6 @@ async fn proxy_http(
                 return bail;
             }
         };
-    // 存路由由 page_cache 内部判定。
-    let mut resp = page_cache::cache_put(&log, &req, &host, resp).await;
     // codeload 3xx 一律禁缓存（no-store）。
     if host == "codeload.github.com" && resp.status().is_redirection() {
         resp.headers_mut().insert(

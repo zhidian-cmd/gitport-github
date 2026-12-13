@@ -30,7 +30,8 @@ pub(in crate::server::mitm) fn spawn(
     });
 }
 
-/// 处理一条命中留痕。
+/// 处理一条命中留痕。过期处理分两种：资源重拉覆盖；首页直接删（后台没有登录态，
+/// 替首页重拉回来的是未登录落地页，存下去发给登录用户就错了——随请求行不能后台拉）。
 fn handle(mail: Mail, log: &LogFn) {
     match mail {
         Mail::Resource {
@@ -46,14 +47,23 @@ fn handle(mail: Mail, log: &LogFn) {
             (log)(&format!("[库存] {url} 已过保鲜期, 后台重拉"));
             store::refresh_bg(&url, &host, log);
         }
+        Mail::Home { url, stored_at_ms } => {
+            let now = crate::util::now_ms();
+            if !store::is_expired("github.com", stored_at_ms, now) {
+                store::touch(&url, "github.com"); // 新鲜：摸 mtime
+                return;
+            }
+            store::remove(&url, "github.com");
+            (log)("[缓存] 首页快照过期, 删除条目, 下次访问随请求存新");
+        }
     }
 }
 
-/// 定时清扫：资产超量淘汰；图片超"保鲜期 + 7 天宽限"删；keep 超期删。
+/// 定时清扫：资产超量淘汰；图片超"保鲜期 + 7 天宽限"删；keep 超 7 天 mtime 删。
 fn sweep_all(log: &LogFn) {
     store::sweep_assets();
     store::sweep_images();
-    super::super::page_cache::sweep_expired_keep();
+    store::sweep_keep();
     (log)("[缓存] 定时清扫一轮完成");
 }
 

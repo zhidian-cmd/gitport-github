@@ -1,6 +1,6 @@
-//! 缓存层封面：缓存实例（根目录 + 管的邮箱）、内容资格表；声明子文件。
-//! 子文件：entry（条目格式）、take（取主流程）、store（库存夹层）、fetch（分片拉取器）、
-//! manage（管：过期判定 + 后台重拉 + 定时清扫）。首页骨架层暂留 page_cache.rs（取侧由 take 调用）。
+//! 缓存层封面：缓存实例（根目录 + 管的邮箱）、URL 表、内容资格表；声明子文件。
+//! 子文件：entry（条目格式）、take（取主流程）、store（库存夹层+首页随请求入库）、
+//! fetch（分片拉取器）、manage（管：过期判定 + 后台重拉/删除 + 定时清扫）。
 //!
 //! 调用方向只有一条：总机 → 取(take) → 存(store) → 拉取器(fetch) → 通道池/上游；
 //! 取给管(manage)只投邮箱，管调存做后台重拉。
@@ -36,17 +36,32 @@ pub(in crate::server::mitm) fn takes(host: &str, path_with_query: &str) -> bool 
     MEDIA_EXTS.iter().any(|e| lower.ends_with(e))
 }
 
+/// 缓存门准入：GET、不带 Range、不带 no-cache（强刷要绕过缓存——现状规则）。
+/// 总机缓存门按此判定，测试钉住边界。
+pub(in crate::server::mitm) fn gate_open(method: &http::Method, headers: &http::HeaderMap) -> bool {
+    method == http::Method::GET
+        && !headers.contains_key("range")
+        && !headers
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .map(|c| c.to_ascii_lowercase().contains("no-cache"))
+            .unwrap_or(false)
+}
+
 // ---------- 缓存实例与管的邮箱 ----------
 
-/// 取投给管的命中留痕；管判保鲜期决定摸新还是后台重拉。
+/// 取投给管的命中留痕；管判保鲜期决定摸新、后台重拉还是删除。
 #[derive(Debug)]
 pub(crate) enum Mail {
-    /// 资源行命中：(完整 URL, host, 条目出生时刻毫秒)。
+    /// 资源行命中：(完整 URL, host, 条目出生时刻毫秒)。过期由管后台重拉覆盖。
     Resource {
         url: String,
         host: String,
         stored_at_ms: u64,
     },
+    /// 首页随请求行命中：(完整 URL, 条目出生时刻毫秒)。过期由管直接删——
+    /// 后台没有登录态，重拉回来的是未登录落地页，不能存。
+    Home { url: String, stored_at_ms: u64 },
 }
 
 /// 缓存实例：持根目录与管的邮箱。启动时建实例（进程级一个），根目录由启动处给定。
@@ -109,3 +124,7 @@ pub(in crate::server::mitm) fn page_cache_dir() -> std::path::PathBuf {
 #[cfg(test)]
 #[path = "../../../tests/tmpdir.rs"]
 pub(crate) mod tmpdir;
+
+#[cfg(test)]
+#[path = "../../../tests/server/mitm/cache/gate_tests.rs"]
+mod gate_tests;

@@ -30,17 +30,17 @@ fn html_hdrs() -> Vec<Vec<String>> {
 #[test]
 fn roundtrip_and_gate() {
     let (dir, _g) = own_dir("rt");
-    put("https://x/a.js", "github.githubassets.com", 200, &js_hdrs(), b"body-a");
+    let _ = put("https://x/a.js", "github.githubassets.com", 200, &js_hdrs(), b"body-a");
     let (hit, at) = take("https://x/a.js").expect("入库应命中");
     assert_eq!(hit.status, 200);
     assert_eq!(hit.body, &b"body-a"[..]);
     assert!(hit.hdrs.iter().any(|p| p[0] == "content-type"));
     assert_ne!(at, 0, "出生戳应随命中传出（供取投邮箱给管）");
 
-    put("https://x/err.html", "github.githubassets.com", 200, &html_hdrs(), b"<html/>");
+    let _ = put("https://x/err.html", "github.githubassets.com", 200, &html_hdrs(), b"<html/>");
     assert!(take("https://x/err.html").is_none(), "text/html 200 是错误页不收");
 
-    put("https://x/gone.js", "github.githubassets.com", 404, &js_hdrs(), b"");
+    let _ = put("https://x/gone.js", "github.githubassets.com", 404, &js_hdrs(), b"");
     assert!(take("https://x/gone.js").is_none(), "非 200 不收");
 
     assert!(take("https://x/never").is_none(), "未知 URL 当 miss");
@@ -66,10 +66,10 @@ fn collision_never_serves_wrong_url() {
 fn lru_eviction_keeps_recent() {
     let (dir, _g) = own_dir("lru");
     STORE_CAP_OVERRIDE.store(3_000, Ordering::Relaxed);
-    put("https://x/old.js", "github.githubassets.com", 200, &js_hdrs(), &[b'a'; 1_000]);
+    let _ = put("https://x/old.js", "github.githubassets.com", 200, &js_hdrs(), &[b'a'; 1_000]);
     backdate(&dir, "https://x/old.js"); // 保证 oldest 地位（mtime 分辨率足够但仍钉死）
-    put("https://x/mid.js", "github.githubassets.com", 200, &js_hdrs(), &[b'b'; 1_000]);
-    put("https://x/new.js", "github.githubassets.com", 200, &js_hdrs(), &[b'c'; 1_000]); // 越界
+    let _ = put("https://x/mid.js", "github.githubassets.com", 200, &js_hdrs(), &[b'b'; 1_000]);
+    let _ = put("https://x/new.js", "github.githubassets.com", 200, &js_hdrs(), &[b'c'; 1_000]); // 越界
     sweep_assets(); // 管的定时清扫触发淘汰
     assert!(take("https://x/old.js").is_none(), "最旧应被淘汰");
     assert!(take("https://x/mid.js").is_some(), "次新必须留住");
@@ -111,7 +111,7 @@ async fn pending_merge_and_finish() {
 #[test]
 fn touch_refreshes_mtime() {
     let (dir, _g) = own_dir("touch");
-    put("https://x/t.js", "github.githubassets.com", 200, &js_hdrs(), b"t");
+    let _ = put("https://x/t.js", "github.githubassets.com", 200, &js_hdrs(), b"t");
     backdate(&dir, "https://x/t.js");
     let path = dir.join(crate::util::stable_hash16("https://x/t.js"));
     let before = std::fs::metadata(&path).unwrap().modified().unwrap();

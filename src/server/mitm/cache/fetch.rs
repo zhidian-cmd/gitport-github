@@ -54,7 +54,7 @@ pub(in crate::server::mitm) async fn serve(
         let fetched = fetch_retried(&Leg::H1 { host }, host, &url, referer.as_deref(), &conds, log)
             .await;
         (to_response(log, host, &path, fetched), "shard")
-    } else if matches!(store::kind(host), Some(store::Kind::GithubAssets)) {
+    } else if matches!(store::kind(host), Some(store::Kind::Assets)) {
         // ① 在途合并：已有任务就订阅同一份；没有就登记并派独立拉取任务。
         //    任务与请求解耦：浏览器中途掐断只丢等待者，拉取照常入库（下个访问者秒回）。
         //    （磁盘命中已前置到 take.rs 统一查。）
@@ -70,13 +70,17 @@ pub(in crate::server::mitm) async fn serve(
                             let out = fetch_retried(&leg, &h, &u, r.as_deref(), &[], &lg).await;
                             match out {
                                 Ok((st, hdrs, body)) => {
-                                    store::put(&u, &h, st, &hdrs, &body);
                                     let p = path_of_url(&u);
-                                    if super::super::quiet::first_time("storeput", &p) {
-                                        (lg)(&format!(
-                                            "[库存] {p} 后台拉取入库 ({}B)",
-                                            body.len()
-                                        ));
+                                    match store::put(&u, &h, st, &hdrs, &body) {
+                                        Ok(_) => {
+                                            if super::super::quiet::first_time("storeput", &p) {
+                                                (lg)(&format!(
+                                                    "[库存] {p} 后台拉取入库 ({}B)",
+                                                    body.len()
+                                                ));
+                                            }
+                                        }
+                                        Err(e) => (lg)(&format!("[库存] {p} 入库失败({e})")),
                                     }
                                     Ok(store::Cached {
                                         status: st,
@@ -172,7 +176,7 @@ fn to_response(
 ) -> axum::response::Response<BoxBody> {
     match fetched {
         Ok((st, hdrs, body)) => {
-            super::super::page_cache::response_from_strings(st, &hdrs, body, None)
+            store::response_from_strings(st, &hdrs, body, None)
         }
         Err(e) => {
             (log)(&format!("[分片] {host}{path} 拉取放弃({e})"));
@@ -183,7 +187,7 @@ fn to_response(
 
 /// 库存条目组装响应。
 fn cached_response(c: &store::Cached) -> axum::response::Response<BoxBody> {
-    super::super::page_cache::response_from_strings(c.status, &c.hdrs, c.body.clone(), None)
+    store::response_from_strings(c.status, &c.hdrs, c.body.clone(), None)
 }
 
 fn path_of_url(url: &str) -> &str {

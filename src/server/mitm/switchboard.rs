@@ -84,15 +84,36 @@ pub(super) async fn dispatch(
         }
         // 下载器忙/未配目录：继续走下面的直连，浏览器照常下载。
     }
-    // 缓存门：GET 且无 Range 交给 cache.get（首页骨架/库存直答/分片全在里面）。
-    // Some(Ok)=缓存应答直接交回；Some(Err)=拉取放弃的最终 502；None=缓存不管，走直连。
-    if req.method() == Method::GET && !req.headers().contains_key("range") {
-        match cache::take::get(log, req, host, path).await {
+    // 缓存门：GET、不带 Range、不带 no-cache（强刷要绕过缓存——现状规则，判定单点在 cache::gate_open）。
+    // 总机把这次请求的上游形态（out_body/info/replay）一并交给取：随请求行（首页）未命中时，
+    // 取借这条直连腿自己拉（含风控重试），总机的直连腿不再重复走；别的行忽略它。
+    if cache::gate_open(req.method(), req.headers()) {
+        match cache::take::get(log, req, out_body, host, path, info, replay).await {
             Some(Ok((resp, route))) => return Ok((resp, route)),
             Some(Err(bail)) => return Err(bail),
             None => {}
         }
     }
+    // 直连腿：与随请求行同一条腿（get_direct + 风控页重试 + 兜底页）。
+    let resp = direct_full(log, req, out_body, host, path, info, replay).await;
+    resp.map(|r| (r, "direct"))
+}
+
+/// 直连腿全套：get_direct（通道/重试/记账）+ 风控页 gh_defuse 重试 + 兜底页。
+/// 总机直连腿与缓存门随请求行（首页）共用同一条腿，保证行为一致。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn direct_full(
+    log: &LogFn,
+    req: &hyper::Request<hyper::body::Incoming>,
+    out_body: &hyper::Request<BoxBody>,
+    host: &str,
+    path: &str,
+    info: &UpstreamInfo,
+    replay: &Option<Bytes>,
+) -> Result<
+    axum::response::Response<BoxBody>,
+    axum::response::Response<BoxBody>,
+> {
     let mut resp = match get_direct(log, out_body, host, info, replay).await {
         Ok(r) => r,
         Err(e) => {
@@ -122,7 +143,7 @@ pub(super) async fn dispatch(
             }
         }
     }
-    Ok((resp, "direct"))
+    Ok(resp)
 }
 
 const SESSION_REQUEST_BUDGET: Duration = Duration::from_millis(2500); // 会话域响应头预算

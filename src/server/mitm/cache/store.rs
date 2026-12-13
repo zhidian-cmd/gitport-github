@@ -47,7 +47,8 @@ pub struct Cached {
 #[cfg(test)]
 pub(crate) static STORE_DIR_OVERRIDE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// 分文件夹：资产（githubassets 的 js/css/font）一个夹层，图片/头像等另一个夹层。
+/// 分文件夹：资产（githubassets 的 js/css/font）一个夹层，图片/头像等一个夹层，
+/// 首页用 keep（沿用现状目录名）。
 fn dir_for(host: &str) -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(d) = STORE_DIR_OVERRIDE
@@ -57,10 +58,10 @@ fn dir_for(host: &str) -> std::path::PathBuf {
     {
         return d;
     }
-    let shelf = if host == "github.githubassets.com" {
-        "assets"
-    } else {
-        "images"
+    let shelf = match host {
+        "github.githubassets.com" => "assets",
+        "github.com" => "keep",
+        _ => "images",
     };
     super::page_cache_dir().join(shelf)
 }
@@ -79,29 +80,33 @@ fn ensure_dir(dir: &std::path::Path) -> bool {
     true
 }
 
-/// 库存域分类：GithubAssets 走分片器内部（Range 分片拉取），Content 由总机直答（单 GET）。
+/// 库存域分类（URL 表）：Assets 走分片器内部（Range 分片拉取），Content 由总机直答（单 GET），
+/// Home 是首页随请求行（路径限定恰好 / 且无查询串，由 take.rs 比对）。
 pub(crate) enum Kind {
-    GithubAssets,
+    Assets,
     Content,
+    Home,
 }
 
 pub(crate) fn kind(host: &str) -> Option<Kind> {
     match host {
-        "github.githubassets.com" => Some(Kind::GithubAssets),
+        "github.githubassets.com" => Some(Kind::Assets),
         "camo.githubusercontent.com"
         | "avatars.githubusercontent.com"
         | "user-images.githubusercontent.com"
         | "private-user-images.githubusercontent.com"
         | "raw.githubusercontent.com" => Some(Kind::Content),
+        "github.com" => Some(Kind::Home),
         _ => None,
     }
 }
 
-/// 保鲜期（毫秒）：raw 同名会改内容取短；私图签名 URL 取保守短值；其余 24h。
+/// 保鲜期（毫秒）：raw 同名会改内容取短；私图签名 URL 取保守短值；首页 7 天；其余 24h。
 fn ttl_ms(host: &str) -> u64 {
     match host {
         "raw.githubusercontent.com" => 10 * 60 * 1000,
         "private-user-images.githubusercontent.com" => 30 * 60 * 1000,
+        "github.com" => 7 * 24 * 60 * 60 * 1000,
         _ => 24 * 60 * 60 * 1000,
     }
 }
@@ -245,32 +250,37 @@ pub(crate) fn touch(url: &str, host: &str) {
 
 // ---------- 写：入库 + 越界淘汰 ----------
 
-/// 入库；非 200、超单条上限、类型门不过不收。
+/// 入库；非 200、超单条上限、类型门不过不收（返回拒存/失败原因，调用方记日志）。
 /// 台账在写前取基线（写后扫描会把本条算两次），覆盖同名 URL 时扣旧账。
-pub(crate) fn put(url: &str, host: &str, status: u16, hdrs: &[Vec<String>], body: &[u8]) {
+pub(crate) fn put(
+    url: &str,
+    host: &str,
+    status: u16,
+    hdrs: &[Vec<String>],
+    body: &[u8],
+) -> Result<(), String> {
     let assets = host == "github.githubassets.com";
     if status != 200 {
-        return;
+        return Err(format!("非 200({status})"));
     }
-    // 资产夹层：单条 8MB 上限 + 内容门；图片夹层：不设上限。
+    // 资产夹层：单条 8MB 上限 + 内容门；图片/首页夹层：不设单条上限（首页 2MB 在门检做）。
     if assets && (body.len() > MAX_ENTRY_BYTES || !storeable_hdrs(host, hdrs)) {
-        return;
+        return Err("资产门检不过(超 8MB 或非 js/css/font)".to_string());
     }
     let dir = dir_for(host);
     if !ensure_dir(&dir) {
-        return;
+        return Err("缓存目录创建失败".to_string());
     }
-    // 出生戳写进条目元数据（take 判 TTL 后剥离）。
+    // 出生戳写进条目元数据（管判 TTL 后剥离）。
     let mut hdrs: Vec<Vec<String>> = hdrs.to_vec();
     hdrs.push(vec![STORED_AT.to_string(), crate::util::now_ms().to_string()]);
     let path = dir.join(crate::util::stable_hash16(url));
     let pre = total_of(&dir);
     let existed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let buf = entry::encode(url, &hdrs, body);
-    if fsx::write_atomic(&path, &buf).is_err() {
-        return;
-    }
+    fsx::write_atomic(&path, &buf).map_err(|e| e.to_string())?;
     set_total(&dir, pre.saturating_sub(existed) + buf.len() as u64);
+    Ok(())
 }
 
 /// 资产夹层超量淘汰（管的定时清扫调）：越界按 mtime 从旧到新删。
@@ -369,7 +379,9 @@ pub(in crate::server::mitm) async fn serve_content(
                                         let hdrs =
                                             super::super::snapshot_headers(&parts.headers, &[]);
                                         let st = parts.status.as_u16();
-                                        put(&u, &h, st, &hdrs, &bytes);
+                                        if let Err(e) = put(&u, &h, st, &hdrs, &bytes) {
+                                            (lg)(&format!("[库存] {u} 入库失败({e})"));
+                                        }
                                         Ok(Cached {
                                             status: st,
                                             hdrs,
@@ -398,7 +410,7 @@ pub(in crate::server::mitm) async fn serve_content(
     };
     match res {
         Ok(c) => Ok((
-            super::super::page_cache::response_from_strings(c.status, &c.hdrs, c.body, None),
+            response_from_strings(c.status, &c.hdrs, c.body, None),
             "store",
         )),
         Err(e) => {
@@ -427,7 +439,9 @@ pub(crate) fn refresh_bg(url: &str, host: &str, log: &LogFn) {
             Ok((st, hdrs, body)) => {
                 let ok = st == 200;
                 if ok {
-                    put(&u, &h, st, &hdrs, &body);
+                    if let Err(e) = put(&u, &h, st, &hdrs, &body) {
+                        (lg)(&format!("[库存] {u} 重拉入库失败({e})"));
+                    }
                 }
                 (lg)(&format!(
                     "[库存] {u} 过期重拉{} ({}B)",
@@ -480,6 +494,227 @@ async fn fetch_whole_direct(
         super::super::snapshot_headers(&parts.headers, &[]),
         bytes,
     ))
+}
+
+// ---------- 响应构造与首页随请求入库 ----------
+
+/// 由 (状态, 字符串头对, 体) 重建响应：坏头对跳过。tag=Some 时打 x-gitport-cache 标。
+/// 缓存层唯一的响应构造器（命中回放、库存组装、分片交付共用）。
+pub(crate) fn response_from_strings(
+    status: u16,
+    hdrs: &[Vec<String>],
+    body: Bytes,
+    tag: Option<&str>,
+) -> axum::response::Response<BoxBody> {
+    let pairs: Vec<_> = hdrs
+        .iter()
+        .filter_map(|pair| {
+            Some((
+                hyper::header::HeaderName::from_bytes(pair[0].as_bytes()).ok()?,
+                hyper::header::HeaderValue::from_str(&pair[1]).ok()?,
+            ))
+        })
+        .collect();
+    let mut hdrmap = hyper::HeaderMap::new();
+    for (k, v) in pairs {
+        hdrmap.insert(k, v);
+    }
+    let mut resp = hyper::Response::builder()
+        .status(status)
+        .body(crate::server::upstream::full_body(body))
+        .unwrap();
+    *resp.headers_mut() = hdrmap;
+    if let Some(tag) = tag {
+        resp.headers_mut().insert(
+            "x-gitport-cache",
+            hyper::header::HeaderValue::from_str(tag).unwrap(),
+        );
+    }
+    resp
+}
+
+/// 正文压缩编码：gzip/br，其余 identity。
+fn body_encoding(v: &str) -> &'static str {
+    let t = v.trim();
+    if t.eq_ignore_ascii_case("gzip") {
+        "gzip"
+    } else if t.eq_ignore_ascii_case("br") {
+        "br"
+    } else {
+        "identity"
+    }
+}
+
+/// 从响应头读实际编码。
+fn response_encoding(headers: &http::HeaderMap) -> &'static str {
+    headers
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map(body_encoding)
+        .unwrap_or("identity")
+}
+
+/// 解压后取前 8KB 转小写（闸门页嗅探用）。
+fn plain_prefix(bytes: &[u8], enc: &str) -> String {
+    let plain = super::super::defuse::decompress_partial(bytes, enc, 8192);
+    String::from_utf8_lossy(&plain).to_lowercase()
+}
+
+/// HTML 完整性：末 2KB 有 </html>。
+fn html_complete(bytes: &[u8], enc: &str) -> bool {
+    let full = super::super::defuse::decompress_partial(bytes, enc, 32 << 20);
+    full.len() >= 7
+        && full[full.len().saturating_sub(2048)..]
+            .windows(7)
+            .any(|w| w == b"</html>")
+}
+
+/// 闸门页标记：GitHub 拿这些页顶替你请求的 URL 回 200，存下会一直显示。
+const GATE_MARKERS: &[&str] = &[
+    "verify your two-factor authentication",
+    "one-time verification of your recently configured 2fa",
+    "two_factor_verification",
+    "sessions/verified-device",
+    "confirm your password",
+    "your account has been suspended",
+    "you have exceeded a secondary rate limit",
+];
+
+fn is_gate_page(plain: &str) -> bool {
+    GATE_MARKERS.iter().any(|m| plain.contains(m))
+}
+
+/// no-store 不落盘。
+fn resp_no_store(headers: &http::HeaderMap) -> bool {
+    headers
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("no-store"))
+}
+
+/// 首页单条上限：解压后 2MB。
+const HOME_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// 首页门检（随请求写入侧）：解压后 ≤2MB、无 no-store、HTML 完整（</html>）、非闸门页。
+/// Some = 拒存原因。
+fn home_reject_reason(
+    bytes: &[u8],
+    enc: &str,
+    headers: &http::HeaderMap,
+) -> Option<&'static str> {
+    if resp_no_store(headers) {
+        return Some("no-store");
+    }
+    if !html_complete(bytes, enc) {
+        return Some("HTML 不完整");
+    }
+    let plain = plain_prefix(bytes, enc);
+    if is_gate_page(&plain) {
+        return Some("闸门页");
+    }
+    None
+}
+
+/// 随请求入库（首页行）：收干这次请求自己的直连响应 → 门检 → 解压存明文（spawn_blocking
+/// 落盘，主路径零磁盘等待）→ 原响应照常交回浏览器（体与头原样，含压缩）。
+/// 收体失败回 502（上游断了）；门检不过只记日志、响应照常交付。
+pub(in crate::server::mitm) async fn store_home_response(
+    url: &str,
+    host: &str,
+    log: &LogFn,
+    resp: axum::response::Response<BoxBody>,
+) -> axum::response::Response<BoxBody> {
+    if resp.status() != http::StatusCode::OK {
+        return resp; // 非 200 不收
+    }
+    let (parts, body) = resp.into_parts();
+    let collected = match super::fetch::collect_stall_bounded(
+        body,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            (log)(&format!("[缓存] 首页收体失败({e})"));
+            return hyper::Response::builder()
+                .status(http::StatusCode::BAD_GATEWAY)
+                .body(crate::server::upstream::full_body(Bytes::from_static(
+                    b"page collect failed",
+                )))
+                .unwrap();
+        }
+    };
+    let enc = response_encoding(&parts.headers);
+    // 门检在解压后做（完整性/闸门页要看明文）。
+    if let Some(why) = home_reject_reason(&collected, enc, &parts.headers) {
+        (log)(&format!("[缓存] 首页不落盘({why})"));
+        return hyper::Response::from_parts(parts, crate::server::upstream::full_body(collected));
+    }
+    // 解压存明文：压缩体现解压，明文直存；解压失败不落盘、响应照常交回。
+    let plain = if enc == "identity" {
+        collected.clone()
+    } else {
+        let p = super::super::defuse::decompress_partial(
+            &collected,
+            enc,
+            HOME_MAX_BODY_BYTES + 1,
+        );
+        if p.is_empty() && !collected.is_empty() {
+            (log)("[缓存] 首页解压失败, 不落盘");
+            return hyper::Response::from_parts(
+                parts,
+                crate::server::upstream::full_body(collected),
+            );
+        }
+        Bytes::from(p)
+    };
+    if plain.len() > HOME_MAX_BODY_BYTES {
+        (log)(&format!(
+            "[缓存] 首页解压后超 2MB({}), 不落盘",
+            plain.len()
+        ));
+        return hyper::Response::from_parts(parts, crate::server::upstream::full_body(collected));
+    }
+    // 条目头剥压缩痕迹（存的是明文），补明文长度；Set-Cookie 由 snapshot_headers 恒剔除。
+    let mut hdrs = super::super::snapshot_headers(
+        &parts.headers,
+        &["content-encoding", "content-length"],
+    );
+    hdrs.push(vec!["content-length".to_string(), plain.len().to_string()]);
+    let (u, h, lg) = (url.to_string(), host.to_string(), log.clone());
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = put(&u, &h, 200, &hdrs, &plain) {
+            (lg)(&format!("[缓存] 首页后台写盘失败({e})"));
+        }
+    });
+    hyper::Response::from_parts(parts, crate::server::upstream::full_body(collected))
+}
+
+/// 删条目（管的随请求行过期处理）：直接删，下一次请求未命中随请求存新。
+pub(crate) fn remove(url: &str, host: &str) {
+    let _ = std::fs::remove_file(dir_for(host).join(crate::util::stable_hash16(url)));
+}
+
+/// keep 夹层定时清扫（管的定时清扫调）：mtime 超 7 天的清掉（沿用现状判据）。
+pub(in crate::server::mitm) fn sweep_keep() {
+    let Ok(rd) = std::fs::read_dir(dir_for("github.com")) else {
+        return;
+    };
+    let now = SystemTime::now();
+    const KEEP_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+    for e in rd.flatten() {
+        let expired = e
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_millis() as u64 > KEEP_MAX_AGE_MS)
+            .unwrap_or(false);
+        if expired {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 // ---------- 在途合并：同 URL 并发等一份 ----------
