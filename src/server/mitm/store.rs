@@ -79,13 +79,48 @@ fn file_name(url: &str) -> String {
     format!("{:016x}", std::hash::Hasher::finish(&h))
 }
 
-/// 本批只收 githubassets（URL 即内容指纹，永不过期）；camo/viewscreen 等媒体域后批接入。
+/// 分片器内部的库存门：githubassets（URL 即内容指纹，永不过期）。
 pub(super) fn is_cacheable(host: &str) -> bool {
     host == "github.githubassets.com"
 }
 
-/// 入库内容门：只收 js/css/font——githubassets 上的 text/html 200 是错误页，不收。
-fn storeable_hdrs(hdrs: &[Vec<String>]) -> bool {
+/// 总机直答的库存门（githubassets 在分片器内部，不在此列）。
+pub(super) fn gate(host: &str) -> bool {
+    matches!(
+        host,
+        "camo.githubusercontent.com"
+            | "avatars.githubusercontent.com"
+            | "user-images.githubusercontent.com"
+            | "private-user-images.githubusercontent.com"
+            | "raw.githubusercontent.com"
+    )
+}
+
+/// 保鲜期（毫秒）：raw 同名会改内容取短；私图签名 URL 取保守短值；其余 24h。
+fn ttl_ms(host: &str) -> u64 {
+    match host {
+        "raw.githubusercontent.com" => 10 * 60 * 1000,
+        "private-user-images.githubusercontent.com" => 30 * 60 * 1000,
+        _ => 24 * 60 * 60 * 1000,
+    }
+}
+
+/// 过期判定：纯函数供钉子。at=0（无出生戳）按不过期处理。
+fn is_expired(host: &str, at_ms: u64, now_ms: u64) -> bool {
+    at_ms != 0 && now_ms.saturating_sub(at_ms) > ttl_ms(host)
+}
+
+/// 单条入库上限：大件不收，照旧直连流式。
+const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+
+/// 出生戳伪头：入库时写进条目元数据，命中读出判 TTL 后剥离，不回给浏览器。
+const STORED_AT: &str = "x-gitport-stored";
+
+/// 入库内容门：githubassets 只收 js/css/font（text/html 200 是错误页）；其余域照单全收。
+fn storeable_hdrs(host: &str, hdrs: &[Vec<String>]) -> bool {
+    if host != "github.githubassets.com" {
+        return true;
+    }
     hdrs.iter()
         .filter(|p| p[0].eq_ignore_ascii_case("content-type"))
         .any(|p| {
@@ -158,7 +193,8 @@ fn evict_if_over(dir: &std::path::Path) {
 
 // ---------- 读：秒回 ----------
 
-/// 命中 = (头快照, 体)；键不符（哈希碰撞）或损坏当 miss，坏条目删文件自愈。命中即摸新 mtime。
+/// 命中 = (状态, 头快照, 体)；键不符（碰撞）/损坏/TTL 过期当 miss，坏条目删文件自愈。
+/// 命中即摸新 mtime（最近使用）。出生戳判 TTL 后剥离。
 pub(super) fn take(url: &str) -> Option<Cached> {
     let dir = store_dir();
     let path = dir.join(file_name(url));
@@ -170,40 +206,68 @@ pub(super) fn take(url: &str) -> Option<Cached> {
             return None;
         }
     };
+    // TTL：出生戳在条目头里，判完剥离。
+    let host = url
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(|u| u.host().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    let mut at_ms = 0u64;
+    let mut hdrs: Vec<Vec<String>> = Vec::with_capacity(e.headers.len());
+    for (k, v) in e.headers {
+        if k.as_str() == STORED_AT {
+            at_ms = v.to_str().ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            continue;
+        }
+        hdrs.push(vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()]);
+    }
     let now = SystemTime::now();
+    let now_ms = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if is_expired(&host, at_ms, now_ms) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|f| f.set_times(std::fs::FileTimes::new().set_modified(now)));
     let _ = std::fs::OpenOptions::new()
         .write(true)
         .open(&path)
         .and_then(|f| f.set_times(std::fs::FileTimes::new().set_modified(now)));
     Some(Cached {
         status: 200,
-        hdrs: e
-            .headers
-            .iter()
-            .map(|(k, v)| {
-                vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()]
-            })
-            .collect(),
+        hdrs,
         body: e.body,
     })
 }
 
 // ---------- 写：入库 + 越界淘汰 ----------
 
-/// 入库；非 200 或非资产类型不收（调用侧已保证 200 才来，双保险）。
+/// 入库；非 200、超单条上限、类型门不过不收。
 /// 台账在写前取基线（写后扫描会把本条算两次），覆盖同名 URL 时扣旧账。
-pub(super) fn put(url: &str, status: u16, hdrs: &[Vec<String>], body: &[u8]) {
-    if status != 200 || !storeable_hdrs(hdrs) {
+pub(super) fn put(url: &str, host: &str, status: u16, hdrs: &[Vec<String>], body: &[u8]) {
+    if status != 200 || body.len() > MAX_ENTRY_BYTES || !storeable_hdrs(host, hdrs) {
         return;
     }
     let dir = store_dir();
     if !ensure_dir(&dir) {
         return;
     }
+    // 出生戳写进条目元数据（take 判 TTL 后剥离）。
+    let now_ms = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut hdrs: Vec<Vec<String>> = hdrs.to_vec();
+    hdrs.push(vec![STORED_AT.to_string(), now_ms.to_string()]);
     let path = dir.join(file_name(url));
     let pre = total_of(&dir);
     let existed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    let buf = entry::encode(url, hdrs, body);
+    let buf = entry::encode(url, &hdrs, body);
     if fsx::write_atomic(&path, &buf).is_err() {
         return;
     }
@@ -218,16 +282,21 @@ type PendingTx = tokio::sync::watch::Sender<Option<Result<Cached, String>>>;
 static PENDING: LazyLock<Mutex<HashMap<String, PendingTx>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 已有在途任务 = 订阅它的结果。
-pub(super) fn join(url: &str) -> Option<tokio::sync::watch::Receiver<Option<Result<Cached, String>>>> {
-    lock(&PENDING).get(url).map(|tx| tx.subscribe())
+/// 在途合并原子原语：同 URL 有任务 = Joined（订阅）；没有 = Started（登记，调用方派任务）。
+/// 单锁内完成查+登，杜绝两请求同时 miss 各自派任务。
+pub(super) enum Begin {
+    Joined(tokio::sync::watch::Receiver<Option<Result<Cached, String>>>),
+    Started(tokio::sync::watch::Receiver<Option<Result<Cached, String>>>),
 }
 
-/// 登记新任务（调用前先 join 确认无在途）。
-pub(super) fn start(url: &str) -> tokio::sync::watch::Receiver<Option<Result<Cached, String>>> {
+pub(super) fn begin(url: &str) -> Begin {
+    let mut g = lock(&PENDING);
+    if let Some(tx) = g.get(url) {
+        return Begin::Joined(tx.subscribe());
+    }
     let (tx, rx) = tokio::sync::watch::channel(None);
-    lock(&PENDING).insert(url.to_string(), tx);
-    rx
+    g.insert(url.to_string(), tx);
+    Begin::Started(rx)
 }
 
 /// 任务收尾：发结果给全部订阅者并摘牌；任务 panic 时 sender 随 task 析构，

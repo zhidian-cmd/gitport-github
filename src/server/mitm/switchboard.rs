@@ -2,7 +2,8 @@
 use super::super::upstream::{empty_body, full_body, BoxBody, REQUEST_BUDGET};
 use super::super::upstream::{stream_on, ERR_BUDGET_TIMEOUT};
 use super::{
-    gh_defuse, mitm_unavailable, page_cache, path_of, quiet, redirect_memo, shard_fetch, UpstreamInfo,
+    gh_defuse, mitm_unavailable, plain_502, page_cache, path_of, quiet, redirect_memo, shard_fetch,
+    store, UpstreamInfo,
 };
 use crate::pool;
 use crate::util::LogFn;
@@ -81,6 +82,73 @@ pub(super) async fn dispatch(
             .body(empty_body())
             .unwrap();
         return Ok((resp, "telemetry"));
+    }
+    // 近路〇·五：库存直答（图片/内容五域；githubassets 在分片器内部）。
+    // 命中本地秒回；未命中派独立拉取任务（与浏览器解耦，跳转掐断不伤入库），同 URL 合并等一份。
+    if req.method() == Method::GET
+        && !req.headers().contains_key("range")
+        && store::gate(host)
+    {
+        let url = format!("https://{}{}", host, path);
+        let rx = match store::begin(&url) {
+            store::Begin::Joined(rx) => rx,
+            store::Begin::Started(rx) => {
+                // 独立拉取复用 get_direct 全套（通道/重试/记账）；剥条件头要全量 200 入库。
+                match super::super::upstream::upstream_request(req, host) {
+                    Ok(mut out) => {
+                        out.headers_mut().remove("if-none-match");
+                        out.headers_mut().remove("if-modified-since");
+                        let (lg, u, h) = (log.clone(), url.clone(), host.to_string());
+                        tokio::spawn(async move {
+                            let res = match get_direct(&lg, &out, &h, &UpstreamInfo::default(), &None::<Bytes>).await {
+                                Ok(resp) => {
+                                    let (parts, body) = resp.into_parts();
+                                    match shard_fetch::collect_stall_bounded(
+                                        body,
+                                        std::time::Duration::from_secs(30),
+                                    )
+                                    .await
+                                    {
+                                        Ok(bytes) => {
+                                            let hdrs = super::snapshot_headers(&parts.headers, &[]);
+                                            let st = parts.status.as_u16();
+                                            store::put(&u, &h, st, &hdrs, &bytes);
+                                            Ok(store::Cached {
+                                                status: st,
+                                                hdrs,
+                                                body: bytes,
+                                            })
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            };
+                            store::finish(&u, res);
+                        });
+                        rx
+                    }
+                    Err(e) => {
+                        (log)(&format!("[库存] {host}{path} 上游请求构造失败({e})"));
+                        return Err(plain_502());
+                    }
+                }
+            }
+        };
+        let res = match store::wait(rx).await {
+            Some(res) => res,
+            None => Err("拉取任务消失".to_string()),
+        };
+        return match res {
+            Ok(c) => Ok((
+                super::page_cache::response_from_strings(c.status, &c.hdrs, c.body, None),
+                "store",
+            )),
+            Err(e) => {
+                (log)(&format!("[库存] {host}{path} 拉取放弃({e})"));
+                Err(plain_502())
+            }
+        };
     }
     // 近路一：页面缓存秒答（仅 github.com GET）。
     if let Some(cached) = page_cache::cache_take(log, req, host) {

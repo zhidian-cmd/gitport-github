@@ -61,10 +61,9 @@ pub(super) async fn serve(
         }
         // ① 在途合并：已有任务就订阅同一份；没有就登记并派独立拉取任务。
         //    任务与请求解耦：浏览器中途掐断只丢等待者，拉取照常入库（下个访问者秒回）。
-        let rx = match store::join(&url) {
-            Some(rx) => rx,
-            None => {
-                let rx = store::start(&url);
+        let rx = match store::begin(&url) {
+            store::Begin::Joined(rx) => rx,
+            store::Begin::Started(rx) => {
                 let (u, h, r, lg) = (url.clone(), host.to_string(), referer.clone(), log.clone());
                 tokio::spawn(async move {
                     let res = match crate::pool::get_or_build(&h, &lg).await {
@@ -74,7 +73,7 @@ pub(super) async fn serve(
                             let out = fetch_retried(&leg, &h, &u, r.as_deref(), &[], &lg).await;
                             match out {
                                 Ok((st, hdrs, body)) => {
-                                    store::put(&u, st, &hdrs, &body);
+                                    store::put(&u, &h, st, &hdrs, &body);
                                     let p = path_of_url(&u);
                                     if super::quiet::first_time("storeput", &p) {
                                         (lg)(&format!(
@@ -342,8 +341,8 @@ async fn fetch_bytes(
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
-/// 逐帧收体：只设停滞界不设总时限，单帧停滞超时判装死。
-async fn collect_stall_bounded(
+/// 逐帧收体：只设停滞界不设总时限，单帧停滞超时判装死（库存直答任务共用）。
+pub(super) async fn collect_stall_bounded(
     mut body: BoxBody,
     stall: std::time::Duration,
 ) -> Result<Bytes, String> {
