@@ -2,7 +2,9 @@
 //! 图片/头像等另一个夹层；同 URL 并发只拉一份（在途合并），命中即摸新 mtime。
 use super::entry;
 use crate::fsx;
-use crate::util::lock;
+use crate::server::mitm::{plain_502, UpstreamInfo};
+use crate::server::upstream::{BoxBody, Incoming};
+use crate::util::{lock, LogFn};
 use bytes::Bytes;
 use std::collections::HashMap;
 #[cfg(test)]
@@ -315,6 +317,87 @@ fn head_of(path: &std::path::Path) -> Option<(String, u64)> {
         }
     }
     None
+}
+
+// ---------- 内容直答：同 URL 合并等一份，独立任务拉取入库 ----------
+
+/// 内容五域直答：未命中派独立拉取任务（与浏览器解耦，跳转掐断不伤入库），同 URL 合并等一份。
+/// Ok = (组装好的响应, "store")；Err = 最终 502（拉取放弃）。
+pub(in crate::server::mitm) async fn serve_content(
+    log: &LogFn,
+    req: &hyper::Request<Incoming>,
+    host: &str,
+    path: &str,
+) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
+    let url = format!("https://{host}{path}");
+    let rx = match begin(&url) {
+        Begin::Joined(rx) => rx,
+        Begin::Started(rx) => {
+            // 独立拉取复用 get_direct 全套（通道/重试/记账）；剥条件头要全量 200 入库。
+            match crate::server::upstream::upstream_request(req, host) {
+                Ok(mut out) => {
+                    out.headers_mut().remove("if-none-match");
+                    out.headers_mut().remove("if-modified-since");
+                    let (lg, u, h) = (log.clone(), url.clone(), host.to_string());
+                    tokio::spawn(async move {
+                        let res = match super::super::switchboard::get_direct(
+                            &lg,
+                            &out,
+                            &h,
+                            &UpstreamInfo::default(),
+                            &None::<Bytes>,
+                        )
+                        .await
+                        {
+                            Ok(resp) => {
+                                let (parts, body) = resp.into_parts();
+                                match super::fetch::collect_stall_bounded(
+                                    body,
+                                    std::time::Duration::from_secs(30),
+                                )
+                                .await
+                                {
+                                    Ok(bytes) => {
+                                        let hdrs =
+                                            super::super::snapshot_headers(&parts.headers, &[]);
+                                        let st = parts.status.as_u16();
+                                        put(&u, &h, st, &hdrs, &bytes);
+                                        Ok(Cached {
+                                            status: st,
+                                            hdrs,
+                                            body: bytes,
+                                        })
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            Err(e) => Err(e),
+                        };
+                        finish(&u, res);
+                    });
+                    rx
+                }
+                Err(e) => {
+                    (log)(&format!("[库存] {host}{path} 上游请求构造失败({e})"));
+                    return Err(plain_502());
+                }
+            }
+        }
+    };
+    let res = match wait(rx).await {
+        Some(res) => res,
+        None => Err("拉取任务消失".to_string()),
+    };
+    match res {
+        Ok(c) => Ok((
+            super::super::page_cache::response_from_strings(c.status, &c.hdrs, c.body, None),
+            "store",
+        )),
+        Err(e) => {
+            (log)(&format!("[库存] {host}{path} 拉取放弃({e})"));
+            Err(plain_502())
+        }
+    }
 }
 
 // ---------- 在途合并：同 URL 并发等一份 ----------

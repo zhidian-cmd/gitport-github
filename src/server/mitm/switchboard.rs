@@ -1,10 +1,8 @@
-//! 总机：URL 级分诊单点，进门判一次即分流——缓存近路/302 近路/分片/直连。
+//! 总机：URL 级分诊单点，进门判一次即分流——下载转交/缓存门/直连。
+//! 缓存分诊（首页骨架/库存直答/分片）全在 cache::take 的 cache.get 里。
 use super::super::upstream::{empty_body, BoxBody, REQUEST_BUDGET};
 use super::super::upstream::{stream_on, ERR_BUDGET_TIMEOUT};
-use super::{
-    cache, gh_defuse, mitm_unavailable, plain_502, page_cache, path_of, quiet, UpstreamInfo,
-};
-use super::cache::store;
+use super::{cache, gh_defuse, mitm_unavailable, path_of, quiet, UpstreamInfo};
 use crate::pool;
 use crate::util::LogFn;
 use bytes::Bytes;
@@ -23,29 +21,6 @@ pub(in crate::server::mitm) fn is_telemetry(host: &str, path: &str) -> bool {
         || host == "alive.github.com"
         || host == "ads.pixiv.net"
         || (host == "api.github.com" && path.starts_with("/_private/browser/"))
-}
-
-/// 分片名单：三域全域接管。
-const SHARD_HOSTS: &[&str] = &[
-    "github.githubassets.com",
-    "camo.githubusercontent.com",
-    "viewscreen.githubusercontent.com",
-];
-
-/// 媒体扩展名：任何域的路径以此结尾就进分片（覆盖 raw 图片、user-images 视频等）。
-const MEDIA_EXTS: &[&str] = &[
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp4", ".webm", ".mov",
-];
-
-/// 分片资格：域级全域 + 任何域媒体扩展名路径（query 不算）。
-pub(in crate::server::mitm) fn takes(host: &str, path_with_query: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    if SHARD_HOSTS.contains(&h.as_str()) {
-        return true;
-    }
-    let path = path_with_query.split('?').next().unwrap_or("");
-    let lower = path.to_ascii_lowercase();
-    MEDIA_EXTS.iter().any(|e| lower.ends_with(e))
 }
 
 /// 转交资格：github 发布下载路径、发布资产两域、codeload 压缩包。
@@ -83,77 +58,6 @@ pub(super) async fn dispatch(
             .unwrap();
         return Ok((resp, "telemetry"));
     }
-    // 近路〇·五：库存直答（图片/内容五域；githubassets 在分片器内部）。
-    // 命中本地秒回；未命中派独立拉取任务（与浏览器解耦，跳转掐断不伤入库），同 URL 合并等一份。
-    if req.method() == Method::GET
-        && !req.headers().contains_key("range")
-        && matches!(store::kind(host), Some(store::Kind::Content))
-    {
-        let url = format!("https://{}{}", host, path);
-        let rx = match store::begin(&url) {
-            store::Begin::Joined(rx) => rx,
-            store::Begin::Started(rx) => {
-                // 独立拉取复用 get_direct 全套（通道/重试/记账）；剥条件头要全量 200 入库。
-                match super::super::upstream::upstream_request(req, host) {
-                    Ok(mut out) => {
-                        out.headers_mut().remove("if-none-match");
-                        out.headers_mut().remove("if-modified-since");
-                        let (lg, u, h) = (log.clone(), url.clone(), host.to_string());
-                        tokio::spawn(async move {
-                            let res = match get_direct(&lg, &out, &h, &UpstreamInfo::default(), &None::<Bytes>).await {
-                                Ok(resp) => {
-                                    let (parts, body) = resp.into_parts();
-                                    match cache::fetch::collect_stall_bounded(
-                                        body,
-                                        std::time::Duration::from_secs(30),
-                                    )
-                                    .await
-                                    {
-                                        Ok(bytes) => {
-                                            let hdrs = super::snapshot_headers(&parts.headers, &[]);
-                                            let st = parts.status.as_u16();
-                                            store::put(&u, &h, st, &hdrs, &bytes);
-                                            Ok(store::Cached {
-                                                status: st,
-                                                hdrs,
-                                                body: bytes,
-                                            })
-                                        }
-                                        Err(e) => Err(e),
-                                    }
-                                }
-                                Err(e) => Err(e),
-                            };
-                            store::finish(&u, res);
-                        });
-                        rx
-                    }
-                    Err(e) => {
-                        (log)(&format!("[库存] {host}{path} 上游请求构造失败({e})"));
-                        return Err(plain_502());
-                    }
-                }
-            }
-        };
-        let res = match store::wait(rx).await {
-            Some(res) => res,
-            None => Err("拉取任务消失".to_string()),
-        };
-        return match res {
-            Ok(c) => Ok((
-                super::page_cache::response_from_strings(c.status, &c.hdrs, c.body, None),
-                "store",
-            )),
-            Err(e) => {
-                (log)(&format!("[库存] {host}{path} 拉取放弃({e})"));
-                Err(plain_502())
-            }
-        };
-    }
-    // 近路一：页面缓存秒答（仅 github.com GET）。
-    if let Some(cached) = page_cache::cache_take(log, req, host) {
-        return Ok((cached, "cache"));
-    }
     // 转交下载器：GET 且无 Range 的发布资产/仓库压缩包 → 孤岛下载器落盘。
     // 忙碌/未配目录/启动失败 → 原路 get_direct；popup 开 302 去工作台下载页，关 204 静默。
     if req.method() == Method::GET && !req.headers().contains_key("range") && dl_takes(host, path) {
@@ -180,13 +84,14 @@ pub(super) async fn dispatch(
         }
         // 下载器忙/未配目录：继续走下面的直连，浏览器照常下载。
     }
-    // 分片：GET 且无 Range 且（资产三域 / 媒体后缀）→ 分片拉取器（githubassets 命中库存记 store）。
-    if req.method() == Method::GET
-        && !req.headers().contains_key("range")
-        && takes(host, path)
-    {
-        let (resp, route) = cache::fetch::serve(log, req, host).await;
-        return Ok((resp, route));
+    // 缓存门：GET 且无 Range 交给 cache.get（首页骨架/库存直答/分片全在里面）。
+    // Some(Ok)=缓存应答直接交回；Some(Err)=拉取放弃的最终 502；None=缓存不管，走直连。
+    if req.method() == Method::GET && !req.headers().contains_key("range") {
+        match cache::take::get(log, req, host, path).await {
+            Some(Ok((resp, route))) => return Ok((resp, route)),
+            Some(Err(bail)) => return Err(bail),
+            None => {}
+        }
     }
     let mut resp = match get_direct(log, out_body, host, info, replay).await {
         Ok(r) => r,
