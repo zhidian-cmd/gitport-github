@@ -8,12 +8,14 @@ use crate::util::LogFn;
 /// 清扫周期：10 分钟一轮，替代原先写在入库路径上的顺手清扫。
 const SWEEP_INTERVAL_SECS: u64 = 600;
 
-/// 起常驻任务；邮箱随缓存实例存活，实例没了循环自然退出。
-pub(in crate::server::mitm) fn spawn(
+/// 起常驻任务（显式传 runtime：启动点在 main 里、runtime 上下文建立之前）；
+/// 邮箱随缓存实例存活，实例没了循环自然退出。
+pub(in crate::server::mitm) fn start(
+    rt: &tokio::runtime::Runtime,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Mail>,
     log: LogFn,
 ) {
-    tokio::spawn(async move {
+    rt.spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(SWEEP_INTERVAL_SECS));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

@@ -89,9 +89,10 @@ impl Cache {
 static CACHE_CELL: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
 
 /// 启动时建缓存实例：根目录由启动处给，顺带起管（常驻收邮箱 + 定时清扫）。
-pub(crate) fn init(root: std::path::PathBuf, log: crate::util::LogFn) {
+/// 管的任务用显式 runtime 派发——调用点在 main 里，隐式 runtime 上下文尚未建立。
+pub(crate) fn init(root: std::path::PathBuf, log: crate::util::LogFn, rt: &tokio::runtime::Runtime) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    manage::spawn(rx, log.clone());
+    manage::start(rt, rx, log.clone());
     let _ = CACHE_CELL.set(Cache::new(root, tx));
     log("[缓存] 实例就绪, 管已启动");
 }

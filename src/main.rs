@@ -112,7 +112,7 @@ fn run() {
         authority: ca.clone(),
     });
     // 缓存实例：根目录由启动处给，顺带起管（过期重拉 + 定时清扫）。
-    server::mitm::cache::init(cache_dir.clone(), log_fn.clone());
+    server::mitm::cache::init(cache_dir.clone(), log_fn.clone(), &rt);
     if let Err(e) = server::start_proxy_with(&rt, srv, config::proxy_port()) {
         log_fn(&format!("代理启动失败: {e}"));
     } else if no_pac {
