@@ -4,12 +4,9 @@
 use super::*;
 use std::sync::MutexGuard;
 
-static DIR_LOCK: Mutex<()> = Mutex::new(());
-
 fn own_dir(tag: &str) -> (std::path::PathBuf, MutexGuard<'static, ()>) {
-    let guard = DIR_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = std::env::temp_dir().join(format!("gitport_store_{}_{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let guard = tmpdir::dir_guard();
+    let dir = tmpdir::fresh_dir("gitport_store_", tag);
     *STORE_DIR_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.clone());
     (dir, guard)
 }
@@ -50,7 +47,7 @@ fn roundtrip_and_gate() {
 fn collision_never_serves_wrong_url() {
     let (dir, _g) = own_dir("coll");
     let victim = "https://x/b.js";
-    let path = dir.join(file_name(victim));
+    let path = dir.join(crate::util::stable_hash16(victim));
     let foreign = entry::encode("https://evil/other.js", &js_hdrs(), b"wrong");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&path, &foreign).unwrap();
@@ -110,7 +107,7 @@ fn take_touches_mtime() {
     let (dir, _g) = own_dir("touch");
     put("https://x/t.js", "github.githubassets.com", 200, &js_hdrs(), b"t");
     backdate(&dir, "https://x/t.js");
-    let path = dir.join(file_name("https://x/t.js"));
+    let path = dir.join(crate::util::stable_hash16("https://x/t.js"));
     let before = std::fs::metadata(&path).unwrap().modified().unwrap();
     take("https://x/t.js").expect("应命中");
     let after = std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -141,7 +138,7 @@ fn take_expires_stale_entry() {
     let stale = now - 25 * 60 * 60 * 1000; // 25h 前
     let mut hdrs = js_hdrs();
     hdrs.push(vec![STORED_AT.to_string(), stale.to_string()]);
-    let path = dir.join(file_name(url));
+    let path = dir.join(crate::util::stable_hash16(url));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&path, entry::encode(url, &hdrs, b"img")).unwrap();
     assert!(take(url).is_none(), "过期条目必须当 miss");

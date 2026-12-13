@@ -152,19 +152,16 @@ fn eligible_regardless_of_nav_kind_and_path() {
 }
 
 /// 目录覆盖是进程级单值，用锁串行；每个测试自己的临时目录。
-static DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn own_dir(tag: &str) -> (std::path::PathBuf, std::sync::MutexGuard<'static, ()>) {
-    let guard = DIR_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let dir = std::env::temp_dir().join(format!("gitport_pc_{}_{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let guard = tmpdir::dir_guard();
+    let dir = tmpdir::fresh_dir("gitport_pc_", tag);
     *CACHE_DIR_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.clone());
     (dir, guard)
 }
 
 /// 缓存测试串行闸：目录覆盖与 XHR 池为进程级单值，只碰全局状态的用例用此锁。
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    DIR_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    tmpdir::dir_guard()
 }
 
 fn log_sink() -> LogFn {
@@ -263,14 +260,14 @@ async fn roundtrip_gates_and_self_heal() {
         .to_bytes();
     assert_eq!(v.as_ref(), b"<html>v2</html>", "覆盖写应读到新内容");
     // 截断文件 = miss（写一半被杀）
-    let cpath = dir.join("keep").join(page_file_name(ck));
+    let cpath = dir.join("keep").join(crate::util::stable_hash16(ck));
     std::fs::write(&cpath, b"\x10\x00\x00\x00short").unwrap();
     assert!(page_cache_get(ck).is_none(), "截断文件应判 miss");
     // 文件名确定性：同 key 永远同文件（跨重启可复现），异 key 必异文件
-    assert_eq!(page_file_name(ck), page_file_name(ck));
-    assert_ne!(page_file_name(ck), page_file_name("GET github.com/other"));
+    assert_eq!(crate::util::stable_hash16(ck), crate::util::stable_hash16(ck));
+    assert_ne!(crate::util::stable_hash16(ck), crate::util::stable_hash16("GET github.com/other"));
     // 碰撞防护：文件里存的 key 与请求 key 不符 → 拒服，不串页
-    let bad_path = dir.join("keep").join(page_file_name("GET github.com/spoof"));
+    let bad_path = dir.join("keep").join(crate::util::stable_hash16("GET github.com/spoof"));
     let bad_hdr = serde_json::to_vec(&serde_json::json!({
         "key": "GET github.com/someone-else",
         "status": 200,
@@ -582,7 +579,7 @@ fn split_cookie_headers_still_fingerprint_account() {
     assert_eq!(session_value(Some(&joined)), Some("tok123"));
     assert_eq!(
         session_fingerprint(Some(&joined)),
-        format!("-cs{}", page_file_name("tok123")),
+        format!("-cs{}", crate::util::stable_hash16("tok123")),
         "自报账号名(dotcom_user)不参与指纹，只认会话号摘要"
     );
 }

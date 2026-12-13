@@ -87,7 +87,7 @@ pub(super) async fn dispatch(
     // 命中本地秒回；未命中派独立拉取任务（与浏览器解耦，跳转掐断不伤入库），同 URL 合并等一份。
     if req.method() == Method::GET
         && !req.headers().contains_key("range")
-        && store::gate(host)
+        && matches!(store::kind(host), Some(store::Kind::Content))
     {
         let url = format!("https://{}{}", host, path);
         let rx = match store::begin(&url) {

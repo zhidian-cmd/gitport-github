@@ -578,7 +578,7 @@ fn session_value(cookies: Option<&str>) -> Option<&str> {
 /// 身份标签：未登录 -cloggedout，登录 = 会话号摘要。
 fn session_fingerprint(cookies: Option<&str>) -> String {
     match session_value(cookies) {
-        Some(sess) => format!("-cs{}", page_file_name(sess)),
+        Some(sess) => format!("-cs{}", crate::util::stable_hash16(sess)),
         None => "-cloggedout".into(),
     }
 }
@@ -694,13 +694,6 @@ fn xhr_should_reject(bytes: &[u8], enc: &str) -> bool {
         || plain.contains("secondary rate limit")
 }
 
-/// key → 文件名：稳定 64 位摘要 16 hex。
-fn page_file_name(key: &str) -> String {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&key, &mut h);
-    format!("{:016x}", std::hash::Hasher::finish(&h))
-}
-
 /// 磁盘条目反序列化形态：规范化响应头 + 压缩体（状态码恒 200，decode 已把关）。
 type DiskEntry = (
     Vec<(hyper::header::HeaderName, hyper::header::HeaderValue)>,
@@ -715,7 +708,7 @@ fn load_disk_entry(key: &str) -> Option<DiskEntry> {
 
 /// 带拒绝原因的读取；第二个元素 = 骨架是否过期（SWR 触发）。
 fn load_disk_entry_reason(key: &str) -> Result<(DiskEntry, bool), &'static str> {
-    let path = entry_dir(&page_cache_dir()).join(page_file_name(key));
+    let path = entry_dir(&page_cache_dir()).join(crate::util::stable_hash16(key));
     let raw = std::fs::read(&path).map_err(|_| "无此条目")?;
     // SWR：过期骨架交旧 + 后台重拉。
     let mut swr_expired = false;
@@ -826,7 +819,7 @@ fn spawn_page_refetch(log: &LogFn, host: &str, key: &str, path_q: &str, cookie: 
                 // 404/410 = 上游页面不存在，删快照。
                 if st == http::StatusCode::NOT_FOUND || st == http::StatusCode::GONE {
                     let _ = std::fs::remove_file(
-                        entry_dir(&page_cache_dir()).join(page_file_name(&key)),
+                        entry_dir(&page_cache_dir()).join(crate::util::stable_hash16(&key)),
                     );
                     (log)(&format!(
                         "[缓存] 页面重拉确认上游 {st}(页面已不存在), 删除快照, 下次访问直连见真实 404"
@@ -915,7 +908,8 @@ fn write_entry_file(
     sweep_expired_keep(dir);
     let pages = entry_dir(dir);
     std::fs::create_dir_all(&pages).map_err(|e| e.to_string())?;
-    crate::fsx::write_atomic(&pages.join(page_file_name(key)), &buf).map_err(|e| e.to_string())
+    crate::fsx::write_atomic(&pages.join(crate::util::stable_hash16(key)), &buf)
+        .map_err(|e| e.to_string())
 }
 
 /// 页面缓存落盘统一入口（全量格式）。
@@ -1104,6 +1098,10 @@ fn page_cache_clear() {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/tmpdir.rs"]
+mod tmpdir;
 
 #[cfg(test)]
 #[path = "../../tests/server/mitm/page_cache_tests.rs"]

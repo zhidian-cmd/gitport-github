@@ -54,7 +54,7 @@ pub(super) async fn serve(
         let fetched = fetch_retried(&Leg::H1 { host }, host, &url, referer.as_deref(), &conds, log)
             .await;
         (to_response(log, host, &path, fetched), "shard")
-    } else if store::is_cacheable(host) {
+    } else if matches!(store::kind(host), Some(store::Kind::GithubAssets)) {
         // ⓪ 库存秒回。
         if let Some(c) = store::take(&url) {
             return (cached_response(&c), "store");

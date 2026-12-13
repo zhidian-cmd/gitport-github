@@ -72,28 +72,22 @@ fn ensure_dir(dir: &std::path::Path) -> bool {
     true
 }
 
-/// key → 文件名：稳定 64 位摘要 16 hex（与页面缓存同一套摘要手法）。
-fn file_name(url: &str) -> String {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&url, &mut h);
-    format!("{:016x}", std::hash::Hasher::finish(&h))
+/// 库存域分类：GithubAssets 走分片器内部（Range 分片拉取），Content 由总机直答（单 GET）。
+pub(super) enum Kind {
+    GithubAssets,
+    Content,
 }
 
-/// 分片器内部的库存门：githubassets（URL 即内容指纹，永不过期）。
-pub(super) fn is_cacheable(host: &str) -> bool {
-    host == "github.githubassets.com"
-}
-
-/// 总机直答的库存门（githubassets 在分片器内部，不在此列）。
-pub(super) fn gate(host: &str) -> bool {
-    matches!(
-        host,
+pub(super) fn kind(host: &str) -> Option<Kind> {
+    match host {
+        "github.githubassets.com" => Some(Kind::GithubAssets),
         "camo.githubusercontent.com"
-            | "avatars.githubusercontent.com"
-            | "user-images.githubusercontent.com"
-            | "private-user-images.githubusercontent.com"
-            | "raw.githubusercontent.com"
-    )
+        | "avatars.githubusercontent.com"
+        | "user-images.githubusercontent.com"
+        | "private-user-images.githubusercontent.com"
+        | "raw.githubusercontent.com" => Some(Kind::Content),
+        _ => None,
+    }
 }
 
 /// 保鲜期（毫秒）：raw 同名会改内容取短；私图签名 URL 取保守短值；其余 24h。
@@ -197,7 +191,7 @@ fn evict_if_over(dir: &std::path::Path) {
 /// 命中即摸新 mtime（最近使用）。出生戳判 TTL 后剥离。
 pub(super) fn take(url: &str) -> Option<Cached> {
     let dir = store_dir();
-    let path = dir.join(file_name(url));
+    let path = dir.join(crate::util::stable_hash16(url));
     let raw = std::fs::read(&path).ok()?;
     let e = match entry::decode(&raw, url) {
         Ok(e) => e,
@@ -222,10 +216,7 @@ pub(super) fn take(url: &str) -> Option<Cached> {
         hdrs.push(vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()]);
     }
     let now = SystemTime::now();
-    let now_ms = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let now_ms = crate::util::now_ms();
     if is_expired(&host, at_ms, now_ms) {
         let _ = std::fs::remove_file(&path);
         return None;
@@ -258,13 +249,9 @@ pub(super) fn put(url: &str, host: &str, status: u16, hdrs: &[Vec<String>], body
         return;
     }
     // 出生戳写进条目元数据（take 判 TTL 后剥离）。
-    let now_ms = SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
     let mut hdrs: Vec<Vec<String>> = hdrs.to_vec();
-    hdrs.push(vec![STORED_AT.to_string(), now_ms.to_string()]);
-    let path = dir.join(file_name(url));
+    hdrs.push(vec![STORED_AT.to_string(), crate::util::now_ms().to_string()]);
+    let path = dir.join(crate::util::stable_hash16(url));
     let pre = total_of(&dir);
     let existed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let buf = entry::encode(url, &hdrs, body);
@@ -326,9 +313,13 @@ pub(crate) fn backdate(dir: &std::path::Path, url: &str) {
     let past = SystemTime::now() - Duration::from_secs(3600);
     let _ = std::fs::OpenOptions::new()
         .write(true)
-        .open(dir.join(file_name(url)))
+        .open(dir.join(crate::util::stable_hash16(url)))
         .and_then(|f| f.set_times(std::fs::FileTimes::new().set_modified(past)));
 }
+
+#[cfg(test)]
+#[path = "../../tests/tmpdir.rs"]
+mod tmpdir;
 
 #[cfg(test)]
 #[path = "../../tests/server/mitm/store_tests.rs"]

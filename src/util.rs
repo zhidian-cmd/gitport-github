@@ -15,3 +15,10 @@ pub fn now_ms() -> u64 {
 pub(crate) fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
+
+/// 稳定 64 位摘要 16 hex：缓存键 → 文件名共用（页面缓存与库存同一套）。
+pub fn stable_hash16(s: &str) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&s, &mut h);
+    format!("{:016x}", std::hash::Hasher::finish(&h))
+}
