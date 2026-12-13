@@ -61,16 +61,3 @@ pub(super) fn decode(raw: &[u8], want_key: &str) -> Result<DiskEntry, &'static s
         body: Bytes::copy_from_slice(&raw[end..]),
     })
 }
-
-/// 只读盘上条目的 key 字段（清点/失效用），不碰体；格式与 encode 同源。
-pub(super) fn read_key(p: &std::path::Path) -> Option<String> {
-    use std::io::Read as _;
-    let mut f = std::fs::File::open(p).ok()?;
-    let mut len_buf = [0u8; 4];
-    f.read_exact(&mut len_buf).ok()?;
-    let hlen = u32::from_be_bytes(len_buf) as usize;
-    let mut hbuf = vec![0u8; hlen];
-    f.read_exact(&mut hbuf).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&hbuf).ok()?;
-    v.get("key")?.as_str().map(str::to_string)
-}

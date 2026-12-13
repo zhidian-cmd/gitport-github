@@ -50,43 +50,6 @@ fn no_cache_header_bypasses_cache() {
 }
 
 #[test]
-fn search_query_normalization() {
-    let mk = |path: &str, q: Option<&str>| {
-        let uri = http::Uri::builder()
-            .path_and_query(match q {
-                Some(q) => format!("{path}?{q}"),
-                None => path.to_string(),
-            })
-            .build()
-            .unwrap();
-        page_cache_key(&uri, "github.com")
-    };
-    let base = mk("/search", Some("q=rust&type=repositories"));
-    assert_eq!(
-        mk("/search", Some("q=rust&type=repositories&p=1")),
-        base,
-        "p=1 与无 p 必须同键"
-    );
-    assert_eq!(
-        mk("/search", Some("type=repositories&q=rust")),
-        base,
-        "参数重排必须同键"
-    );
-    // 非 /search：原样保留（顺序与 p=1 都不动）
-    let repo = mk("/octocat/repo/issues", Some("q=1&page=2"));
-    assert!(repo.contains("?q=1&page=2"), "其他路径的查询串不能被归一化");
-    // 默认页显式补 p=1（无 p 的键里必须出现 p=1）
-    assert!(base.contains("p=1"), "无 p 的搜索键应补 p=1: {base}");
-    // 翻到第 N 页不能被合并成第一页
-    let p2 = mk("/search", Some("q=rust&type=repositories&p=2"));
-    assert_ne!(p2, base, "p=2 与默认页必须不同键");
-    assert!(p2.contains("p=2"));
-    // 键不含身份标签/会话号：骨架是纯壳，跨登录/跨会话命中
-    assert!(!base.contains("-cs"), "keep 键不得含身份标签: {base}");
-    assert!(!base.contains("-s"), "keep 键不得含会话号: {base}");
-}
-
-#[test]
 fn eligible_regardless_of_nav_kind_and_path() {
     for path in [
         "/",
@@ -114,26 +77,8 @@ fn own_dir(tag: &str) -> (std::path::PathBuf, std::sync::MutexGuard<'static, ()>
     (dir, guard)
 }
 
-/// 缓存测试串行闸：目录覆盖与 XHR 池为进程级单值，只碰全局状态的用例用此锁。
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    tmpdir::dir_guard()
-}
-
 fn log_sink() -> LogFn {
     std::sync::Arc::new(|_: &str| {})
-}
-
-/// 高熵伪随机体（容量测试要接近原始体积）。
-fn pseudo_body(i: usize, n: usize) -> String {
-    let mut s = String::new();
-    let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ (i as u64).wrapping_mul(0xFF51_AFD7);
-    for _ in 0..n {
-        x = x
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        s.push(char::from_u32((33 + ((x >> 33) % 90)) as u32).unwrap_or('a'));
-    }
-    s
 }
 
 /// keep 目录的条目数与总字节（单文件存储的账）。
@@ -322,54 +267,12 @@ fn capacity_wipe_on_growth() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// C. 键的语义（keep 无身份标签/会话号；XHR 有身份标签）、写后失效、未登录页防污染、闸门页；跨 await 持 own_dir 锁是本意。
+/// C. 键的语义（keep 无身份标签/会话号）、未登录页防污染、闸门页；跨 await 持 own_dir 锁是本意。
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn keys_invalidation_and_pollution() {
     let (dir, _dir_guard) = own_dir("key");
     let log = log_sink();
-
-    // 写后失效：keep 条目不删，改标过期走 SWR（交旧+后台重拉）；键用生产形态。
-    let mk_search = |q: &str| {
-        let uri: http::Uri = format!("https://github.com/search?{q}").parse().unwrap();
-        live_cache_key(&uri, "github.com", "-html")
-    };
-    let sk = mk_search("q=first");
-    let _ = persist_page_entry_blocking(
-        &dir,
-        &sk,
-        b"<html>s react-app.embeddedData</html>",
-        &test_hdrs(),
-    );
-    assert!(page_cache_get(&sk).is_some(), "前提：条目已缓存");
-    let (_, expired_before) = load_disk_entry_reason(&sk).unwrap();
-    assert!(!expired_before, "前提：新条目未过期");
-    // 直调（不经 worker 异步：并行测试会踩全局 CACHE_DIR_OVERRIDE，轮询等待放大竞态）
-    invalidate_prefix_blocking(&dir, "github.com", "/search");
-    let (_, expired) = load_disk_entry_reason(&sk).unwrap();
-    assert!(expired, "写后失效必须标过期（交旧+后台重拉）");
-    assert!(
-        page_cache_get(&sk).is_some(),
-        "keep 条目不得被写失效删除（交旧继续用）"
-    );
-
-    // ⑨b 前缀匹配：同前缀的搜索骨架一并标过期
-    let sub = mk_search("q=profile&type=repositories");
-    let other = mk_search("q=other");
-    for k in [&sub, &other] {
-        let _ = persist_page_entry_blocking(
-            &dir,
-            k,
-            b"<html>i react-app.embeddedData</html>",
-            &test_hdrs(),
-        );
-    }
-    // invalidate_after_write 传 path()，宽前缀波及全部 /search 骨架。
-    invalidate_prefix_blocking(&dir, "github.com", "/search");
-    let sub_expired = load_disk_entry_reason(&sub).unwrap().1;
-    let other_expired = load_disk_entry_reason(&other).unwrap().1;
-    assert!(sub_expired, "宽前缀应波及全部 /search 骨架");
-    assert!(other_expired, "宽前缀应波及全部 /search 骨架");
 
     // ⑩ keep 键不含身份标签/会话号（骨架是纯壳，跨登录命中），也不含编码标签
     // （编码不分桶：GitHub 给什么存什么，回放按客户端声明适配）。
@@ -464,7 +367,6 @@ fn survives_manual_cache_delete() {
     assert!(page_cache_get(k).is_some(), "前提：有条目");
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(page_cache_get(k).is_none(), "目录没了 = miss，不能报错");
-    invalidate_prefix_blocking(&dir, "github.com", "/manual"); // 不得 panic
     let _ = persist_page_entry_blocking(&dir, k, b"<html>m2</html>", &test_hdrs());
     assert!(page_cache_get(k).is_some(), "写入应自愈重建目录");
     let _ = std::fs::remove_dir_all(&dir);
@@ -536,49 +438,6 @@ fn no_store_responses_are_never_saved() {
 }
 
 #[test]
-fn write_invalidation_marks_keep_snapshot_expired() {
-    let (dir, _g) = own_dir("stalemark");
-    let key = "GET github.com/-k";
-    persist_page_entry_blocking(
-        &dir,
-        key,
-        b"<html>home v1 body with some padding to pass seg minimum</html>",
-        &test_hdrs(),
-    )
-    .unwrap();
-    let (_, expired) = load_disk_entry_reason(key).unwrap();
-    assert!(!expired, "新骨架不该标过期");
-    // 写失效（前缀命中首页键）：条目不删，标过期，交旧
-    invalidate_prefix_blocking(&dir, "github.com", "/");
-    assert!(
-        load_disk_entry(key).is_some(),
-        "keep 条目不得被写失效删除"
-    );
-    let ((_, body), expired) = load_disk_entry_reason(key).unwrap();
-    assert!(expired, "写失效后必须标过期(交旧+后台重拉)");
-    assert_eq!(
-        body.as_ref(),
-        &b"<html>home v1 body with some padding to pass seg minimum</html>"[..],
-        "交旧的体必须完整"
-    );
-    // 模拟后台重拉覆盖入库：mtime 复新 → 过期解除
-    persist_page_entry_blocking(
-        &dir,
-        key,
-        b"<html>home v2 body with some padding to pass seg minimum</html>",
-        &test_hdrs(),
-    )
-    .unwrap();
-    let ((_, body), expired) = load_disk_entry_reason(key).unwrap();
-    assert!(!expired, "重拉覆盖后过期必须解除");
-    assert_eq!(
-        body.as_ref(),
-        &b"<html>home v2 body with some padding to pass seg minimum</html>"[..]
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn document_nav_gate() {
     let mk = |dest: Option<&str>| {
         let mut b = hyper::Request::builder().uri("https://github.com/conduit/x");
@@ -592,30 +451,6 @@ fn document_nav_gate() {
     assert!(is_document_nav(&mk(None)), "无头按整页，保守不收片段");
     assert!(!is_document_nav(&mk(Some("empty"))), "fetch 片段请求");
     assert!(!is_document_nav(&mk(Some("iframe"))), "iframe 子文档按片段路径");
-}
-
-#[test]
-fn xhr_body_types_cover_json_family_and_ndjson() {
-    for ct in [
-        "application/json",
-        "application/json; charset=utf-8",
-        "text/plain; charset=utf-8",
-        "application/vnd.github+json",
-        "application/problem+json; charset=utf-8",
-        "application/graphql-response+json",
-        "application/x-ndjson",
-    ] {
-        assert!(is_xhr_body(ct), "应收进 XHR: {ct}");
-        assert!(!keep_route("/search", ct), "数据正文不得进 keep 骨架: {ct}");
-    }
-    for ct in [
-        "text/html; charset=utf-8",
-        "application/octet-stream",
-        "image/svg+xml",
-        "",
-    ] {
-        assert!(!is_xhr_body(ct), "不得进 XHR: {ct}");
-    }
 }
 
 #[test]

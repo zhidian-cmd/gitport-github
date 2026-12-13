@@ -6,14 +6,12 @@ use crate::util::{lock, LogFn};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use std::collections::HashSet;
-use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 
 /// 唯一缓存域：github.com。
 const CACHE_HOST: &str = "github.com";
 
 const PAGE_CACHE_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-const WORKER_CHANNEL_CAP: usize = 64; // 任务筐上限，满则丢弃
 
 /// 骨架保质期 7 天，超期交旧 + 后台重拉（SWR）。
 const KEEP_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -32,33 +30,9 @@ fn is_home_path(path: &str) -> bool {
     path == "/" || path.is_empty()
 }
 
-/// 数据正文：JSON、`+json` 家族、ndjson、纯文本（keep 门用它区分壳与数据）。
-fn is_xhr_body(ct_lower: &str) -> bool {
-    ct_lower.starts_with("application/json")
-        || ct_lower.starts_with("text/plain")
-        || ct_lower.contains("+json")
-        || ct_lower.contains("ndjson")
-}
-
-/// 落盘骨架路由：仅首页 HTML 进 keep（7 天），其余不缓存。
-fn keep_route(path: &str, ct_lower: &str) -> bool {
-    is_home_path(path) && !is_xhr_body(ct_lower)
-}
-
 /// 条目目录：keep/。
 fn entry_dir(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join("keep")
-}
-
-/// 任务自带目录：发送时取一次。
-enum CacheMsg {
-    Save {
-        key: String,
-        bytes: Bytes,
-        hdrs: Vec<Vec<String>>,
-    },
-    /// 写操作后标过期 keep 快照（SWR）。
-    Invalidate { host: String, path: String },
 }
 
 // ---------- 对外入口 ----------
@@ -156,77 +130,25 @@ pub(super) async fn cache_put(
         return resp;
     }
     let path = req.uri().path();
-    // 分类以实际 Content-Type 为准。
-    let ct_lower = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.to_ascii_lowercase())
-        .unwrap_or_default();
     let doc_nav = is_document_nav(req);
 
     // keep 骨架：仅首页 HTML 的文档导航，7 天跨会话。
-    if keep_route(path, &ct_lower) && doc_nav {
+    if is_home_path(path) && doc_nav {
         return collect_and_submit_keep(log, req.uri(), host, resp).await;
     }
 
     resp // 其余（数据请求、图片、二进制等）透传不入
 }
 
-// ---------- 内部：管家线程 ----------
+// ---------- 内部：后台写盘 ----------
 
-struct CacheTask {
-    dir: std::path::PathBuf,
-    msg: CacheMsg,
-}
-
-static WORKER_SENDER: OnceLock<mpsc::SyncSender<CacheTask>> = OnceLock::new();
-
-/// 向管家投递任务；筐满/管家不可用 = 丢弃并打日志。
-fn worker_send(msg: CacheMsg, log: &LogFn) -> bool {
-    let msg = CacheTask {
-        dir: page_cache_dir(),
-        msg,
-    };
-    let tx = WORKER_SENDER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<CacheTask>(WORKER_CHANNEL_CAP);
-        let log = log.clone();
-        let _ = std::thread::Builder::new()
-            .name("page-cache-worker".into())
-            .spawn(move || worker_loop(log, rx));
-        tx
-    });
-    match tx.try_send(msg) {
-        Ok(()) => true,
-        Err(e) => {
-            (log)(&format!("[缓存] 任务筐投递失败({e})，本次丢弃"));
-            false
+/// 骨架落盘投给阻塞线程池（写盘本身走 fsx 原子覆盖，并发安全）；主路径零磁盘等待。
+fn spawn_save_blocking(key: String, bytes: Bytes, hdrs: Vec<Vec<String>>, log: LogFn) {
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = persist_page_entry_blocking(&page_cache_dir(), &key, &bytes, &hdrs) {
+            (log)(&format!("[缓存] 后台写盘失败({e})，{key} 本次不缓存"));
         }
-    }
-}
-
-/// 管家循环：串行消费任务筐，每条消息独立 panic 护栏。
-fn worker_loop(log: LogFn, rx: mpsc::Receiver<CacheTask>) {
-    while let Ok(task) = rx.recv() {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let dir = &task.dir;
-            match task.msg {
-                CacheMsg::Save { key, bytes, hdrs } => {
-                    if let Err(e) = persist_page_entry_blocking(dir, &key, &bytes, &hdrs) {
-                        (log)(&format!("[缓存] 后台写盘失败({e})，{key} 本次不缓存"));
-                    }
-                }
-                CacheMsg::Invalidate { host, path } => {
-                    let k = invalidate_prefix_blocking(dir, &host, &path);
-                    if k > 0 {
-                        (log)(&format!(
-                            "[缓存] 写后失效 {host}{path} (keep 快照标过期 {k})"
-                        ));
-                    }
-                }
-            }
-        }));
-    }
+    });
 }
 
 /// 由 (status, 头, 体) 重建命中响应；tag=Some 时打 x-gitport-cache 标。
@@ -357,26 +279,8 @@ fn live_cache_key(uri: &http::Uri, host: &str, variant: &str) -> String {
 
 fn page_cache_key(uri: &http::Uri, host: &str) -> String {
     let path = uri.path();
-    let q = uri
-        .query()
-        .map(|q| normalize_query(uri.path(), q))
-        .unwrap_or_default();
+    let q = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
     format!("GET {host}{path}{q}")
-}
-
-/// /search 查询串归一化：补 p=1 + 参数排序；其他路径原样。
-fn normalize_query(path: &str, q: &str) -> String {
-    if path != "/search" {
-        return format!("?{q}");
-    }
-    let mut pairs: Vec<&str> = q.split('&').filter(|s| !s.is_empty()).collect();
-    pairs.retain(|s| *s != "p=1");
-    // 补 p=1 让两种写法同键。
-    if !pairs.iter().any(|s| s.starts_with("p=")) {
-        pairs.push("p=1");
-    }
-    pairs.sort_unstable();
-    format!("?{}", pairs.join("&"))
 }
 
 /// 正文压缩编码：gzip/br，其余 identity。
@@ -755,65 +659,14 @@ async fn collect_and_submit_keep(
     let cache_hdrs: Vec<Vec<String>> = super::snapshot_headers(&parts.headers, &[]);
     // 门检与重拉共用同一套。
     if skeleton_reject_reason(&bytes, enc, &parts.headers).is_none() {
-        worker_send(
-            CacheMsg::Save {
-                key: key.to_string(),
-                bytes: bytes.clone(), // Bytes 浅克隆，跨线程零拷贝
-                hdrs: cache_hdrs,
-            },
-            log,
+        spawn_save_blocking(
+            key.to_string(),
+            bytes.clone(), // Bytes 浅克隆，跨线程零拷贝
+            cache_hdrs,
+            log.clone(),
         );
     }
     hyper::Response::from_parts(parts, upstream::full_body(bytes))
-}
-
-/// keep 条目改标过期：mtime 拨到保质期外；set_times 无需额外状态。
-fn mark_entry_expired(p: &std::path::Path) {
-    let Ok(f) = std::fs::OpenOptions::new().write(true).open(p) else {
-        return; // 文件已不在
-    };
-    let past =
-        std::time::SystemTime::now() - std::time::Duration::from_millis(KEEP_MAX_AGE_MS + 60_000);
-    let _ = f.set_times(std::fs::FileTimes::new().set_modified(past));
-}
-
-/// 写后失效：前缀匹配 + 父路径（至少两级）；返回标记数。
-fn invalidate_prefix_blocking(dir: &std::path::Path, host: &str, path: &str) -> usize {
-    let mut prefixes = vec![format!("GET {host}{path}")];
-    if let Some(i) = path.rfind('/') {
-        let parent = &path[..i];
-        if parent.matches('/').count() >= 2 {
-            prefixes.push(format!("GET {host}{parent}"));
-        }
-    }
-    let mut marked = 0usize;
-    // keep 快照只标过期不删，走 SWR 交旧 + 重拉。
-    let Ok(rd) = std::fs::read_dir(dir.join("keep")) else {
-        return 0;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        let Some(key) = super::entry::read_key(&p) else {
-            continue;
-        };
-        if !prefixes.iter().any(|pre| key.starts_with(pre)) {
-            continue;
-        }
-        mark_entry_expired(&p);
-        marked += 1;
-    }
-    marked
-}
-
-/// 写后失效入口：只投消息。
-pub(super) fn invalidate_after_write(log: &LogFn, host: &str, path: &str) {
-    worker_send(
-        CacheMsg::Invalidate {
-            host: host.to_string(),
-            path: path.to_string(),
-        },
-        log,
-    );
 }
 
 /// 清空缓存（测试专用）。
