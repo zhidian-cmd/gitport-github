@@ -33,8 +33,8 @@ pub(crate) struct ConnSlot {
     pub(crate) last_used: u64,
 }
 
-static CONN_POOL: std::sync::OnceLock<Mutex<HashMap<String, Vec<ConnSlot>>>> = std::sync::OnceLock::new();
-pub(crate) fn conn_pool() -> &'static Mutex<HashMap<String, Vec<ConnSlot>>> {
+static CONN_POOL: std::sync::OnceLock<Mutex<HashMap<String, ConnSlot>>> = std::sync::OnceLock::new();
+pub(crate) fn conn_pool() -> &'static Mutex<HashMap<String, ConnSlot>> {
     CONN_POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -42,19 +42,17 @@ pub(crate) fn now_secs() -> u64 {
     now_ms() / 1000
 }
 
-/// 门房：在给定 IP 集合里取活连接，按占用率挑最闲的。
+/// 门房：在给定 IP 集合里取活连接，按占用率挑最闲的（每 IP 恒一条）。
 pub fn cached_h2_in(ips: &[String]) -> Option<H2Upstream> {
-    let mut g = lock(conn_pool());
+    let g = lock(conn_pool());
     // (分数, 是否顶到并发上限, 连接)
     let mut cands: Vec<(f64, bool, H2Upstream)> = Vec::new();
     for ip in ips {
-        let Some(h) = g.get_mut(ip) else { continue };
-        for c in h.iter() {
-            let inflight = c.up.inflight.load(std::sync::atomic::Ordering::Relaxed);
-            let cap = c.up.max_streams.max(1);
-            let score = (inflight as f64 + 1.0) / cap as f64; // 占用率最小者胜
-            cands.push((score, inflight >= cap, c.up.clone()));
-        }
+        let Some(c) = g.get(ip) else { continue };
+        let inflight = c.up.inflight.load(std::sync::atomic::Ordering::Relaxed);
+        let cap = c.up.max_streams.max(1);
+        let score = (inflight as f64 + 1.0) / cap as f64; // 占用率最小者胜
+        cands.push((score, inflight >= cap, c.up.clone()));
     }
     if cands.is_empty() {
         return None;
@@ -73,20 +71,19 @@ pub fn cached_h2_in(ips: &[String]) -> Option<H2Upstream> {
 /// 该 IP 池内现成通道（竞速全败兜底骑走）。
 pub(crate) fn pooled(ip: &str) -> Option<H2Upstream> {
     let g = lock(conn_pool());
-    g.get(ip)?.first().map(|c| c.up.clone())
+    g.get(ip).map(|c| c.up.clone())
 }
 
 /// 新连接入库唯一入口：同 IP 只留一条，后到作废返现成的。
 pub fn store_h2(ip: &str, up: H2Upstream) -> H2Upstream {
     let mut g = lock(conn_pool());
-    let h = g.entry(ip.to_string()).or_default();
-    if let Some(c) = h.first() {
+    if let Some(c) = g.get(ip) {
         // 满员落选连接当场关闭，调用方拿池里现成那条；Notify 许可必达。
         up.close.notify_one();
         return c.up.clone();
     }
     let keep = up.clone();
-    h.push(ConnSlot {
+    g.insert(ip.to_string(), ConnSlot {
         up,
         last_used: now_secs(),
     });
@@ -97,14 +94,9 @@ pub fn store_h2(ip: &str, up: H2Upstream) -> H2Upstream {
 pub fn drop_h2_id(ip: &str, id: u64) {
     let close = {
         let mut g = lock(conn_pool());
-        let mut found = None;
-        if let Some(h) = g.get_mut(ip) {
-            if let Some(pos) = h.iter().position(|c| c.up.id == id) {
-                found = Some(h.remove(pos).up.close.clone());
-            }
-            if h.is_empty() {
-                g.remove(ip);
-            }
+        let found = g.get(ip).filter(|c| c.up.id == id).map(|c| c.up.close.clone());
+        if found.is_some() {
+            g.remove(ip);
         }
         found
     };
@@ -117,7 +109,7 @@ pub fn drop_h2_id(ip: &str, id: u64) {
 pub fn drop_h2(ip: &str) {
     let id = {
         let g = lock(conn_pool());
-        g.get(ip).and_then(|h| h.first()).map(|c| c.up.id)
+        g.get(ip).map(|c| c.up.id)
     };
     if let Some(id) = id {
         drop_h2_id(ip, id);
@@ -127,7 +119,7 @@ pub fn drop_h2(ip: &str) {
 /// 驱动清扫用：(闲置秒数, 在途流数)；不在池里 = (0,0)。
 fn conn_probe_state(ip: &str, id: u64) -> (u64, u32) {
     let g = lock(conn_pool());
-    match g.get(ip).and_then(|h| h.iter().find(|c| c.up.id == id)) {
+    match g.get(ip).filter(|c| c.up.id == id) {
         Some(c) => (
             now_secs().saturating_sub(c.last_used),
             c.up.inflight.load(std::sync::atomic::Ordering::Relaxed),

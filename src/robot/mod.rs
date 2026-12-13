@@ -467,32 +467,17 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
 
 /// 串发建连（会话域/低频域恒单腿）：全局认领保证同 IP 同时只一条腿；只建新的不查池。
 async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<H2Upstream, String>>(4);
-    // 单腿串发：候选按游标+延迟序逐个试。
-    tokio::spawn({
-        let host = host.to_string();
-        let log2 = log.clone();
-        async move {
-            let r = h2_dial(&host, &log2).await;
-            let _ = tx.send(r).await;
-        }
-    });
+    // 单腿串发：候选按游标+延迟序逐个试，任务只产一个结果，直接 join + 硬窗。
+    let host = host.to_string();
+    let log2 = log.clone();
+    let handle = tokio::spawn(async move { h2_dial(&host, &log2).await });
     // 等串发结果用绝对硬窗（同 BUILD_WAIT_SECS）；串发独立跑，超窗只影响本请求。
-    let dl = tokio::time::Instant::now() + Duration::from_secs(BUILD_WAIT_SECS);
-    let mut last: Option<String> = None;
-    let won = loop {
-        match tokio::time::timeout_at(dl, rx.recv()).await {
-            Err(_) => {
-                return Err(format!("串发建连硬窗({}s)耗尽, 走兜底", BUILD_WAIT_SECS))
-            }
-            Ok(Some(Ok(up))) => break up,
-            Ok(Some(Err(e))) => last = Some(e),
-            Ok(None) => return Err(last.unwrap_or_else(|| "串发建连全败".into())),
-        }
-    };
+    match tokio::time::timeout(Duration::from_secs(BUILD_WAIT_SECS), handle).await {
+        Err(_) => Err(format!("串发建连硬窗({}s)耗尽, 走兜底", BUILD_WAIT_SECS)),
+        Ok(Err(e)) => Err(format!("串发任务异常: {e}")),
+        Ok(Ok(result)) => result,
+    }
     // 晚成腿已自入库，不等不补。
-    drop(rx);
-    Ok(won)
 }
 
 /// 建连统一入口：表内候选试完全败才报错，调用方走兜底。

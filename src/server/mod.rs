@@ -8,57 +8,11 @@ use crate::config::{self, HEAD_TIMEOUT_SECS};
 use crate::pool;
 use crate::robot::hands::Dialed;
 use crate::util::LogFn;
-use std::pin::Pin;
+use std::io::Cursor;
 use std::sync::Arc;
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
-
-/// 读头一次读 8192B；多读的体首段存 prefix，先于 socket 交付，避免握手首段丢失。
-struct Prefixed<S> {
-    prefix: Vec<u8>,
-    at: usize,
-    inner: S,
-}
-
-impl<S> Prefixed<S> {
-    fn new(prefix: Vec<u8>, inner: S) -> Self {
-        Self { prefix, at: 0, inner }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if self.at < self.prefix.len() {
-            let n = buf.remaining().min(self.prefix.len() - self.at);
-            buf.put_slice(&self.prefix[self.at..self.at + n]);
-            self.at += n;
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
 
 pub struct ProxyServer {
     pub log: LogFn,
@@ -196,7 +150,9 @@ impl ProxyServer {
         cancel: CancellationToken,
         body_prefix: Vec<u8>,
     ) {
-        let mut client = Prefixed::new(body_prefix, client);
+        // 读头多读的体首段先于 socket 交付，避免握手首段丢失（tokio 现成组合器）。
+        let (rd, wr) = client.into_split();
+        let mut client = tokio::io::join(Cursor::new(body_prefix).chain(rd), wr);
         let (host, port) = split_target(target, 443);
         // 开放代理闸：受管域名加速，其他域名仅放 443 透明隧道；非 443 一律 502，bogon 过滤。
         if !pool::route::is_managed(&host) && port != 443 {

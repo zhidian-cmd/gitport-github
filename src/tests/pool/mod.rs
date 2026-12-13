@@ -494,9 +494,7 @@ async fn h1_dial_never_touches_pool() {
         crate::pool::ledger::conn_pool()
             .lock()
             .unwrap()
-            .values()
-            .map(|v| v.len())
-            .sum::<usize>()
+            .len()
     };
     let before = pool_count();
     let r = crate::robot::serial_dial_skip(

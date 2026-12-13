@@ -518,42 +518,35 @@ pub async fn get_or_build_by_name(
     log: &LogFn,
 ) -> Result<crate::pool::ledger::H2Upstream, String> {
     let mut ips = memo_ips(host);
-    if let Some(up) = (!ips.is_empty()).then(|| ledger::cached_h2_in(&ips)).flatten() {
+    if let Some(up) = ledger::cached_h2_in(&ips) {
         return Ok(up);
     }
     // 建造锁去重：同 host 并发申请只放一个进拨号，等锁者骑现成的。
     let gate = build_lock(host);
     let deadline = Instant::now() + Duration::from_secs(BUILD_WAIT_SECS);
-    loop {
-        ips = memo_ips(host);
-        if let Some(up) = (!ips.is_empty()).then(|| ledger::cached_h2_in(&ips)).flatten() {
-            return Ok(up);
-        }
-        let _guard = wait_turn(host, &gate, deadline, "").await?;
-        ips = memo_ips(host);
-        if let Some(up) = (!ips.is_empty()).then(|| ledger::cached_h2_in(&ips)).flatten() {
-            return Ok(up);
-        }
-        // 让 robot 建（memo 候选先拨，全灭 DoH 现取）；成败簿记回 memo。
-        let remain = deadline.saturating_duration_since(Instant::now());
-        if remain.is_zero() {
-            return Err(format!("{host} 建造总窗超时({BUILD_WAIT_SECS}s)"));
-        }
-        match tokio::time::timeout(remain, crate::robot::dial_by_name(host, &ips, log)).await {
-            Ok(Ok((up, used, failed))) => {
-                for ip in &failed {
-                    memo_evict(host, ip);
-                }
-                if ips.is_empty() || used != ips {
-                    memo_put(host, used);
-                }
-                return Ok(up);
+    let _guard = wait_turn(host, &gate, deadline, "").await?;
+    ips = memo_ips(host);
+    // 双检：轮到我时前一位可能刚建成。
+    if let Some(up) = ledger::cached_h2_in(&ips) {
+        return Ok(up);
+    }
+    // 让 robot 建（memo 候选先拨，全灭 DoH 现取）；成败簿记回 memo。
+    let remain = deadline.saturating_duration_since(Instant::now());
+    if remain.is_zero() {
+        return Err(format!("{host} 建造总窗超时({BUILD_WAIT_SECS}s)"));
+    }
+    match tokio::time::timeout(remain, crate::robot::dial_by_name(host, &ips, log)).await {
+        Ok(Ok((up, used, failed))) => {
+            for ip in &failed {
+                memo_evict(host, ip);
             }
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                return Err(format!("{host} 建造总窗超时({BUILD_WAIT_SECS}s), 串发后台继续"));
+            if ips.is_empty() || used != ips {
+                memo_put(host, used);
             }
+            Ok(up)
         }
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(format!("{host} 建造总窗超时({BUILD_WAIT_SECS}s), 串发后台继续")),
     }
 }
 

@@ -124,15 +124,10 @@ pub(crate) fn client_ssl() -> std::io::Result<Ssl> {
     Ssl::new(default_ssl_context()?).map_err(|e| std::io::Error::other(format!("Ssl 初始化失败: {e}")))
 }
 
-/// 同上，但 ALPN 按传入协议串覆盖上下文默认（h2 优先那串）；wire 格式 = 每协议前缀长度字节。
-pub(crate) fn client_ssl_alpn(protocols: &[&[u8]]) -> std::io::Result<Ssl> {
-    let mut wire = Vec::with_capacity(protocols.iter().map(|p| p.len() + 1).sum::<usize>());
-    for p in protocols {
-        wire.push(p.len() as u8);
-        wire.extend_from_slice(p);
-    }
+/// 同上，但 ALPN 只报 http/1.1（h1 分片专路用，覆盖上下文的 h2 默认）。
+pub(crate) fn client_ssl_h1() -> std::io::Result<Ssl> {
     let mut ssl = client_ssl()?;
-    ssl.set_alpn_protos(&wire)
+    ssl.set_alpn_protos(b"\x08http/1.1")
         .map_err(|e| std::io::Error::other(format!("ALPN 配置失败: {e}")))?;
     Ok(ssl)
 }
@@ -153,16 +148,26 @@ pub(crate) async fn tls_handshake(
     .map_err(|e| std::io::Error::other(format!("{label}TLS 握手失败: {e}")))
 }
 
+/// 核对协商出的 ALPN 协议：不符即 fail-fast。who 进文案区分上游/镜像。
+pub(crate) fn require_alpn(tls: &BoringTls, expected: &[u8], who: &str) -> std::io::Result<()> {
+    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
+    if proto == expected {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "{who}未协商出 {}(得到 {:?})",
+            String::from_utf8_lossy(expected),
+            String::from_utf8_lossy(proto)
+        ),
+    ))
+}
+
 async fn tls_connect(tcp: TcpStream) -> std::io::Result<BoringTls> {
     let ssl = client_ssl()?;
     let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?;
-    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-    if proto != b"h2" {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!("上游未协商出 h2(得到 {:?})", String::from_utf8_lossy(proto)),
-        ));
-    }
+    require_alpn(&tls, b"h2", "上游")?;
     Ok(tls)
 }
 
@@ -201,17 +206,25 @@ pub fn set_dial_port(p: u16) {
     TEST_DIAL_PORT.store(p, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// 限时 TCP 连接（nodelay），超时时长与文案由调用方定。四处拨号共用，行为一致。
+pub(crate) async fn tcp_connect_timeout<A: tokio::net::ToSocketAddrs>(
+    addrs: A,
+    ms: u64,
+    label: &str,
+) -> std::io::Result<TcpStream> {
+    let tcp = tokio::time::timeout(Duration::from_millis(ms), TcpStream::connect(addrs))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{label}拨号超时"))
+        })??;
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
 /// 限时 TCP 连接（拨号端口 + nodelay），超时文案统一。
 async fn tcp_connect(ip: &str) -> std::io::Result<TcpStream> {
     let addr = format!("{ip}:{}", dial_port());
-    let tcp = tokio::time::timeout(
-        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
-        TcpStream::connect(&addr),
-    )
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TCP 拨号超时"))??;
-    let _ = tcp.set_nodelay(true);
-    Ok(tcp)
+    tcp_connect_timeout(&addr, TCP_CONNECT_TIMEOUT_MS, "TCP ").await
 }
 
 /// 拨一条内核：调用方持闸门名额；TCP → 可选 TLS（无 SNI，证书不校验）。
@@ -237,18 +250,9 @@ pub async fn dial_one(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> 
 pub async fn dial_one_h1(ip: &str) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     let tcp = tcp_connect(ip).await?;
-    let ssl = client_ssl_alpn(&[b"http/1.1"])?;
+    let ssl = client_ssl_h1()?;
     let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?;
-    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-    if proto != b"http/1.1" {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!(
-                "上游未协商出 http/1.1(得到 {:?})",
-                String::from_utf8_lossy(proto)
-            ),
-        ));
-    }
+    require_alpn(&tls, b"http/1.1", "上游")?;
     Ok(Dialed::Tls(tls))
 }
 
@@ -265,14 +269,12 @@ pub async fn dial_one_sni(ip: &str, host: &str) -> std::io::Result<BoringTls> {
 
 /// 协商结果核对：必须是 h2（空 = 服务器无视 ALPN，按 h1 论，杀）。
 pub(crate) fn require_alpn_h2(tls: &BoringTls, ip: &str) -> Result<(), String> {
-    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-    if proto != b"h2" {
-        return Err(format!(
+    require_alpn(tls, b"h2", "上游").map_err(|_| {
+        format!(
             "{ip} 协商出非 h2 协议: {:?}（固定 h2，该源出局）",
-            String::from_utf8_lossy(proto)
-        ));
-    }
-    Ok(())
+            String::from_utf8_lossy(tls.ssl().selected_alpn_protocol().unwrap_or_default())
+        )
+    })
 }
 
 /// ECH 拨号原语：TCP → 双信封 TLS，真名锁进加密内层，外层 SNI = 公钥公共名（GFW 只见外层）；
@@ -312,27 +314,15 @@ pub async fn dial_one_timed(ip: &str, tls_handshake: bool) -> std::io::Result<(D
 
 /// 域名拨一条纯 h1（表外镜像域名专用：SNI=host，证书不校验，ALPN 只报 http/1.1）。
 pub async fn dial_host_h1(host: &str) -> std::io::Result<BoringTls> {
-    let mut ssl = client_ssl_alpn(&[b"http/1.1"])?;
+    let mut ssl = client_ssl_h1()?;
     // 域名拨镜像：SNI 带 host 自身（CF 多租户靠它选站点），证书不校验。
     ssl.set_hostname(host)
         .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
     apply_cached_session(&mut ssl, host);
     let addrs = super::resolve::system(host, 443).await?;
-    let tcp = tokio::time::timeout(
-        Duration::from_millis(TCP_CONNECT_TIMEOUT_MS),
-        TcpStream::connect(&addrs[..]),
-    )
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "镜像拨号超时"))??;
-    let _ = tcp.set_nodelay(true);
+    let tcp = tcp_connect_timeout(&addrs[..], TCP_CONNECT_TIMEOUT_MS, "镜像").await?;
     let tls = tls_handshake(ssl, tcp, "镜像 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
-    let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
-    if proto != b"http/1.1" {
-        return Err(std::io::Error::other(format!(
-            "镜像未协商出 http/1.1(得到 {:?})",
-            String::from_utf8_lossy(proto)
-        )));
-    }
+    require_alpn(&tls, b"http/1.1", "镜像")?;
     Ok(tls)
 }
 
