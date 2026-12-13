@@ -23,7 +23,6 @@ flowchart LR
     subgraph 代理服务
         SRV[server/mod.rs]
         UP[server/upstream.rs]
-        ST[server/status.rs]
     end
     subgraph 解密与分流
         MITM[server/mitm/mod.rs]
@@ -123,14 +122,14 @@ flowchart TB
     D -- 开 --> F[本地终结 TLS<br/>CA 签发叶子证书]
     F --> G[switchboard 按 URL 分诊]
     G -- 遥测埋点 --> G1[本地 204，零字节出网]
-    G -- 页面/XHR 近路 --> H[page_cache 秒答]
+    G -- 库存/首页骨架 近路 --> H[page_cache 秒答]
     G -- 头像 302 记忆 --> H1[本地 302 秒答]
     G -- 发布资产/仓库zip<br/>GET 无 Range --> I1[转交孤岛下载器<br/>文件落保存目录<br/>忙/败回落直连]
     G -- 资产三域/媒体后缀<br/>GET 无 Range --> I[shard_fetch 分片拉取<br/>128KB 段并发·内存合并]
     G -- 其余 --> J[get_direct 直连<br/>风控页 gh_defuse 重试]
 ```
 
-分诊的"谁去哪个科室"只写在 `server/mitm/switchboard.rs`；`mitm/mod.rs` 只管缓冲与响应善后（缓存失效、写路由）。这是刻意的分层。
+分诊的"谁去哪个科室"只写在 `server/mitm/switchboard.rs`；`mitm/mod.rs` 只管缓冲与响应善后（写缓存路由、补诊断头）。这是刻意的分层。
 
 **带 Range 的请求不进下载器、不进分片**——断点续传/分段拉取由请求方自己负责，总机原样直连。
 
@@ -345,14 +344,13 @@ gitport-github/
    ├─ server/
    │   ├─ mod.rs           监听、CONNECT 分流、明文 HTTP、bogon 过滤、隧道
    │   ├─ upstream.rs      h2 通道：池、配额、选路、请求/响应；BoxBody/Incoming 类型与请求预算
-   │   ├─ status.rs        30s 通道账本（在途/上限、暂缓剩余）
    │   └─ mitm/
-   │       ├─ mod.rs           MITM 主流程：缓冲、善后、缓存失效、写路由
+   │       ├─ mod.rs           MITM 主流程：缓冲、善后、写路由
    │       ├─ switchboard.rs   URL 级分诊（唯一政策点）：近路/分片/转交/直连
    │       ├─ shard_fetch.rs   通用分片拉取器：128KB 段并发拉资产/媒体，内存合并
    │       ├─ mirror_discover.rs 镜像用法模板探测 + fill_template（下载器共用）
    │       ├─ entry.rs         页面缓存磁盘条目编解码（4B 头长 + json 头 + 体）
-   │       ├─ page_cache.rs    页面缓存：骨架落盘 7 天 + 数据内存 15 分钟
+   │       ├─ page_cache.rs    库存夹层（资产/图片）+ 首页骨架落盘 7 天；数据请求一律回源
    │       ├─ defuse.rs        风控页识别（403 restricted / 400 Whoa）与换 IP
    │       ├─ redirect_memo.rs 头像 302 记忆（6 小时 TTL）
    │       ├─ quiet.rs         日志降噪（同 host 只留首条 / 按分钟聚合）
@@ -363,8 +361,7 @@ gitport-github/
    │           ├─ ledger.rs    段账本：唯一调度真值（起点/终点/游标/持有者）
    │           ├─ schedule.rs  调度纯函数：水位切尾/三方派发/起步均分/扩容地板
    │           ├─ probe.rs     并发探测：抢首帧拿总大小，连接用完即弃
-   │           ├─ cache.rs     分片文件：{起点}.part 追加写/截断/自检/合并
-   │           └─ merge.rs     分片拼装纯工具（校验无缺口无重叠）
+   │           └─ cache.rs     分片文件：{起点}.part 追加写/截断/自检/合并
    └─ tests/               对齐各模块的单元与集成测试
 ```
 
@@ -398,7 +395,7 @@ gitport-github/
 | 想改 | 牵动 | 容易漏 |
 | --- | --- | --- |
 | 路由语义 | `pool/route.rs`、`routes.json` 兼容、PAC 名单 | `HostMeta`/`IpNode` 回写格式 |
-| 通道池 | `config.rs` 常量、`pool/mod.rs`、`status.rs` | 常量是架构不是旋钮 |
+| 通道池 | `config.rs` 常量、`pool/mod.rs` | 常量是架构不是旋钮 |
 | 下载器调度 | `download/schedule.rs`、`mod.rs`（切尾/扩容/回收） | 账本不变量破坏=重叠/零洞；面板生命周期规则 B |
 | 总机转交 | `switchboard.rs` 的 `dl_takes` 名单 | 下载器忙必须回落直连；带 Range 不得误入 |
 | 缓存 | `page_cache.rs` 键与目录、清盘阈值 | 键含会话身份，跨账号串页是硬伤；禁止回加"html 缓存/引用冻结"（白屏教训，见 CACHE.md） |
