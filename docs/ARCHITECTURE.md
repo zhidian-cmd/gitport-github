@@ -34,7 +34,6 @@ flowchart LR
         ENTRY[server/mitm/entry.rs]
         DEF[server/mitm/defuse.rs]
         QUIET[server/mitm/quiet.rs]
-        RM[server/mitm/redirect_memo.rs]
     end
     subgraph 选路与通道
         ROUTE[pool/route.rs]
@@ -123,7 +122,6 @@ flowchart TB
     F --> G[switchboard 按 URL 分诊]
     G -- 遥测埋点 --> G1[本地 204，零字节出网]
     G -- 库存/首页骨架 近路 --> H[page_cache 秒答]
-    G -- 头像 302 记忆 --> H1[本地 302 秒答]
     G -- 发布资产/仓库zip<br/>GET 无 Range --> I1[转交孤岛下载器<br/>文件落保存目录<br/>忙/败回落直连]
     G -- 资产三域/媒体后缀<br/>GET 无 Range --> I[shard_fetch 分片拉取<br/>128KB 段并发·内存合并]
     G -- 其余 --> J[get_direct 直连<br/>风控页 gh_defuse 重试]
@@ -352,7 +350,6 @@ gitport-github/
    │       ├─ entry.rs         页面缓存磁盘条目编解码（4B 头长 + json 头 + 体）
    │       ├─ page_cache.rs    库存夹层（资产/图片）+ 首页骨架落盘 7 天；数据请求一律回源
    │       ├─ defuse.rs        风控页识别（403 restricted / 400 Whoa）与换 IP
-   │       ├─ redirect_memo.rs 头像 302 记忆（6 小时 TTL）
    │       ├─ quiet.rs         日志降噪（同 host 只留首条 / 按分钟聚合）
    │       └─ download/        孤岛下载器（见第 6 节）
    │           ├─ mod.rs       任务生命周期 + 主循环 + tick 编排 + 面板状态

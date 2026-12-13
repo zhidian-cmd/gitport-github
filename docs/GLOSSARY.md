@@ -72,8 +72,7 @@
 
 | 名词 | 大白话 |
 | --- | --- |
-| 诊断头 | 响应带 `x-gitport-route`：`cache` / `302memo` / `dlhandoff` / `shard` / `dns` / `direct` / `stream` / `telemetry` |
-| 302 记忆 | 头像等跳转本地直答（学 301/302/307/308，直答 302），4096 条、6 小时 TTL |
+| 诊断头 | 响应带 `x-gitport-route`：`cache` / `dlhandoff` / `shard` / `dns` / `direct` / `stream` / `telemetry` |
 
 ## 边界数字
 
@@ -107,6 +106,5 @@
 | 页面缓存总量 | 1MB 内存；单条 HTML 超 2MB 不收 | page_cache.rs |
 | XHR/搜索页内存缓存 | 15 分钟 TTL + 5MB 上限 | page_cache.rs |
 | 首页框架页缓存 | 7 天，过期交旧壳同时后台重拉新壳 | page_cache.rs |
-| 头像等跳转的本地直答 | 记 4096 条、6 小时内有效 | redirect_memo.rs |
 | MITM 现签证书的缓存 | 512 张，满淘汰最旧 | certgen.rs |
 | 浏览器下载弹窗 | downloadPopup 默认开：开=唤起托盘窗口切下载页，关=204 静默 | settings.rs |

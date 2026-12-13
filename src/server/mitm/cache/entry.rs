@@ -1,17 +1,17 @@
-//! 磁盘条目编解码：`[4B 头长][json{key,status,headers}][体]`，页面缓存专用。
+//! 磁盘条目编解码：`[4B 头长][json{key,status,headers}][体]`，缓存层专用。
 //! 断电安全与容量治理在调用方，这里只管单条目字节进出。
 
 use bytes::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
 
 /// 解码后的条目：规范化响应头 + 体（只收 200——写入侧恒 200，状态码不落盘）。
-pub(super) struct DiskEntry {
+pub(in crate::server::mitm) struct DiskEntry {
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body: Bytes,
 }
 
 /// 编码单条目；headers 与盘上 json 数组一一对应。
-pub(super) fn encode(key: &str, headers: &[Vec<String>], body: &[u8]) -> Vec<u8> {
+pub(in crate::server::mitm) fn encode(key: &str, headers: &[Vec<String>], body: &[u8]) -> Vec<u8> {
     let header = serde_json::json!({
         "key": key,
         "headers": headers,
@@ -25,7 +25,10 @@ pub(super) fn encode(key: &str, headers: &[Vec<String>], body: &[u8]) -> Vec<u8>
 }
 
 /// 解码单条目：校验长度/截断/元数据/键。
-pub(super) fn decode(raw: &[u8], want_key: &str) -> Result<DiskEntry, &'static str> {
+pub(in crate::server::mitm) fn decode(
+    raw: &[u8],
+    want_key: &str,
+) -> Result<DiskEntry, &'static str> {
     if raw.len() < 4 {
         return Err("文件过短");
     }

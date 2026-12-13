@@ -1,9 +1,9 @@
 //! 库存层钉子：roundtrip 与收录门 / 碰撞不串页 / LRU 淘汰保新 / 在途合并 / 命中摸新。
 //! 目录覆盖与容量覆盖是进程级单值，全局状态用例共用一把锁串行。
 
-use super::store::*;
-use super::tmpdir;
-use crate::server::mitm::entry;
+use super::*;
+use super::super::entry;
+use super::super::tmpdir;
 use bytes::Bytes;
 use std::sync::atomic::Ordering;
 use std::sync::MutexGuard;

@@ -11,15 +11,13 @@ use hyper_util::rt::TokioExecutor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+ mod cache;
  mod defuse;
- mod shard_fetch;
 pub(crate) mod download;
-mod entry;
 mod mirror_discover;
  mod page_cache;
  mod switchboard;
 pub(crate) mod quiet;
-mod redirect_memo;
 
 // 平铺导出：镜像注册的用法试探入口。
 pub(crate) use mirror_discover::discover_template;

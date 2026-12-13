@@ -1,11 +1,11 @@
-﻿//! 通用分片拉取器：总机送来的资产单，给 URL 还完整内容；h2 通道并发拉满换速度。
+//! 通用分片拉取器：总机送来的资产单，给 URL 还完整内容；h2 通道并发拉满换速度。
 //! use_h1 名单域（viewscreen：服务端 h2 单连接并发流受限，实验锁定）走 Leg::H1——
 //! 每段一条 h1 连接用完即弃不进池，其余域 Leg::H2 骑池通道。
 //! 做法：128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并不落盘；重试一次仍败回 502。
-use super::download::cache::check_sequential;
-use super::page_cache::store;
-use super::plain_502;
+use super::store;
+use super::super::plain_502;
 use crate::robot::{serial_dial_skip, DialProto, DialSkip};
+use crate::server::mitm::download::cache::check_sequential;
 use crate::server::upstream::{self, BoxBody, Incoming};
 use crate::util::LogFn;
 use bytes::Bytes;
@@ -28,12 +28,12 @@ fn use_h1(host: &str) -> bool {
 
 /// 门入口：接管拉取，成功回完整内容响应，失败回 502。返回 (响应, 路由名)——
 /// 库存命中/在途合并记 "store"，其余记 "shard"。
-pub(super) async fn serve(
+pub(in crate::server::mitm) async fn serve(
     log: &LogFn,
     req: &hyper::Request<Incoming>,
     host: &str,
 ) -> (axum::response::Response<BoxBody>, &'static str) {
-    let path = super::path_of(req.uri());
+    let path = super::super::path_of(req.uri());
     let url = format!("https://{host}{path}");
     let referer = req
         .headers()
@@ -75,7 +75,7 @@ pub(super) async fn serve(
                                 Ok((st, hdrs, body)) => {
                                     store::put(&u, &h, st, &hdrs, &body);
                                     let p = path_of_url(&u);
-                                    if super::quiet::first_time("storeput", &p) {
+                                    if super::super::quiet::first_time("storeput", &p) {
                                         (lg)(&format!(
                                             "[库存] {p} 后台拉取入库 ({}B)",
                                             body.len()
@@ -165,7 +165,7 @@ fn to_response(
 ) -> axum::response::Response<BoxBody> {
     match fetched {
         Ok((st, hdrs, body)) => {
-            super::page_cache::response_from_strings(st, &hdrs, body, None)
+            super::super::page_cache::response_from_strings(st, &hdrs, body, None)
         }
         Err(e) => {
             (log)(&format!("[分片] {host}{path} 拉取放弃({e})"));
@@ -176,7 +176,7 @@ fn to_response(
 
 /// 库存条目组装响应。
 fn cached_response(c: &store::Cached) -> axum::response::Response<BoxBody> {
-    super::page_cache::response_from_strings(c.status, &c.hdrs, c.body.clone(), None)
+    super::super::page_cache::response_from_strings(c.status, &c.hdrs, c.body.clone(), None)
 }
 
 fn path_of_url(url: &str) -> &str {
@@ -334,7 +334,7 @@ async fn fetch_bytes(
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
         .await
         .map_err(|e| format!("收体失败({e})"))?;
-    let hdrs: Vec<Vec<String>> = super::snapshot_headers(&parts.headers, &[]);
+    let hdrs: Vec<Vec<String>> = super::super::snapshot_headers(&parts.headers, &[]);
     if parts.status == StatusCode::OK {
         (log)(&format!("[分片] {name} 整包 {}B (200)", collected.len()));
     }
@@ -342,7 +342,7 @@ async fn fetch_bytes(
 }
 
 /// 逐帧收体：只设停滞界不设总时限，单帧停滞超时判装死（库存直答任务共用）。
-pub(super) async fn collect_stall_bounded(
+pub(in crate::server::mitm) async fn collect_stall_bounded(
     mut body: BoxBody,
     stall: std::time::Duration,
 ) -> Result<Bytes, String> {
@@ -375,7 +375,7 @@ fn parse_content_range(v: Option<&hyper::header::HeaderValue>) -> Option<(u64, u
 
 /// 回放头：成品按完整文件交付——剥分段痕迹，补全文件长度。
 fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
-    let mut out = super::snapshot_headers(map, &["content-range", "content-length"]);
+    let mut out = super::super::snapshot_headers(map, &["content-range", "content-length"]);
     out.push(vec!["content-length".to_string(), body_len.to_string()]);
     out
 }
@@ -536,9 +536,9 @@ fn assemble(mut segments: Vec<(u64, Vec<u8>)>, expected_total: u64) -> Result<Ve
 }
 
 #[cfg(test)]
-#[path = "../../tests/server/mitm/shard_fetch_tests.rs"]
+#[path = "../../../tests/server/mitm/cache/shard_fetch_tests.rs"]
 mod shard_fetch_tests;
 
 #[cfg(test)]
-#[path = "../../tests/server/mitm/merge_tests.rs"]
+#[path = "../../../tests/server/mitm/cache/merge_tests.rs"]
 mod assemble_tests;

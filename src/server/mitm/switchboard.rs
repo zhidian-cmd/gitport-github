@@ -1,11 +1,10 @@
 //! 总机：URL 级分诊单点，进门判一次即分流——缓存近路/302 近路/分片/直连。
-use super::super::upstream::{empty_body, full_body, BoxBody, REQUEST_BUDGET};
+use super::super::upstream::{empty_body, BoxBody, REQUEST_BUDGET};
 use super::super::upstream::{stream_on, ERR_BUDGET_TIMEOUT};
 use super::{
-    gh_defuse, mitm_unavailable, plain_502, page_cache, path_of, quiet, redirect_memo, shard_fetch,
-    UpstreamInfo,
+    cache, gh_defuse, mitm_unavailable, plain_502, page_cache, path_of, quiet, UpstreamInfo,
 };
-use super::page_cache::store;
+use super::cache::store;
 use crate::pool;
 use crate::util::LogFn;
 use bytes::Bytes;
@@ -104,7 +103,7 @@ pub(super) async fn dispatch(
                             let res = match get_direct(&lg, &out, &h, &UpstreamInfo::default(), &None::<Bytes>).await {
                                 Ok(resp) => {
                                     let (parts, body) = resp.into_parts();
-                                    match shard_fetch::collect_stall_bounded(
+                                    match cache::fetch::collect_stall_bounded(
                                         body,
                                         std::time::Duration::from_secs(30),
                                     )
@@ -155,20 +154,6 @@ pub(super) async fn dispatch(
     if let Some(cached) = page_cache::cache_take(log, req, host) {
         return Ok((cached, "cache"));
     }
-    // 近路二：头像 302 记忆秒答（能到这里体已被缓冲读干，无需排干）。
-    if req.method() == Method::GET {
-        if let Some(loc) =
-            redirect_memo::cached_location(host, req.uri().path(), req.uri().query())
-        {
-            let resp = hyper::Response::builder()
-                .status(StatusCode::FOUND)
-                .header("location", loc)
-                .header("cache-control", "no-cache")
-                .body(full_body(Bytes::new()))
-                .unwrap();
-            return Ok((resp, "302memo"));
-        }
-    }
     // 转交下载器：GET 且无 Range 的发布资产/仓库压缩包 → 孤岛下载器落盘。
     // 忙碌/未配目录/启动失败 → 原路 get_direct；popup 开 302 去工作台下载页，关 204 静默。
     if req.method() == Method::GET && !req.headers().contains_key("range") && dl_takes(host, path) {
@@ -200,7 +185,7 @@ pub(super) async fn dispatch(
         && !req.headers().contains_key("range")
         && takes(host, path)
     {
-        let (resp, route) = shard_fetch::serve(log, req, host).await;
+        let (resp, route) = cache::fetch::serve(log, req, host).await;
         return Ok((resp, route));
     }
     let mut resp = match get_direct(log, out_body, host, info, replay).await {
@@ -339,8 +324,6 @@ pub(super) async fn get_direct(
                 *info.lock().unwrap() = ip.clone();
                 // 成功只清短冷却，洗不掉风控冷却。
                 pool::cursor_note(host, &ip, true);
-                // 302 顺手记入 redirect_memo。
-                redirect_memo::observe(host, out.uri(), resp.status(), resp.headers());
                 if fresh {
                     (log)(&format!("[上游] {host}{path} 新连接 {ip}, {ms}ms"));
                 } else {
