@@ -30,12 +30,33 @@ pub(in crate::server::mitm) async fn get(
     if req.method() != Method::GET || req.headers().contains_key("range") {
         return None;
     }
-    // ② 内容五域库存直答（图片/内容；githubassets 由③的分片器内部接管）。
-    if matches!(store::kind(host), Some(store::Kind::Content)) {
-        return Some(store::serve_content(log, req, host, path).await);
+    // ② 表内行：先查库存命中——交回（不判过期，先顶上）+ 投邮箱给管；未命中叫存。
+    if let Some(kind) = store::kind(host) {
+        let url = format!("https://{host}{path}");
+        if let Some((cached, at)) = store::take(&url) {
+            super::cache().notify(super::Mail::Resource {
+                url,
+                host: host.to_string(),
+                stored_at_ms: at,
+            });
+            let resp = super::super::page_cache::response_from_strings(
+                cached.status,
+                &cached.hdrs,
+                cached.body,
+                None,
+            );
+            return Some(Ok((resp, "store")));
+        }
+        return Some(match kind {
+            store::Kind::Content => store::serve_content(log, req, host, path).await,
+            store::Kind::GithubAssets => {
+                let (resp, route) = fetch::serve(log, req, host).await;
+                Ok((resp, route))
+            }
+        });
     }
-    // ③ 资产/媒体分片：域级全域 + 任何域媒体后缀（githubassets 命中库存记 store）。
-    if store::kind(host).is_some() || takes(host, path) {
+    // ③ 表外媒体（viewscreen、任何域媒体后缀）：分片只拉不存，不登记、不落盘。
+    if takes(host, path) {
         let (resp, route) = fetch::serve(log, req, host).await;
         return Some(Ok((resp, route)));
     }

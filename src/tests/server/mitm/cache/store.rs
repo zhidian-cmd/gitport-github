@@ -1,4 +1,4 @@
-//! 库存层钉子：roundtrip 与收录门 / 碰撞不串页 / LRU 淘汰保新 / 在途合并 / 命中摸新。
+//! 库存层钉子：roundtrip 与收录门 / 碰撞不串页 / LRU 淘汰保新 / 在途合并 / 摸新 / TTL。
 //! 目录覆盖与容量覆盖是进程级单值，全局状态用例共用一把锁串行。
 
 use super::*;
@@ -31,10 +31,11 @@ fn html_hdrs() -> Vec<Vec<String>> {
 fn roundtrip_and_gate() {
     let (dir, _g) = own_dir("rt");
     put("https://x/a.js", "github.githubassets.com", 200, &js_hdrs(), b"body-a");
-    let hit = take("https://x/a.js").expect("入库应命中");
+    let (hit, at) = take("https://x/a.js").expect("入库应命中");
     assert_eq!(hit.status, 200);
     assert_eq!(hit.body, &b"body-a"[..]);
     assert!(hit.hdrs.iter().any(|p| p[0] == "content-type"));
+    assert_ne!(at, 0, "出生戳应随命中传出（供取投邮箱给管）");
 
     put("https://x/err.html", "github.githubassets.com", 200, &html_hdrs(), b"<html/>");
     assert!(take("https://x/err.html").is_none(), "text/html 200 是错误页不收");
@@ -60,7 +61,7 @@ fn collision_never_serves_wrong_url() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// LRU：越界按 mtime 从旧到新删，最新的留住。
+/// LRU：越界按 mtime 从旧到新删，最新的留住（淘汰由管的定时清扫触发，不再挂在写入路径）。
 #[test]
 fn lru_eviction_keeps_recent() {
     let (dir, _g) = own_dir("lru");
@@ -68,7 +69,8 @@ fn lru_eviction_keeps_recent() {
     put("https://x/old.js", "github.githubassets.com", 200, &js_hdrs(), &[b'a'; 1_000]);
     backdate(&dir, "https://x/old.js"); // 保证 oldest 地位（mtime 分辨率足够但仍钉死）
     put("https://x/mid.js", "github.githubassets.com", 200, &js_hdrs(), &[b'b'; 1_000]);
-    put("https://x/new.js", "github.githubassets.com", 200, &js_hdrs(), &[b'c'; 1_000]); // 越界触发淘汰
+    put("https://x/new.js", "github.githubassets.com", 200, &js_hdrs(), &[b'c'; 1_000]); // 越界
+    sweep_assets(); // 管的定时清扫触发淘汰
     assert!(take("https://x/old.js").is_none(), "最旧应被淘汰");
     assert!(take("https://x/mid.js").is_some(), "次新必须留住");
     assert!(take("https://x/new.js").is_some(), "最新必须留住");
@@ -105,17 +107,20 @@ async fn pending_merge_and_finish() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 命中摸新：take 后 mtime 复活，LRU 记账以最近使用为准。
+/// 摸新：管的 touch 把 mtime 复活，LRU/清扫记账以最近使用为准（取命中不再摸新）。
 #[test]
-fn take_touches_mtime() {
+fn touch_refreshes_mtime() {
     let (dir, _g) = own_dir("touch");
     put("https://x/t.js", "github.githubassets.com", 200, &js_hdrs(), b"t");
     backdate(&dir, "https://x/t.js");
     let path = dir.join(crate::util::stable_hash16("https://x/t.js"));
     let before = std::fs::metadata(&path).unwrap().modified().unwrap();
     take("https://x/t.js").expect("应命中");
+    let untouched = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(untouched, before, "取命中不许摸新（取对磁盘只读）");
+    touch("https://x/t.js", "github.githubassets.com");
     let after = std::fs::metadata(&path).unwrap().modified().unwrap();
-    assert!(after > before, "命中必须把 mtime 摸新");
+    assert!(after >= untouched, "管的 touch 必须把 mtime 摸新");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -130,33 +135,36 @@ fn ttl_boundaries() {
     assert!(!is_expired("raw.githubusercontent.com", 0, u64::MAX), "无出生戳不过期");
 }
 
-/// take 级 TTL：出生戳过期的条目当 miss 并删文件自愈；命中结果不带出生戳伪头。
+/// take 级 TTL：取不判过期——出生戳过期的条目照样交旧（先顶上，管负责重拉覆盖），
+/// 且命中结果不带出生戳伪头、出生戳随返回值传出。
 #[test]
-fn take_expires_stale_entry() {
+fn take_serves_stale_entry_without_judging_ttl() {
     let (dir, _g) = own_dir("ttl");
     let url = "https://avatars.githubusercontent.com/u/1?s=40&v=4";
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let stale = now - 25 * 60 * 60 * 1000; // 25h 前
+    let stale = now - 25 * 60 * 60 * 1000; // 25h 前：头像保鲜期 24h，已过期
     let mut hdrs = js_hdrs();
     hdrs.push(vec![STORED_AT.to_string(), stale.to_string()]);
     let path = dir.join(crate::util::stable_hash16(url));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&path, entry::encode(url, &hdrs, b"img")).unwrap();
-    assert!(take(url).is_none(), "过期条目必须当 miss");
-    assert!(!path.exists(), "过期条目应被删（自愈）");
+    let (hit, at) = take(url).expect("过期条目照样交旧（先顶上）");
+    assert_eq!(hit.body, &b"img"[..]);
+    assert_eq!(at, stale, "过期条目的出生戳应传出（管按它判过期重拉）");
 
-    // 新鲜条目：命中且出生戳剥离。
+    // 新鲜条目：命中且出生戳剥离、随返回值传出。
     let fresh = now - 1000;
     let mut hdrs2 = js_hdrs();
     hdrs2.push(vec![STORED_AT.to_string(), fresh.to_string()]);
     std::fs::write(&path, entry::encode(url, &hdrs2, b"img2")).unwrap();
-    let hit = take(url).expect("新鲜条目应命中");
-    assert_eq!(hit.body, &b"img2"[..]);
+    let (hit2, at2) = take(url).expect("新鲜条目应命中");
+    assert_eq!(hit2.body, &b"img2"[..]);
+    assert_eq!(at2, fresh, "出生戳应随命中传出");
     assert!(
-        !hit.hdrs.iter().any(|p| p[0] == STORED_AT),
+        !hit2.hdrs.iter().any(|p| p[0] == STORED_AT),
         "出生戳不许回给浏览器"
     );
     let _ = std::fs::remove_dir_all(&dir);

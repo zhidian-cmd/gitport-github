@@ -503,9 +503,10 @@ fn page_cache_get(key: &str) -> Option<axum::response::Response<BoxBody>> {
 
 // ---------- 内部：容量管理 ----------
 
-/// 清掉过期 keep（mtime 超过 7 天）；未过期的不动。写 keep 时顺带跑，免旧文件长期堆积。
-fn sweep_expired_keep(dir: &std::path::Path) {
-    let Ok(rd) = std::fs::read_dir(entry_dir(dir)) else {
+/// 清掉过期 keep（mtime 超过 7 天）；管的定时清扫调。
+pub(in crate::server::mitm) fn sweep_expired_keep() {
+    let dir = page_cache_dir();
+    let Ok(rd) = std::fs::read_dir(entry_dir(&dir)) else {
         return;
     };
     let now = std::time::SystemTime::now();
@@ -534,8 +535,6 @@ fn write_entry_file(
     hdrs: &[Vec<String>],
 ) -> Result<(), String> {
     let buf = super::cache::entry::encode(key, hdrs, body);
-    // 写前顺带清过期 keep（7 天 mtime），免旧文件堆积。
-    sweep_expired_keep(dir);
     let pages = entry_dir(dir);
     std::fs::create_dir_all(&pages).map_err(|e| e.to_string())?;
     crate::fsx::write_atomic(&pages.join(crate::util::stable_hash16(key)), &buf)

@@ -194,10 +194,11 @@ fn evict_if_over(dir: &std::path::Path) {
 
 // ---------- 读：秒回 ----------
 
-/// 命中 = (状态, 头快照, 体)；键不符（碰撞）/损坏/TTL 过期当 miss，坏条目删文件自愈。
-/// 命中即摸新 mtime（最近使用）。出生戳判 TTL 后剥离。
-pub(crate) fn take(url: &str) -> Option<Cached> {
-    // TTL：host 先行（目录按它分夹层），出生戳在条目头里，判完剥离。
+/// 命中 = ((状态, 头快照, 体), 出生时刻毫秒)；键不符（碰撞）/损坏当 miss，坏条目删文件自愈。
+/// 取不判过期——过期条目照样交出去（先顶上），过期由管判定后重拉覆盖；
+/// 命中也不摸 mtime（取对磁盘只读），摸新由管在判定新鲜时做。出生戳随返回值交取投邮箱。
+pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
+    // 目录按 host 分夹层；出生戳在条目头里，读出后剥离。
     let host = url
         .parse::<http::Uri>()
         .ok()
@@ -222,21 +223,24 @@ pub(crate) fn take(url: &str) -> Option<Cached> {
         }
         hdrs.push(vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()]);
     }
-    let now = SystemTime::now();
-    let now_ms = crate::util::now_ms();
-    if is_expired(&host, at_ms, now_ms) {
-        let _ = std::fs::remove_file(&path);
-        return None;
-    }
+    Some((
+        Cached {
+            status: 200,
+            hdrs,
+            body: e.body,
+        },
+        at_ms,
+    ))
+}
+
+/// 摸 mtime 复新（管在命中新鲜时调，表示最近被取过）。
+pub(crate) fn touch(url: &str, host: &str) {
+    let dir = dir_for(host);
+    let path = dir.join(crate::util::stable_hash16(url));
     let _ = std::fs::OpenOptions::new()
         .write(true)
         .open(&path)
-        .and_then(|f| f.set_times(std::fs::FileTimes::new().set_modified(now)));
-    Some(Cached {
-        status: 200,
-        hdrs,
-        body: e.body,
-    })
+        .and_then(|f| f.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now())));
 }
 
 // ---------- 写：入库 + 越界淘汰 ----------
@@ -267,19 +271,22 @@ pub(crate) fn put(url: &str, host: &str, status: u16, hdrs: &[Vec<String>], body
         return;
     }
     set_total(&dir, pre.saturating_sub(existed) + buf.len() as u64);
-    if assets {
-        evict_if_over(&dir);
-    } else {
-        sweep_expired(&dir);
-    }
 }
 
-/// 图片夹层只按时间删：写入时顺手清一遍过了保鲜期的条目（各条按自己 host 的保鲜期）。
-fn sweep_expired(dir: &std::path::Path) {
+/// 资产夹层超量淘汰（管的定时清扫调）：越界按 mtime 从旧到新删。
+pub(in crate::server::mitm) fn sweep_assets() {
+    evict_if_over(&dir_for("github.githubassets.com"));
+}
+
+/// 图片夹层定时清扫（管的定时清扫调）：超"保鲜期 + 7 天宽限"的条目删。
+/// 宽限给管的过期重拉留时间：重拉一直失败的条目最多留 7 天。
+pub(in crate::server::mitm) fn sweep_images() {
+    let dir = dir_for("camo.githubusercontent.com");
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     let now = crate::util::now_ms();
+    const GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
     for e in rd.flatten() {
         let p = e.path();
         let Some((url, at)) = head_of(&p) else {
@@ -290,7 +297,8 @@ fn sweep_expired(dir: &std::path::Path) {
             .ok()
             .and_then(|u| u.host().map(|h| h.to_ascii_lowercase()))
             .unwrap_or_default();
-        if is_expired(&host, at, now) {
+        let ttl = ttl_ms(&host);
+        if at != 0 && now.saturating_sub(at) > ttl.saturating_add(GRACE_MS) {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -398,6 +406,80 @@ pub(in crate::server::mitm) async fn serve_content(
             Err(plain_502())
         }
     }
+}
+
+// ---------- 后台重拉（管调）：同 URL 在途合并去重 ----------
+
+/// 后台重拉：登记在途（重复触发落空），独立任务拉整包入库，与浏览器连接无关。
+/// 拉法跟行走：资产走分片拉取器整包，内容域走 get_direct 整包。
+pub(crate) fn refresh_bg(url: &str, host: &str, log: &LogFn) {
+    if let Begin::Joined(_) = begin(url) {
+        return; // 同 URL 已有任务在拉，落空
+    }
+    let (u, h, lg) = (url.to_string(), host.to_string(), log.clone());
+    tokio::spawn(async move {
+        let res = if h == "github.githubassets.com" {
+            super::fetch::fetch_whole(&u, &h, &lg).await
+        } else {
+            fetch_whole_direct(&u, &h, &lg).await
+        };
+        let res = match res {
+            Ok((st, hdrs, body)) => {
+                let ok = st == 200;
+                if ok {
+                    put(&u, &h, st, &hdrs, &body);
+                }
+                (lg)(&format!(
+                    "[库存] {u} 过期重拉{} ({}B)",
+                    if ok { "入库" } else { "失败(非 200)" },
+                    body.len()
+                ));
+                if ok {
+                    Ok(Cached {
+                        status: st,
+                        hdrs,
+                        body,
+                    })
+                } else {
+                    Err(format!("非 200({st})"))
+                }
+            }
+            Err(e) => Err(e),
+        };
+        finish(&u, res);
+    });
+}
+
+/// 内容域整包直拉（后台重拉用）：get_direct 全套（通道/重试/记账），固定协商 gzip
+/// （GitHub 对 br 只回明文，gzip 是它实际能给的最优档）。
+async fn fetch_whole_direct(
+    url: &str,
+    host: &str,
+    log: &LogFn,
+) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
+    let out = hyper::Request::builder()
+        .uri(url)
+        .header("accept", "*/*")
+        .header("user-agent", crate::server::upstream::BROWSER_UA)
+        .header("accept-encoding", "gzip")
+        .body(crate::server::upstream::empty_body())
+        .map_err(|e| format!("重拉请求构造失败({e})"))?;
+    let resp = super::super::switchboard::get_direct(
+        log,
+        &out,
+        host,
+        &UpstreamInfo::default(),
+        &None::<Bytes>,
+    )
+    .await?;
+    let (parts, body) = resp.into_parts();
+    let bytes =
+        super::fetch::collect_stall_bounded(body, std::time::Duration::from_secs(30)).await?;
+    Ok((
+        parts.status.as_u16(),
+        super::super::snapshot_headers(&parts.headers, &[]),
+        bytes,
+    ))
 }
 
 // ---------- 在途合并：同 URL 并发等一份 ----------

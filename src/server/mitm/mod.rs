@@ -11,7 +11,7 @@ use hyper_util::rt::TokioExecutor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
- mod cache;
+pub(crate) mod cache;
  mod defuse;
 pub(crate) mod download;
 mod mirror_discover;

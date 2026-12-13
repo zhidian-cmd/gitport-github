@@ -1,10 +1,12 @@
-//! 缓存层封面：缓存实例（根目录）、内容资格表；声明子文件。
-//! 现状：entry（条目格式）、store（库存夹层）、take（取主流程）、fetch（分片拉取器）已就位；
-//! 首页骨架层暂留 page_cache.rs（取侧由 take 调用），管（manage）按重构方案后续步骤搬入。
+//! 缓存层封面：缓存实例（根目录 + 管的邮箱）、内容资格表；声明子文件。
+//! 子文件：entry（条目格式）、take（取主流程）、store（库存夹层）、fetch（分片拉取器）、
+//! manage（管：过期判定 + 后台重拉 + 定时清扫）。首页骨架层暂留 page_cache.rs（取侧由 take 调用）。
 //!
-//! 调用方向只有一条：总机 → 取(take) → 存(store) → 拉取器(fetch) → 通道池/上游。
+//! 调用方向只有一条：总机 → 取(take) → 存(store) → 拉取器(fetch) → 通道池/上游；
+//! 取给管(manage)只投邮箱，管调存做后台重拉。
 
 pub(in crate::server::mitm) mod entry;
+pub(in crate::server::mitm) mod manage;
 pub(in crate::server::mitm) mod take;
 pub(crate) mod store;
 pub(in crate::server::mitm) mod fetch;
@@ -34,29 +36,57 @@ pub(in crate::server::mitm) fn takes(host: &str, path_with_query: &str) -> bool 
     MEDIA_EXTS.iter().any(|e| lower.ends_with(e))
 }
 
-// ---------- 缓存实例 ----------
+// ---------- 缓存实例与管的邮箱 ----------
 
-/// 缓存实例：持根目录。启动时建实例（进程级一个），根目录由启动处给定；
-/// 测试各自 new 一份自带目录。
+/// 取投给管的命中留痕；管判保鲜期决定摸新还是后台重拉。
+#[derive(Debug)]
+pub(crate) enum Mail {
+    /// 资源行命中：(完整 URL, host, 条目出生时刻毫秒)。
+    Resource {
+        url: String,
+        host: String,
+        stored_at_ms: u64,
+    },
+}
+
+/// 缓存实例：持根目录与管的邮箱。启动时建实例（进程级一个），根目录由启动处给定。
 pub(crate) struct Cache {
     root: std::path::PathBuf,
+    mail: tokio::sync::mpsc::UnboundedSender<Mail>,
 }
 
 impl Cache {
-    pub(in crate::server::mitm) fn new(root: std::path::PathBuf) -> Self {
-        Self { root }
+    fn new(root: std::path::PathBuf, mail: tokio::sync::mpsc::UnboundedSender<Mail>) -> Self {
+        Self { root, mail }
     }
 
     /// 缓存根目录（.cache/）。
     pub(in crate::server::mitm) fn root(&self) -> &std::path::Path {
         &self.root
     }
+
+    /// 取给管投邮箱，不等回音；投递失败只影响下一轮清扫兜底。
+    pub(crate) fn notify(&self, mail: Mail) {
+        let _ = self.mail.send(mail);
+    }
 }
 
-/// 进程级缓存实例：根目录取可执行文件旁的 .cache/。
-pub(crate) static CACHE: std::sync::LazyLock<Cache> = std::sync::LazyLock::new(|| {
-    Cache::new(crate::settings::exe_dir().join(".cache"))
-});
+static CACHE_CELL: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+
+/// 启动时建缓存实例：根目录由启动处给，顺带起管（常驻收邮箱 + 定时清扫）。
+pub(crate) fn init(root: std::path::PathBuf, log: crate::util::LogFn) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    manage::spawn(rx, log.clone());
+    let _ = CACHE_CELL.set(Cache::new(root, tx));
+    log("[缓存] 实例就绪, 管已启动");
+}
+
+/// 缓存实例；必须先 init。取/存的运行时路径都经它。
+pub(crate) fn cache() -> &'static Cache {
+    CACHE_CELL
+        .get()
+        .expect("缓存实例未初始化(启动时应调 cache::init)")
+}
 
 /// 测试用目录覆盖，生产构建不存在。
 #[cfg(test)]
@@ -73,7 +103,7 @@ pub(in crate::server::mitm) fn page_cache_dir() -> std::path::PathBuf {
     {
         return d;
     }
-    CACHE.root().to_path_buf()
+    cache().root().to_path_buf()
 }
 
 #[cfg(test)]

@@ -55,12 +55,9 @@ pub(in crate::server::mitm) async fn serve(
             .await;
         (to_response(log, host, &path, fetched), "shard")
     } else if matches!(store::kind(host), Some(store::Kind::GithubAssets)) {
-        // ⓪ 库存秒回。
-        if let Some(c) = store::take(&url) {
-            return (cached_response(&c), "store");
-        }
         // ① 在途合并：已有任务就订阅同一份；没有就登记并派独立拉取任务。
         //    任务与请求解耦：浏览器中途掐断只丢等待者，拉取照常入库（下个访问者秒回）。
+        //    （磁盘命中已前置到 take.rs 统一查。）
         let rx = match store::begin(&url) {
             store::Begin::Joined(rx) => rx,
             store::Begin::Started(rx) => {
@@ -154,6 +151,16 @@ async fn fetch_retried(
         }
     }
     fetched
+}
+
+/// 资产整包拉取（存的后台重拉用）：池通道 + 拒流重试，不带条件头（要全量 200 入库）。
+pub(in crate::server::mitm) async fn fetch_whole(
+    url: &str,
+    host: &str,
+    log: &LogFn,
+) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
+    let (up, _) = crate::pool::get_or_build(host, log).await?;
+    fetch_retried(&Leg::H2(up), host, url, None, &[], log).await
 }
 
 /// 拉取结果组装响应；失败留痕回 502。

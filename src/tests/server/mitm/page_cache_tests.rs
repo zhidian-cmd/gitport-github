@@ -22,9 +22,11 @@ fn sweep_expired_keep_deletes_old_only() {
     f.set_times(std::fs::FileTimes::new().set_modified(past))
         .expect("拨旧 mtime");
 
-    sweep_expired_keep(&dir);
+    *CACHE_DIR_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.clone());
+    sweep_expired_keep();
     assert!(!old.exists(), "过期 keep 应被删");
     assert!(fresh.exists(), "未过期 keep 必须保留");
+    *CACHE_DIR_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()) = None;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
