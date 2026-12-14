@@ -37,6 +37,24 @@ fn dl_takes(host: &str, path: &str) -> bool {
     h == "github.com" && path.contains("/releases/download/")
 }
 
+/// 缓存门的行限定：进缓存前各行自己的路径要求（进门判一次即分流——
+/// 注定不缓存的请求直接去直连，不进缓存绕一圈）。
+/// github.com 首页行要恰好 `/`；viewscreen 行要资产后缀（与类型门 js/css/font 对得上）；
+/// 其余行全域。
+fn cache_row_open(host: &str, path: &str) -> bool {
+    if host == "github.com" {
+        return path == "/" || path.is_empty();
+    }
+    if host == "viewscreen.githubusercontent.com" {
+        const ASSET_SUFFIXES: &[&str] =
+            &[".js", ".mjs", ".css", ".woff", ".woff2", ".ttf", ".otf"];
+        let p = path.split('?').next().unwrap_or("");
+        let lower = p.to_ascii_lowercase();
+        return ASSET_SUFFIXES.iter().any(|e| lower.ends_with(e));
+    }
+    true
+}
+
 /// 全路由分诊：Ok = (响应, 真路由名)，包装交调用方；Err = 最终应答。
 pub(super) async fn dispatch(
     log: &LogFn,
@@ -84,10 +102,11 @@ pub(super) async fn dispatch(
         }
         // 下载器忙/未配目录：继续走下面的直连，浏览器照常下载。
     }
-    // 缓存门：GET、不带 Range、不带 no-cache（强刷要绕过缓存——现状规则，判定单点在 cache::gate_open）。
+    // 缓存门：GET、不带 Range、不带 no-cache（强刷绕过缓存——现状规则），
+    // 且过各行的路径限定（判定单点 cache::gate_open + 上面的 cache_row_open）。
     // 总机把这次请求的上游形态（out_body/info/replay）一并交给取：随请求行（首页）未命中时，
     // 取借这条直连腿自己拉（含风控重试），总机的直连腿不再重复走；别的行忽略它。
-    if cache::gate_open(req.method(), req.headers()) {
+    if cache::gate_open(req.method(), req.headers()) && cache_row_open(host, path) {
         match cache::take::get(log, req, out_body, host, path, info, replay).await {
             Some(Ok((resp, route))) => return Ok((resp, route)),
             Some(Err(bail)) => return Err(bail),
@@ -358,3 +377,7 @@ fn meter_body(
     });
     hyper::Response::from_parts(parts, BoxBody::new(body))
 }
+
+#[cfg(test)]
+#[path = "../../tests/server/mitm/switchboard.rs"]
+mod switchboard_tests;

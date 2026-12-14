@@ -1,15 +1,3 @@
-//! 取的钉子：首页行路径限定按字面比对——恰好 `/` 且无查询串，其余当没命中。
+//! 取的钉子：投邮箱的凭证提取由 store::header_of 钉（见 cache/store.rs 测试）；
+//! 行路径限定已上移总机（switchboard 的 cache_row_open，见 tests/server/mitm/switchboard.rs）。
 
-use super::is_home_exact;
-
-#[test]
-fn home_path_limit_is_literal() {
-    let uri = |s: &str| s.parse::<http::Uri>().unwrap();
-    // 精确命中：https://github.com/ 一个。
-    assert!(is_home_exact(&uri("https://github.com/")));
-    // 带查询串的变体不缓存。
-    assert!(!is_home_exact(&uri("https://github.com/?tab=repos")));
-    // 其余路径不缓存。
-    assert!(!is_home_exact(&uri("https://github.com/features")));
-    assert!(!is_home_exact(&uri("https://github.com/octocat/repo")));
-}

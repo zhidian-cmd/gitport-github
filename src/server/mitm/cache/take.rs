@@ -1,7 +1,8 @@
-//! 取：缓存主流程，对外唯一入口。先查 URL 表（带路径限定），再查内容资格表：
-//! 表内行先查库存命中（交回 + 投邮箱给管），未命中按拉法叫存——
-//! 内容域走库存直答任务、资产走分片器任务、首页随请求行借总机的直连腿拉取后落盘；
-//! 表外媒体只拉不存。None = 缓存不管，总机走直连。
+//! 取：缓存主流程，对外唯一入口。进到这里的请求都已过总机缓存门（GET、无 Range、
+//! 无 no-cache）和各行路径限定（github.com 恰好 /、viewscreen 资产后缀——判定在总机）。
+//! 先查 URL 表：表内行先查库存命中（交回 + 投邮箱给管），未命中按拉法叫存——
+//! 内容域走库存直答任务、资产走分片器任务、viewscreen 走整包直答任务、首页随请求行
+//! 借总机的直连腿拉取后落盘；表外媒体只拉不存。None = 缓存不管，总机走直连。
 //!
 //! 直连拉取器：随请求行（首页）未命中时，取调总机构造好的这次请求的上游形态走直连腿
 //! （get_direct 全套，含 421 换线与风控页重试）——就是这次请求自己的直连，带这次请求的
@@ -14,13 +15,6 @@ use crate::server::mitm::UpstreamInfo;
 use crate::server::upstream::BoxBody;
 use crate::util::LogFn;
 use bytes::Bytes;
-use http::Method;
-
-/// 首页行的路径限定：恰好 `/` 且无查询串。"精确 URL"按字面执行——
-/// 只有 `https://github.com/` 一个，带查询串的变体和其余路径都不缓存。
-fn is_home_exact(uri: &http::Uri) -> bool {
-    (uri.path() == "/" || uri.path().is_empty()) && uri.query().is_none()
-}
 
 /// 返回值：
 /// - `None` —— 缓存不管，总机走直连；
@@ -41,16 +35,9 @@ pub(in crate::server::mitm) async fn get(
         axum::response::Response<BoxBody>,
     >,
 > {
-    // ⓪ 只有 GET 且不带 Range 有缓存语义（HEAD/Range 一律不管）。
-    if req.method() != Method::GET || req.headers().contains_key("range") {
-        return None;
-    }
-    // ① URL 表：按 host 找行，再按行的路径限定比 URL（首页行恰好 / 无查询串，其余行全域）。
-    //    表在前、资格表在后：首页不在三域也没有媒体后缀，先看资格表会被挡成"不管"。
+    // ① URL 表：按 host 找行。行路径限定已在总机缓存门判过（cache_row_open），
+    //    进到这里的表内行都是匹配的。表在前、资格表在后：表内行优先于媒体后缀。
     if let Some(kind) = store::kind(host) {
-        if host == "github.com" && !is_home_exact(req.uri()) {
-            return None; // 路径限定不匹配当没命中：github.com 非首页路径不缓存，走直连
-        }
         let url = format!("https://{host}{path}");
         // 表内行统一先查库存：交回（取不判过期，先顶上）+ 投邮箱给管。
         if let Some((cached, at)) = store::take(&url) {
