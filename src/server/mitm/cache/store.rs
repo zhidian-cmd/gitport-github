@@ -295,7 +295,7 @@ pub(crate) fn put(
             GITHUB_ASSETS_CAP_BYTES
         });
         if total_of(&dir) > cap {
-            super::manage::evict_shelf(&dir, cap);
+            evict_if_over(&dir, cap);
         }
     }
     Ok(())
@@ -304,93 +304,68 @@ pub(crate) fn put(
 /// 图库夹层清扫兜底（管的节流轮调）：时间戳超"24h 保鲜期 + 7 天宽限"的残留删——
 /// 过期条目等命中时删除即可，这里只清一直没人访问的冷条目（占盘卫生）。
 pub(in crate::server::mitm) fn sweep_images() {
-    let dir = dir_for("camo.githubusercontent.com");
+    sweep_dir_by_age(&dir_for("camo.githubusercontent.com"), 31 * 24 * 60 * 60 * 1000);
+}
+
+/// mtime 超龄清扫（管的节流轮调）：扫一目录，修改时间超 max_age_ms 的条目删。
+/// Duration 原生比较（毫秒截断会吃掉压线的亚毫秒余量，把"刚超龄"误判成没超）。
+fn sweep_dir_by_age(dir: &std::path::Path, max_age_ms: u64) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let now = crate::util::now_ms();
-    const GALLERY_TTL_MS: u64 = 24 * 60 * 60 * 1000;
-    const GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+    let now = SystemTime::now();
+    let max = std::time::Duration::from_millis(max_age_ms);
     for e in rd.flatten() {
-        let p = e.path();
         let expired = e
             .metadata()
             .ok()
             .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| now.saturating_sub(d.as_millis() as u64) > GALLERY_TTL_MS + GRACE_MS)
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d > max)
             .unwrap_or(false);
         if expired {
-            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(e.path());
         }
     }
 }
 
 // ---------- 内容直答：同 URL 合并等一份，独立任务拉取入库 ----------
 
-/// 内容五域直答：未命中派独立拉取任务（与浏览器解耦，跳转掐断不伤入库），同 URL 合并等一份。
+/// 直答三兄弟（内容/资产/整包）共用外壳：begin 在途合并 → 未命中派独立拉取任务
+/// （任务与浏览器解耦，跳转掐断不伤入库）→ 等结果组装响应。
 /// Ok = (组装好的响应, "store")；Err = 最终 502（拉取放弃）。
-pub(in crate::server::mitm) async fn serve_content(
+/// fetch 只写"这一族怎么拉"：参数 (url, 任务日志)，返回拉取 future 或预检错误
+/// （预检失败当场摘牌回 502，不派任务）。
+async fn serve_via<F, Fut>(
     log: &LogFn,
-    req: &hyper::Request<Incoming>,
     host: &str,
     path: &str,
-) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
+    fetch: F,
+) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>>
+where
+    F: FnOnce(String, LogFn) -> Result<Fut, String>,
+    Fut: std::future::Future<Output = Result<Cached, String>> + Send + 'static,
+{
     let url = format!("https://{host}{path}");
     let rx = match begin(&url) {
         Begin::Joined(rx) => rx,
         Begin::Started(rx) => {
-            // 独立拉取复用 get_direct 全套（通道/重试/记账）；剥条件头要全量 200 入库。
-            match crate::server::upstream::upstream_request(req, host) {
-                Ok(mut out) => {
-                    out.headers_mut().remove("if-none-match");
-                    out.headers_mut().remove("if-modified-since");
-                    let (lg, u, h) = (log.clone(), url.clone(), host.to_string());
+            match fetch(url.clone(), log.clone()) {
+                Ok(fut) => {
+                    let u = url.clone();
                     tokio::spawn(async move {
-                        let res = match super::super::switchboard::get_direct(
-                            &lg,
-                            &out,
-                            &h,
-                            &UpstreamInfo::default(),
-                            &None::<Bytes>,
-                        )
-                        .await
-                        {
-                            Ok(resp) => {
-                                let (parts, body) = resp.into_parts();
-                                match super::fetch::collect_stall_bounded(
-                                    body,
-                                    std::time::Duration::from_secs(30),
-                                )
-                                .await
-                                {
-                                    Ok(bytes) => {
-                                        let hdrs =
-                                            super::super::snapshot_headers(&parts.headers, &[]);
-                                        let st = parts.status.as_u16();
-                                        if let Err(e) = put(&u, &h, st, &hdrs, &bytes) {
-                                            (lg)(&format!("[库存] {u} 入库失败({e})"));
-                                        }
-                                        Ok(Cached {
-                                            status: st,
-                                            hdrs,
-                                            body: bytes,
-                                        })
-                                    }
-                                    Err(e) => Err(e),
-                                }
-                            }
-                            Err(e) => Err(e),
-                        };
+                        let res = fut.await;
                         finish(&u, res);
                     });
-                    rx
                 }
                 Err(e) => {
-                    (log)(&format!("[库存] {host}{path} 上游请求构造失败({e})"));
+                    // 预检失败：摘掉在途登记（不留死等），报拉取放弃。
+                    finish(&url, Err(e.clone()));
+                    (log)(&format!("[库存] {host}{path} 拉取放弃({e})"));
                     return Err(plain_502());
                 }
             }
+            rx
         }
     };
     let res = match wait(rx).await {
@@ -407,6 +382,63 @@ pub(in crate::server::mitm) async fn serve_content(
             Err(plain_502())
         }
     }
+}
+
+/// 内容五域直答：独立拉取复用 get_direct 全套（通道/重试/记账）；剥条件头要全量 200 入库。
+pub(in crate::server::mitm) async fn serve_content(
+    log: &LogFn,
+    req: &hyper::Request<Incoming>,
+    host: &str,
+    path: &str,
+) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
+    serve_via(log, host, path, |u, lg| {
+        match crate::server::upstream::upstream_request(req, host) {
+            Err(e) => Err(format!("上游请求构造失败({e})")),
+            Ok(mut out) => {
+                out.headers_mut().remove("if-none-match");
+                out.headers_mut().remove("if-modified-since");
+                let h = host.to_string();
+                Ok(async move {
+                    match super::super::switchboard::get_direct(
+                        &lg,
+                        &out,
+                        &h,
+                        &UpstreamInfo::default(),
+                        &None::<Bytes>,
+                    )
+                    .await
+                    {
+                        Ok(resp) => {
+                            let (parts, body) = resp.into_parts();
+                            match super::fetch::collect_stall_bounded(
+                                body,
+                                std::time::Duration::from_secs(30),
+                            )
+                            .await
+                            {
+                                Ok(bytes) => {
+                                    let hdrs =
+                                        super::super::snapshot_headers(&parts.headers, &[]);
+                                    let st = parts.status.as_u16();
+                                    if let Err(e) = put(&u, &h, st, &hdrs, &bytes) {
+                                        (lg)(&format!("[库存] {u} 入库失败({e})"));
+                                    }
+                                    Ok(Cached {
+                                        status: st,
+                                        hdrs,
+                                        body: bytes,
+                                    })
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                })
+            }
+        }
+    })
+    .await
 }
 
 // ---------- 续期（管调）：带凭证问一句，304 续期 / 200 覆盖 / 回退整包重拉 ----------
@@ -721,146 +753,87 @@ pub(crate) fn remove(url: &str, host: &str) {
 
 /// keep 夹层定时清扫（管的定时清扫调）：mtime 超 7 天的清掉（沿用现状判据）。
 pub(in crate::server::mitm) fn sweep_keep() {
-    let Ok(rd) = std::fs::read_dir(dir_for("github.com")) else {
-        return;
-    };
-    let now = SystemTime::now();
-    const KEEP_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
-    for e in rd.flatten() {
-        let expired = e
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| now.duration_since(t).ok())
-            .map(|d| d.as_millis() as u64 > KEEP_MAX_AGE_MS)
-            .unwrap_or(false);
-        if expired {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
+    sweep_dir_by_age(&dir_for("github.com"), 7 * 24 * 60 * 60 * 1000);
 }
 
 // ---------- 资产行叫存：在途合并 + 独立任务分片拉取入库 ----------
 
 /// 资产行（githubassets）叫存：未命中登记在途（同 URL 并发等一份），独立任务走
-/// 分片拉取器整包拉取入库——任务与浏览器解耦，跳转掐断不伤入库（下个访问者秒回）。
-/// Ok = (组装好的响应, "store")；Err = 最终 502（拉取放弃）。
+/// 分片拉取器整包拉取入库（下个访问者秒回）；防盗链域带 Referer。
 pub(in crate::server::mitm) async fn serve_assets(
     log: &LogFn,
     req: &hyper::Request<Incoming>,
     host: &str,
     path: &str,
 ) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
-    let url = format!("https://{host}{path}");
-    let referer = req
-        .headers()
-        .get("referer")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let rx = match begin(&url) {
-        Begin::Joined(rx) => rx,
-        Begin::Started(rx) => {
-            let (u, h, r, lg) = (url.clone(), host.to_string(), referer.clone(), log.clone());
-            tokio::spawn(async move {
-                let res = match crate::pool::get_or_build(&h, &lg).await {
-                    Ok((up, _)) => match super::fetch::pull_on(up, &u, &h, r.as_deref(), &lg).await
-                    {
-                        Ok((st, hdrs, body)) => {
-                            let p = u.split("//").nth(1).unwrap_or(&u).to_string();
-                            match put(&u, &h, st, &hdrs, &body) {
-                                Ok(_) => {
-                                    if super::super::quiet::first_time("storeput", &p) {
-                                        (lg)(&format!(
-                                            "[库存] {p} 后台拉取入库 ({}B)",
-                                            body.len()
-                                        ));
-                                    }
+    serve_via(log, host, path, |u, lg| {
+        let referer = req
+            .headers()
+            .get("referer")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let h = host.to_string();
+        Ok(async move {
+            match crate::pool::get_or_build(&h, &lg).await {
+                Ok((up, _)) => match super::fetch::pull_on(up, &u, &h, referer.as_deref(), &lg).await
+                {
+                    Ok((st, hdrs, body)) => {
+                        let p = u.split("//").nth(1).unwrap_or(&u).to_string();
+                        match put(&u, &h, st, &hdrs, &body) {
+                            Ok(_) => {
+                                if super::super::quiet::first_time("storeput", &p) {
+                                    (lg)(&format!("[库存] {p} 后台拉取入库 ({}B)", body.len()));
                                 }
-                                Err(e) => (lg)(&format!("[库存] {p} 入库失败({e})")),
                             }
-                            Ok(Cached {
-                                status: st,
-                                hdrs,
-                                body,
-                            })
+                            Err(e) => (lg)(&format!("[库存] {p} 入库失败({e})")),
                         }
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(format!("要通道失败: {e}")),
-                };
-                finish(&u, res);
-            });
-            rx
-        }
-    };
-    let res = match wait(rx).await {
-        Some(res) => res,
-        None => Err("拉取任务消失".to_string()),
-    };
-    match res {
-        Ok(c) => Ok((
-            response_from_strings(c.status, &c.hdrs, c.body, None),
-            "store",
-        )),
-        Err(e) => {
-            (log)(&format!("[库存] {host}{path} 拉取放弃({e})"));
-            Err(plain_502())
-        }
-    }
+                        Ok(Cached {
+                            status: st,
+                            hdrs,
+                            body,
+                        })
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(format!("要通道失败: {e}")),
+            }
+        })
+    })
+    .await
 }
 
 // ---------- 整包直答（viewscreen）：存函数自己取通道、自己拉、超时自己管 ----------
 
-/// viewscreen 直答：begin 在途合并；未命中派独立任务——**从通道池取通道（get_or_build），
-/// 自己发一个不带 Range 的整包 GET（30s 停滞界自管，不蹭 get_direct 的预算与记账）**，
-/// 拉完入库。任务与浏览器解耦：浏览器断开无所谓，总会自己拉完。
+/// viewscreen 直答：**从通道池取通道（get_or_build），自己发一个不带 Range 的整包 GET
+/// （30s 停滞界自管，不蹭 get_direct 的预算与记账）**，拉完入库。
 pub(in crate::server::mitm) async fn serve_whole(
     log: &LogFn,
     _req: &hyper::Request<Incoming>,
     host: &str,
     path: &str,
 ) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
-    let url = format!("https://{host}{path}");
-    let rx = match begin(&url) {
-        Begin::Joined(rx) => rx,
-        Begin::Started(rx) => {
-            let (u, h, lg) = (url.clone(), host.to_string(), log.clone());
-            tokio::spawn(async move {
-                let res = match crate::pool::get_or_build(&h, &lg).await {
-                    Ok((up, _)) => match super::fetch::pull_whole_plain(up, &u, &h, &lg, &[]).await {
-                        Ok((st, hdrs, body)) => {
-                            if let Err(e) = put(&u, &h, st, &hdrs, &body) {
-                                (lg)(&format!("[库存] {u} 入库失败({e})"));
-                            }
-                            Ok(Cached {
-                                status: st,
-                                hdrs,
-                                body,
-                            })
+    serve_via(log, host, path, |u, lg| {
+        let h = host.to_string();
+        Ok(async move {
+            match crate::pool::get_or_build(&h, &lg).await {
+                Ok((up, _)) => match super::fetch::pull_whole_plain(up, &u, &h, &lg, &[]).await {
+                    Ok((st, hdrs, body)) => {
+                        if let Err(e) = put(&u, &h, st, &hdrs, &body) {
+                            (lg)(&format!("[库存] {u} 入库失败({e})"));
                         }
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(format!("要通道失败: {e}")),
-                };
-                finish(&u, res);
-            });
-            rx
-        }
-    };
-    let res = match wait(rx).await {
-        Some(res) => res,
-        None => Err("拉取任务消失".to_string()),
-    };
-    match res {
-        Ok(c) => Ok((
-            response_from_strings(c.status, &c.hdrs, c.body, None),
-            "store",
-        )),
-        Err(e) => {
-            (log)(&format!("[库存] {host}{path} 拉取放弃({e})"));
-            Err(plain_502())
-        }
-    }
+                        Ok(Cached {
+                            status: st,
+                            hdrs,
+                            body,
+                        })
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(format!("要通道失败: {e}")),
+            }
+        })
+    })
+    .await
 }
 
 // ---------- 在途合并：同 URL 并发等一份 ----------

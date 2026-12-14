@@ -119,7 +119,3 @@ pub(in crate::server::mitm) async fn get(
     }
     None
 }
-
-#[cfg(test)]
-#[path = "../../../tests/server/mitm/cache/take.rs"]
-mod take_tests;

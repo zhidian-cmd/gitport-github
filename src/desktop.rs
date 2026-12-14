@@ -679,6 +679,16 @@ fn show_or_open(
     }
 }
 
+/// 收窗进托盘：存矩形、释放 WebView2；Destroyed 由 tray_hidden 拦截不自愈。
+fn hide_to_tray(slot: &Mutex<WinSlot>, tray_hidden: &AtomicBool) {
+    save_window_rect(slot);
+    tray_hidden.store(true, Ordering::SeqCst);
+    let mut g = slot.lock().unwrap();
+    g.wv = None;
+    g.win = None;
+    WIN_ALIVE.store(false, Ordering::SeqCst);
+}
+
 pub struct DesktopArgs {
     pub url: String,
     pub log: LogFn,
@@ -757,14 +767,8 @@ pub fn run(args: DesktopArgs) -> ! {
                 }
             }
             Event::UserEvent(AppEvent::HideWindow) => {
-                // 与"关窗到托盘"同一套：存矩形、释放 WebView2，Destroyed 由 tray_hidden 拦截不自愈。
-                save_window_rect(&slot);
-                tray_hidden.store(true, Ordering::SeqCst);
-                let mut g = slot.lock().unwrap();
-                g.wv = None;
-                g.win = None;
-                WIN_ALIVE.store(false, Ordering::SeqCst);
-                drop(g);
+                // 与"关窗到托盘"同一套。
+                hide_to_tray(&slot, &tray_hidden);
             }
             Event::UserEvent(AppEvent::RequestQuit) => do_quit(control_flow),
             Event::LoopDestroyed => {
@@ -780,13 +784,7 @@ pub fn run(args: DesktopArgs) -> ! {
             } => {
                 if settings::close_to_tray() {
                     // 托盘化彻底释放 WebView2，Destroyed 由 tray_hidden 拦截不自愈。
-                    save_window_rect(&slot);
-                    tray_hidden.store(true, Ordering::SeqCst);
-                    let mut g = slot.lock().unwrap();
-                    g.wv = None;
-                    g.win = None;
-                    WIN_ALIVE.store(false, Ordering::SeqCst);
-                    drop(g);
+                    hide_to_tray(&slot, &tray_hidden);
                 } else {
                     do_quit(control_flow);
                 }

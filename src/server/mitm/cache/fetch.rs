@@ -69,37 +69,29 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     conds: &[(String, String)],
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
     let path = path_of_url(url);
-    let mut n = 0;
-    loop {
-        let req = whole_request(url, conds)?;
-        // 外层超时当场报错；内层 Err 才是 h2 发送错误（含拒流，重试）。
-        let sent = tokio::time::timeout(
-            std::time::Duration::from_secs(HEAD_STALL_SECS),
-            upstream::h2_send(&up, &req, &None::<Bytes>),
-        )
-        .await
-        .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))?;
-        let resp = match sent {
-            Ok(r) => r,
-            Err(e) => {
-                if e.contains("refused stream") && n < 3 {
-                    n += 1;
-                    (log)(&format!(
-                        "[库存] {host}{path} 上游拒流, 等 500ms 原通道重试({n}/3)"
-                    ));
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    continue;
-                }
-                return Err(e);
-            }
-        };
-        let (parts, body) = resp.into_parts();
-        let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
+    // 外层超时当场报错；内层 Err 才是 h2 发送错误（含拒流，重试）。
+    let resp = retry_on_refused(
+        || async {
+            let req = whole_request(url, conds)?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(HEAD_STALL_SECS),
+                upstream::h2_send(&up, &req, &None::<Bytes>),
+            )
             .await
-            .map_err(|e| format!("收体失败({e})"))?;
-        let hdrs: Vec<Vec<String>> = super::super::snapshot_headers(&parts.headers, &[]);
-        return Ok((parts.status.as_u16(), hdrs, collected));
-    }
+            .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))?
+        },
+        "库存",
+        host,
+        path,
+        log,
+    )
+    .await?;
+    let (parts, body) = resp.into_parts();
+    let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
+        .await
+        .map_err(|e| format!("收体失败({e})"))?;
+    let hdrs: Vec<Vec<String>> = super::super::snapshot_headers(&parts.headers, &[]);
+    Ok((parts.status.as_u16(), hdrs, collected))
 }
 
 /// 整包请求构造：不带 Range、固定协商 gzip（GitHub 对 br 只回明文，gzip 是它实际能给的最优档）；
@@ -133,9 +125,36 @@ fn path_of_url(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
 }
 
-/// H2 整单拉取 + 拒流重试：上游拒流(并发顶格/边缘减载)时通道压着在途流在排空，
-/// 等 500ms 即有空位——原通道复用整单重试至多 3 次，不拆通道（拆了连带断开整条
-/// 连接的全部在途流）。
+/// 拒流重试壳：上游拒流(并发顶格/边缘减载)时通道压着在途流在排空，
+/// 等 500ms 即有空位——原通道复用重试至多 3 次，不拆通道（拆了连带断开整条
+/// 连接的全部在途流）。op 每轮重新发请求；tag 进日志（[分片]/[库存]）。
+async fn retry_on_refused<T, F, Fut>(
+    mut op: F,
+    tag: &str,
+    host: &str,
+    path: &str,
+    log: &LogFn,
+) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut n = 0;
+    loop {
+        match op().await {
+            Err(e) if e.contains("refused stream") && n < 3 => {
+                n += 1;
+                (log)(&format!(
+                    "[{tag}] {host}{path} 上游拒流, 等 500ms 原通道重试({n}/3)"
+                ));
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// H2 整单拉取 + 拒流重试（重试协议见 retry_on_refused）。
 async fn fetch_retried(
     up: &crate::pool::ledger::H2Upstream,
     host: &str,
@@ -144,22 +163,14 @@ async fn fetch_retried(
     conds: &[(String, String)],
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let mut fetched = fetch_bytes(up, log, url, referer, conds).await;
-    let path = path_of_url(url);
-    let mut n = 0;
-    loop {
-        let refused = matches!(&fetched, Err(e) if e.contains("refused stream"));
-        if !refused || n == 3 {
-            break;
-        }
-        n += 1;
-        (log)(&format!(
-            "[分片] {host}{path} 上游拒流, 等 500ms 原通道重试({n}/3)"
-        ));
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        fetched = fetch_bytes(up, log, url, referer, conds).await;
-    }
-    fetched
+    retry_on_refused(
+        || fetch_bytes(up, log, url, referer, conds),
+        "分片",
+        host,
+        &path_of_url(url),
+        log,
+    )
+    .await
 }
 
 /// 拉取全程：初片探大小 → 按需开段 → 合并，返回 (状态, 头快照, 体)。

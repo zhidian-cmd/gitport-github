@@ -584,6 +584,12 @@ where
     Ok(T::deserialize(raw).unwrap_or_default())
 }
 
+/// 镜像地址清洗+校验（与界面同校验一处）：trim、去尾斜杠；须 https:// 开头且无空格。
+fn sanitize_mirror_url(raw: &str) -> Option<String> {
+    let u = raw.trim().trim_end_matches('/');
+    (u.starts_with("https://") && !u.contains(' ')).then(|| u.to_string())
+}
+
 /// 镜像注册表容错：数组元素字符串/对象都认，整段写坏只丢该段。
 fn lenient_mirrors<'de, D>(d: D) -> Result<Vec<WorkerMirror>, D::Error>
 where
@@ -609,12 +615,9 @@ where
                 One::Full(m) => m,
             };
             // 与界面同校验：只收 https、无空格，去尾斜杠。
-            let url = m.url.trim().trim_end_matches('/');
-            if !url.starts_with("https://") || url.contains(' ') {
-                return None;
-            }
+            let url = sanitize_mirror_url(&m.url)?;
             Some(WorkerMirror {
-                url: url.to_string(),
+                url,
                 on: m.on,
                 template: m.template,
                 invalid: m.invalid,
@@ -1436,13 +1439,13 @@ pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<String>, String
         let mut guard = state();
         let old_snapshot = guard.worker_mirrors.clone();
         for w in list {
-            let u = w.url.trim().trim_end_matches('/').to_string();
+            let u = w.url.trim().trim_end_matches('/');
             if u.is_empty() {
                 continue; // 未填完的空行直接忽略
             }
-            if !u.starts_with("https://") || u.contains(' ') {
+            let Some(u) = sanitize_mirror_url(u) else {
                 return Err(format!("镜像地址须以 https:// 开头且不含空格: {u}"));
-            }
+            };
             if norm.iter().any(|x| x.url == u) {
                 continue; // 去重
             }

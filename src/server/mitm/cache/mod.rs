@@ -41,37 +41,15 @@ pub(in crate::server::mitm) fn gate_open(method: &http::Method, headers: &http::
 
 // ---------- 缓存实例 ----------
 
-/// 缓存实例：持根目录。启动时建实例（进程级一个），根目录由启动处给定。
+/// 缓存根目录（.cache/）。启动时由启动处给定。
 /// 管无常驻任务——过期处理由取命中时按需唤起（见 take.rs），清扫按节流唤起（见 manage.rs）。
-pub(crate) struct Cache {
-    root: std::path::PathBuf,
-}
+static CACHE_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-impl Cache {
-    fn new(root: std::path::PathBuf) -> Self {
-        Self { root }
-    }
-
-    /// 缓存根目录（.cache/）。
-    pub(in crate::server::mitm) fn root(&self) -> &std::path::Path {
-        &self.root
-    }
-}
-
-static CACHE_CELL: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-
-/// 启动时建缓存实例：根目录由启动处给。不 spawn 任何任务——
+/// 启动时装根目录。不 spawn 任何任务——
 /// 过期处理与清扫都在请求路径上按需唤起，启动期零异步依赖。
 pub(crate) fn init(root: std::path::PathBuf, log: crate::util::LogFn) {
-    let _ = CACHE_CELL.set(Cache::new(root));
+    let _ = CACHE_ROOT.set(root);
     log("[缓存] 实例就绪");
-}
-
-/// 缓存实例；必须先 init。取/存的运行时路径都经它。
-pub(crate) fn cache() -> &'static Cache {
-    CACHE_CELL
-        .get()
-        .expect("缓存实例未初始化(启动时应调 cache::init)")
 }
 
 /// 测试用目录覆盖，生产构建不存在。
@@ -89,7 +67,10 @@ pub(in crate::server::mitm) fn page_cache_dir() -> std::path::PathBuf {
     {
         return d;
     }
-    cache().root().to_path_buf()
+    CACHE_ROOT
+        .get()
+        .expect("缓存根目录未初始化(启动时应调 cache::init)")
+        .clone()
 }
 
 #[cfg(test)]

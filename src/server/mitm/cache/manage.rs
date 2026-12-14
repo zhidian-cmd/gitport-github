@@ -39,12 +39,6 @@ pub(in crate::server::mitm) fn sweep_if_due(log: &LogFn) {
     tokio::task::spawn_blocking(move || sweep_all(&log2));
 }
 
-/// 接口二：资产夹层超量淘汰（存入库超量时唤起）——按时间戳从最旧删到留 1/8 余量。
-/// 同步执行：只在跨阈值那一刻发生一次，频率低、无并发竞态。
-pub(in crate::server::mitm) fn evict_shelf(dir: &std::path::Path, cap: u64) {
-    store::evict_if_over(dir, cap);
-}
-
 /// 清扫一轮（节流唤起）：图库残留兜底（时间戳超 24h+7 天）+ keep 超 7 天删。
 /// 资产夹层不在这里扫——超量淘汰已由存入库时事件驱动唤起（接口二）。
 fn sweep_all(log: &LogFn) {
