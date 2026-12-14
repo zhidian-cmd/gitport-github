@@ -14,25 +14,23 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use std::time::SystemTime;
 
-/// 库存总量上限（所有资产加起来）；越界后清到留 1/8 余量，免得每写一条就触发一次清点。
-const STORE_CAP_BYTES: u64 = 8 * 1024 * 1024;
+/// 资产夹层总量上限（各自独立记账淘汰，互不挤占）：githubassets 8MB，viewscreen 2MB。
+const GITHUB_ASSETS_CAP_BYTES: u64 = 8 * 1024 * 1024;
+const VIEWSCREEN_CAP_BYTES: u64 = 2 * 1024 * 1024;
 
 #[cfg(test)]
 pub(crate) static STORE_CAP_OVERRIDE: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(not(test))]
-fn cap() -> u64 {
-    STORE_CAP_BYTES
-}
-
-#[cfg(test)]
-fn cap() -> u64 {
-    let o = STORE_CAP_OVERRIDE.load(Ordering::Relaxed);
-    if o != 0 {
-        o
-    } else {
-        STORE_CAP_BYTES
+/// 测试覆盖单值；生产用各自默认。
+fn cap(default: u64) -> u64 {
+    #[cfg(test)]
+    {
+        let o = STORE_CAP_OVERRIDE.load(Ordering::Relaxed);
+        if o != 0 {
+            return o;
+        }
     }
+    default
 }
 
 /// 缓存条目：状态码恒 200 才入库；hdrs 为响应头快照（Set-Cookie 已由调用侧剔除）。
@@ -47,7 +45,7 @@ pub struct Cached {
 #[cfg(test)]
 pub(crate) static STORE_DIR_OVERRIDE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// 分文件夹：资产（githubassets/viewscreen 的 js/css/font）一个夹层，
+/// 分文件夹：githubassets 与 viewscreen 各一个资产夹层（独立总量账互不挤占），
 /// 图片/头像等一个夹层，首页用 keep（沿用现状目录名）。
 fn dir_for(host: &str) -> std::path::PathBuf {
     #[cfg(test)]
@@ -59,7 +57,8 @@ fn dir_for(host: &str) -> std::path::PathBuf {
         return d;
     }
     let shelf = match host {
-        "github.githubassets.com" | "viewscreen.githubusercontent.com" => "assets",
+        "github.githubassets.com" => "assets",
+        "viewscreen.githubusercontent.com" => "viewscreen",
         "github.com" => "keep",
         _ => "images",
     };
@@ -168,8 +167,7 @@ fn set_total(dir: &std::path::Path, n: u64) {
 }
 
 /// 越界清点淘汰：按 mtime 从旧到新删，删到留出 1/8 余量为止；台账重算。
-fn evict_if_over(dir: &std::path::Path) {
-    let cap = cap();
+fn evict_if_over(dir: &std::path::Path, cap: u64) {
     let mut total = total_of(dir);
     if total <= cap {
         return;
@@ -291,9 +289,10 @@ pub(crate) fn put(
     Ok(())
 }
 
-/// 资产夹层超量淘汰（管的定时清扫调）：越界按 mtime 从旧到新删。
+/// 资产夹层超量淘汰（管的定时清扫调）：各夹层独立记账，越界按 mtime 从旧到新删。
 pub(in crate::server::mitm) fn sweep_assets() {
-    evict_if_over(&dir_for("github.githubassets.com"));
+    evict_if_over(&dir_for("github.githubassets.com"), cap(GITHUB_ASSETS_CAP_BYTES));
+    evict_if_over(&dir_for("viewscreen.githubusercontent.com"), cap(VIEWSCREEN_CAP_BYTES));
 }
 
 /// 图片夹层定时清扫（管的定时清扫调）：超"保鲜期 + 7 天宽限"的条目删。
