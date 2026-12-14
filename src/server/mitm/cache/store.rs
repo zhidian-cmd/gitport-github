@@ -427,82 +427,139 @@ pub(in crate::server::mitm) async fn serve_content(
     }
 }
 
-// ---------- 后台重拉（管调）：同 URL 在途合并去重 ----------
+// ---------- 续期（管调）：带凭证问一句，304 续期 / 200 覆盖 / 回退整包重拉 ----------
 
-/// 后台重拉：登记在途（重复触发落空），独立任务拉整包入库，与浏览器连接无关。
-/// 拉法跟行走：资产走分片拉取器整包，内容域走 get_direct 整包。
-pub(crate) fn refresh_bg(url: &str, host: &str, log: &LogFn) {
+/// 从头快照挑一个头的值（续期凭证提取用）。
+pub(crate) fn header_of(hdrs: &[Vec<String>], name: &str) -> Option<String> {
+    hdrs.iter()
+        .find(|p| p[0].eq_ignore_ascii_case(name))
+        .map(|p| p[1].clone())
+}
+
+/// 续期问询结果分类（纯函数供钉子）：304 续期（内容没变，只续保鲜期）、
+/// 200 覆盖（内容变了）、其余（404/403 等）回退整包重拉。
+pub(crate) enum ProbeAction {
+    Revalidate,
+    Replace,
+    Fallback,
+}
+
+pub(crate) fn classify_probe(status: u16) -> ProbeAction {
+    match status {
+        304 => ProbeAction::Revalidate,
+        200 => ProbeAction::Replace,
+        _ => ProbeAction::Fallback,
+    }
+}
+
+/// 续期凭证 → 条件请求头；没凭证就是空表（那次问询自然就是整包重拉）。
+fn revalidate_conds(
+    etag: &Option<String>,
+    last_modified: &Option<String>,
+) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    if let Some(t) = etag {
+        v.push(("if-none-match".to_string(), t.clone()));
+    }
+    if let Some(m) = last_modified {
+        v.push(("if-modified-since".to_string(), m.clone()));
+    }
+    v
+}
+
+/// 304 续期：条目内容与头不动，只把出生戳更新到现在（保鲜期重新起算）。
+/// 条目重写一次小文件（头段换个时间戳），记账同步修正。
+fn touch_revalidate(url: &str, host: &str, log: &LogFn) {
+    let dir = dir_for(host);
+    let path = dir.join(crate::util::stable_hash16(url));
+    let Ok(raw) = std::fs::read(&path) else {
+        (log)("[缓存] 续期时条目已不在, 跳过");
+        return;
+    };
+    let Ok(e) = entry::decode(&raw, url) else {
+        return;
+    };
+    let mut hdrs: Vec<Vec<String>> = e
+        .headers
+        .iter()
+        .map(|(k, v)| {
+            vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()]
+        })
+        .collect();
+    hdrs.retain(|p| !p[0].eq_ignore_ascii_case(STORED_AT));
+    hdrs.push(vec![STORED_AT.to_string(), crate::util::now_ms().to_string()]);
+    let pre = total_of(&dir);
+    let existed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let buf = entry::encode(url, &hdrs, &e.body);
+    if fsx::write_atomic(&path, &buf).is_ok() {
+        set_total(&dir, pre.saturating_sub(existed) + buf.len() as u64);
+    }
+}
+
+/// 回退：无条件 GET 整包重拉，200 才落盘覆盖（非 200 条目不动，旧版继续顶上）。
+async fn fallback_pull(u: &str, h: &str, lg: &LogFn) -> Result<Cached, String> {
+    let (up, _) = crate::pool::get_or_build(h, lg).await?;
+    let (st, hdrs, body) = super::fetch::pull_whole_plain(up, u, h, lg, &[]).await?;
+    if st != 200 {
+        return Err(format!("非 200({st})"));
+    }
+    if let Err(e) = put(u, h, 200, &hdrs, &body) {
+        (lg)(&format!("[库存] {u} 重拉入库失败({e})"));
+    }
+    Ok(Cached {
+        status: 200,
+        hdrs,
+        body,
+    })
+}
+
+/// 过期续期（管调）：登记在途（重复触发落空），独立任务带凭证问一句——
+/// 304 只续保鲜期、200 新内容覆盖、没凭证或问不出结果回退整包重拉。
+/// 任务与浏览器解耦：先顶上的旧版不受影响，这里无感后台执行。
+pub(crate) fn revalidate(
+    url: &str,
+    host: &str,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    log: &LogFn,
+) {
     if let Begin::Joined(_) = begin(url) {
         return; // 同 URL 已有任务在拉，落空
     }
     let (u, h, lg) = (url.to_string(), host.to_string(), log.clone());
     tokio::spawn(async move {
-        let res = if h == "github.githubassets.com" {
-            super::fetch::fetch_whole(&u, &h, &lg).await
-        } else {
-            fetch_whole_direct(&u, &h, &lg).await
-        };
-        let res = match res {
-            Ok((st, hdrs, body)) => {
-                let ok = st == 200;
-                if ok {
-                    if let Err(e) = put(&u, &h, st, &hdrs, &body) {
-                        (lg)(&format!("[库存] {u} 重拉入库失败({e})"));
+        let conds = revalidate_conds(&etag, &last_modified);
+        let res = match crate::pool::get_or_build(&h, &lg).await {
+            Ok((up, _)) => match super::fetch::pull_whole_plain(up, &u, &h, &lg, &conds).await {
+                Ok((st, _hdrs, _body)) => match classify_probe(st) {
+                    ProbeAction::Revalidate => {
+                        touch_revalidate(&u, &h, &lg);
+                        (lg)(&format!("[库存] {u} 续期成功(304), 保鲜期重新起算"));
+                        Ok(Cached {
+                            status: 304,
+                            hdrs: Vec::new(),
+                            body: Bytes::new(),
+                        })
                     }
+                    ProbeAction::Replace => {
+                        (lg)(&format!("[库存] {u} 续期发现已更新(200), 覆盖入库"));
+                        fallback_pull(&u, &h, &lg).await
+                    }
+                    ProbeAction::Fallback => {
+                        (lg)(&format!("[库存] {u} 续期问询回 {st}, 回退整包重拉"));
+                        fallback_pull(&u, &h, &lg).await
+                    }
+                },
+                Err(e) => {
+                    (lg)(&format!("[库存] {u} 续期问询失败({e}), 回退整包重拉"));
+                    fallback_pull(&u, &h, &lg).await
                 }
-                (lg)(&format!(
-                    "[库存] {u} 过期重拉{} ({}B)",
-                    if ok { "入库" } else { "失败(非 200)" },
-                    body.len()
-                ));
-                if ok {
-                    Ok(Cached {
-                        status: st,
-                        hdrs,
-                        body,
-                    })
-                } else {
-                    Err(format!("非 200({st})"))
-                }
-            }
-            Err(e) => Err(e),
+            },
+            Err(e) => Err(format!("要通道失败: {e}")),
         };
         finish(&u, res);
     });
 }
-
-/// 内容域整包直拉（后台重拉用）：get_direct 全套（通道/重试/记账），固定协商 gzip
-/// （GitHub 对 br 只回明文，gzip 是它实际能给的最优档）。
-async fn fetch_whole_direct(
-    url: &str,
-    host: &str,
-    log: &LogFn,
-) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let out = hyper::Request::builder()
-        .uri(url)
-        .header("accept", "*/*")
-        .header("user-agent", crate::server::upstream::BROWSER_UA)
-        .header("accept-encoding", "gzip")
-        .body(crate::server::upstream::empty_body())
-        .map_err(|e| format!("重拉请求构造失败({e})"))?;
-    let resp = super::super::switchboard::get_direct(
-        log,
-        &out,
-        host,
-        &UpstreamInfo::default(),
-        &None::<Bytes>,
-    )
-    .await?;
-    let (parts, body) = resp.into_parts();
-    let bytes =
-        super::fetch::collect_stall_bounded(body, std::time::Duration::from_secs(30)).await?;
-    Ok((
-        parts.status.as_u16(),
-        super::super::snapshot_headers(&parts.headers, &[]),
-        bytes,
-    ))
-}
-
 // ---------- 响应构造与首页随请求入库 ----------
 
 /// 由 (状态, 字符串头对, 体) 重建响应：坏头对跳过。tag=Some 时打 x-gitport-cache 标。
@@ -811,7 +868,7 @@ pub(in crate::server::mitm) async fn serve_whole(
             let (u, h, lg) = (url.clone(), host.to_string(), log.clone());
             tokio::spawn(async move {
                 let res = match crate::pool::get_or_build(&h, &lg).await {
-                    Ok((up, _)) => match super::fetch::pull_whole_plain(up, &u, &h, &lg).await {
+                    Ok((up, _)) => match super::fetch::pull_whole_plain(up, &u, &h, &lg, &[]).await {
                         Ok((st, hdrs, body)) => {
                             if let Err(e) = put(&u, &h, st, &hdrs, &body) {
                                 (lg)(&format!("[库存] {u} 入库失败({e})"));

@@ -199,3 +199,82 @@ fn take_serves_stale_entry_without_judging_ttl() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------- 续期钉子 ----------
+
+fn log_sink() -> LogFn {
+    std::sync::Arc::new(|_: &str| {})
+}
+
+/// 分类钉子：304 走续期、200 走覆盖、其余（404/403/500）回退整包重拉。
+#[test]
+fn probe_classification() {
+    use super::classify_probe;
+    use super::ProbeAction::*;
+    assert!(matches!(classify_probe(304), Revalidate), "304 必须走续期");
+    assert!(matches!(classify_probe(200), Replace), "200 必须走覆盖");
+    assert!(matches!(classify_probe(404), Fallback));
+    assert!(matches!(classify_probe(403), Fallback));
+    assert!(matches!(classify_probe(500), Fallback));
+}
+
+/// 凭证 → 条件头钉子：有 etag/last-modified 就带对应条件头；没凭证空表（那次问询即整包重拉）。
+#[test]
+fn revalidate_conds_builds() {
+    let empty = super::revalidate_conds(&None, &None);
+    assert!(empty.is_empty(), "没凭证必须回退整包重拉（空条件头）");
+    let both = super::revalidate_conds(
+        &Some("\"a1\"".to_string()),
+        &Some("Wed, 01 Jan 2026 00:00:00 GMT".to_string()),
+    );
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0], ("if-none-match".to_string(), "\"a1\"".to_string()));
+    assert_eq!(both[1].0, "if-modified-since");
+}
+
+/// 凭证提取钉子：头名大小写不敏感（条目头快照保留上游原始大小写）。
+#[test]
+fn header_of_case_insensitive() {
+    let hdrs = vec![vec!["ETag".to_string(), "\"x\"".to_string()]];
+    assert_eq!(super::header_of(&hdrs, "etag").as_deref(), Some("\"x\""));
+}
+
+/// 续期磁盘行为：只把出生戳更新到现在（保鲜期重新起算），内容与响应头（含凭证）原样保留。
+#[test]
+fn touch_revalidate_refreshes_stored_at_only() {
+    let (dir, _g) = own_dir("reval");
+    let url = "https://avatars.githubusercontent.com/u/7?s=40&v=4";
+    let old = crate::util::now_ms() as i64 - 25 * 3600 * 1000; // 25h 前：头像保鲜期 24h，早已过期
+    let hdrs = vec![
+        vec!["content-type".to_string(), "image/png".to_string()],
+        vec!["etag".to_string(), "\"v7\"".to_string()],
+        vec![STORED_AT.to_string(), old.to_string()],
+    ];
+    let path = dir.join(crate::util::stable_hash16(url));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&path, entry::encode(url, &hdrs, b"png-bytes")).unwrap();
+    super::touch_revalidate(url, "avatars.githubusercontent.com", &log_sink());
+
+    let raw = std::fs::read(&path).unwrap();
+    let e = entry::decode(&raw, url).unwrap();
+    assert_eq!(&e.body[..], b"png-bytes", "内容不许动");
+    let mut etag_seen = false;
+    let mut new_at = 0u64;
+    for (k, v) in e.headers {
+        match k.as_str() {
+            "etag" => {
+                assert_eq!(v.to_str().unwrap(), "\"v7\"", "凭证头必须原样保留（下次续期还要用）");
+                etag_seen = true;
+            }
+            s if s == STORED_AT => new_at = v.to_str().unwrap().parse().unwrap(),
+            _ => {}
+        }
+    }
+    assert!(etag_seen, "etag 必须还在");
+    let now = crate::util::now_ms();
+    assert!(
+        (now as i64 - new_at as i64).abs() < 5000,
+        "出生戳应更新到现在（保鲜期重新起算）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

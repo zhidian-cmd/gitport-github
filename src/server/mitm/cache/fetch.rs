@@ -67,19 +67,21 @@ pub(in crate::server::mitm) async fn fetch_whole(
     fetch_retried(&up, host, url, None, &[], log).await
 }
 
-/// 整包直答拉取（viewscreen 存用）：不带 Range 的普通 GET——该域接受 Range 但分段
-/// 不可靠，经你定调整包拉。停滞界（头 30s / 体 30s）在本函数自管：取了通道想怎么用
-/// 怎么用，超时是外部调用方的事，与通道池和 get_direct 无关。
+/// 整包直答拉取（viewscreen 存用 / 图库续期问询共用）：不带 Range 的普通 GET。
+/// conds = 条件请求头（续期带 If-None-Match/If-Modified-Since；空表 = 无条件整包重拉）。
+/// 该域接受 Range 但分段不可靠，经你定调整包拉。停滞界（头 30s / 体 30s）在本函数自管：
+/// 取了通道想怎么用怎么用，超时是外部调用方的事，与通道池和 get_direct 无关。
 pub(in crate::server::mitm) async fn pull_whole_plain(
     up: crate::pool::ledger::H2Upstream,
     url: &str,
     host: &str,
     log: &LogFn,
+    conds: &[(String, String)],
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
     let path = path_of_url(url);
     let mut n = 0;
     loop {
-        let req = whole_request(url)?;
+        let req = whole_request(url, conds)?;
         // 外层超时当场报错；内层 Err 才是 h2 发送错误（含拒流，重试）。
         let sent = tokio::time::timeout(
             std::time::Duration::from_secs(HEAD_STALL_SECS),
@@ -110,14 +112,30 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     }
 }
 
-/// 整包请求构造：不带 Range、固定协商 gzip（GitHub 对 br 只回明文，gzip 是它实际能给的最优档）。
-fn whole_request(url: &str) -> Result<hyper::Request<BoxBody>, String> {
-    hyper::Request::builder()
+/// 整包请求构造：不带 Range、固定协商 gzip（GitHub 对 br 只回明文，gzip 是它实际能给的最优档）；
+/// conds = 条件请求头（续期问询用；只认这两个固定头名）。
+fn whole_request(
+    url: &str,
+    conds: &[(String, String)],
+) -> Result<hyper::Request<BoxBody>, String> {
+    let mut b = hyper::Request::builder()
         .uri(url)
         .header("accept", "*/*")
         .header("user-agent", upstream::BROWSER_UA)
-        .header("accept-encoding", "gzip")
-        .body(upstream::empty_body())
+        .header("accept-encoding", "gzip");
+    for (k, v) in conds {
+        let name: &'static str = if k == "if-modified-since" {
+            "if-modified-since"
+        } else {
+            "if-none-match"
+        };
+        b = b.header(
+            name,
+            hyper::header::HeaderValue::from_str(v)
+                .map_err(|e| format!("条件头 {k} 构造失败: {e}"))?,
+        );
+    }
+    b.body(upstream::empty_body())
         .map_err(|e| format!("请求构造失败({e})"))
 }
 

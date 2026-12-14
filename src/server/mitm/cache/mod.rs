@@ -40,17 +40,20 @@ pub(in crate::server::mitm) fn gate_open(method: &http::Method, headers: &http::
 
 // ---------- 缓存实例与管的邮箱 ----------
 
-/// 取投给管的命中留痕；管判保鲜期决定摸新、后台重拉还是删除。
+/// 取投给管的命中留痕；管判保鲜期决定摸新还是续期。
 #[derive(Debug)]
 pub(crate) enum Mail {
-    /// 资源行命中：(完整 URL, host, 条目出生时刻毫秒)。过期由管后台重拉覆盖。
+    /// 资源行命中：(完整 URL, host, 条目出生时刻毫秒, 条目头里的续期凭证)。
+    /// 过期由管叫存续期（带凭证问一句），凭证就是条目头快照里的 etag/last-modified。
     Resource {
         url: String,
         host: String,
         stored_at_ms: u64,
+        etag: Option<String>,
+        last_modified: Option<String>,
     },
     /// 首页随请求行命中：(完整 URL, 条目出生时刻毫秒)。过期由管直接删——
-    /// 后台没有登录态，重拉回来的是未登录落地页，不能存。
+    /// 后台没有登录态，问出来的结果不对版，不能续期。
     Home { url: String, stored_at_ms: u64 },
 }
 

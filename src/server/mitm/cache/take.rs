@@ -62,10 +62,13 @@ pub(in crate::server::mitm) async fn get(
                     });
                 }
                 _ => {
+                    // 续期凭证就在条目头快照里，投邮箱时顺带挑出来给管。
                     super::cache().notify(super::Mail::Resource {
                         url,
                         host: host.to_string(),
                         stored_at_ms: at,
+                        etag: store::header_of(&cached.hdrs, "etag"),
+                        last_modified: store::header_of(&cached.hdrs, "last-modified"),
                     });
                 }
             }

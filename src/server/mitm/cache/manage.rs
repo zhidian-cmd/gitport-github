@@ -1,5 +1,6 @@
 //! 管：常驻机器人。循环等两件事——取投来的命中留痕、定时到点清扫。
-//! 过期判定收在这里：新鲜摸 mtime（最近被取），过期叫存后台重拉（同 URL 在途合并去重）。
+//! 过期判定收在这里：新鲜摸 mtime（最近被取）；过期叫存续期——带凭证问一句
+//! （304 只续保鲜期 / 200 覆盖 / 问不出结果回退整包重拉），同 URL 在途合并去重。
 
 use super::store;
 use super::Mail;
@@ -32,22 +33,25 @@ pub(in crate::server::mitm) fn start(
     });
 }
 
-/// 处理一条命中留痕。过期处理分两种：资源重拉覆盖；首页直接删（后台没有登录态，
-/// 替首页重拉回来的是未登录落地页，存下去发给登录用户就错了——随请求行不能后台拉）。
+/// 处理一条命中留痕。过期处理分两种：资源带凭证问一句续期（304 续保鲜期 / 200
+/// 覆盖 / 问不出结果回退整包重拉）；首页直接删（后台没有登录态，问出来的结果
+/// 不对版，存下去发给登录用户就错了——随请求行不能后台拉）。
 fn handle(mail: Mail, log: &LogFn) {
     match mail {
         Mail::Resource {
             url,
             host,
             stored_at_ms,
+            etag,
+            last_modified,
         } => {
             let now = crate::util::now_ms();
             if !store::is_expired(&host, stored_at_ms, now) {
                 store::touch(&url, &host); // 新鲜：摸 mtime 表示最近被取过
                 return;
             }
-            (log)(&format!("[库存] {url} 已过保鲜期, 后台重拉"));
-            store::refresh_bg(&url, &host, log);
+            (log)(&format!("[库存] {url} 已过保鲜期, 后台续期"));
+            store::revalidate(&url, &host, etag, last_modified, log);
         }
         Mail::Home { url, stored_at_ms } => {
             let now = crate::util::now_ms();
