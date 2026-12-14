@@ -1,9 +1,7 @@
-//! 分片拉取器：给一个 URL 还完整内容；h2 通道并发拉满换速度。
-//! use_h1 名单域（viewscreen：服务端 h2 单连接并发流受限，实验锁定）走 Leg::H1——
-//! 每段一条 h1 连接用完即弃不进池，其余域 Leg::H2 骑池通道。
+//! 分片拉取器：给一个 URL 还完整内容；骑池通道 h2 并发拉满换速度。
 //! 做法：128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并；重试一次仍败报错。
 //! 纯拉取：不认识缓存——不查库存、不登记在途、不落盘，组装与入库都在调用方（取/存）。
-use crate::robot::{serial_dial_skip, DialProto, DialSkip};
+//! （原为 viewscreen 配的 h1 每段直拨专路已删：viewscreen 进库存表走整包直答，不再分段。）
 use crate::server::mitm::download::cache::check_sequential;
 use crate::server::upstream::{self, BoxBody, Incoming};
 use crate::util::LogFn;
@@ -20,13 +18,8 @@ fn strand_count(remaining: u64) -> u64 {
     remaining.div_ceil(SEGMENT_BYTES)
 }
 
-/// h1 直拨名单：该域分片每段一条 h1 连接（服务端 h2 单连接并发流受限，实验锁定）。
-fn use_h1(host: &str) -> bool {
-    host == "viewscreen.githubusercontent.com"
-}
-
 /// 表外媒体拉取入口（取的资格表分支调）：从浏览器请求提取 referer 与条件头，
-/// 选腿（viewscreen 走 h1 直拨，其余骑池通道）拉整包。失败报错，组装与 502 在调用方。
+/// 骑池通道拉整包。失败报错，组装与 502 在调用方。
 pub(in crate::server::mitm) async fn pull(
     log: &LogFn,
     req: &hyper::Request<Incoming>,
@@ -48,13 +41,8 @@ pub(in crate::server::mitm) async fn pull(
                 .map(|v| (c.to_string(), v.to_string()))
         })
         .collect();
-    if use_h1(host) {
-        // h1 专路：不进池，初片与每段各拨一条自己的连接；条件请求照传（304 直回）。
-        fetch_retried(&Leg::H1 { host }, host, &url, referer.as_deref(), &conds, log).await
-    } else {
-        let (up, _fresh) = crate::pool::get_or_build(host, log).await?;
-        fetch_retried(&Leg::H2(up), host, &url, referer.as_deref(), &conds, log).await
-    }
+    let (up, _fresh) = crate::pool::get_or_build(host, log).await?;
+    fetch_retried(&up, host, &url, referer.as_deref(), &conds, log).await
 }
 
 /// 资产任务拉取（存的在途任务用）：调用方给的池通道 + 拒流重试，不带条件头
@@ -66,7 +54,7 @@ pub(in crate::server::mitm) async fn pull_on(
     referer: Option<&str>,
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    fetch_retried(&Leg::H2(up), host, url, referer, &[], log).await
+    fetch_retried(&up, host, url, referer, &[], log).await
 }
 
 /// 资产整包拉取（存的后台重拉用）：池通道 + 拒流重试，不带条件头（要全量 200 入库）。
@@ -76,7 +64,7 @@ pub(in crate::server::mitm) async fn fetch_whole(
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
     let (up, _) = crate::pool::get_or_build(host, log).await?;
-    fetch_retried(&Leg::H2(up), host, url, None, &[], log).await
+    fetch_retried(&up, host, url, None, &[], log).await
 }
 
 fn path_of_url(url: &str) -> &str {
@@ -85,83 +73,38 @@ fn path_of_url(url: &str) -> &str {
 
 /// H2 整单拉取 + 拒流重试：上游拒流(并发顶格/边缘减载)时通道压着在途流在排空，
 /// 等 500ms 即有空位——原通道复用整单重试至多 3 次，不拆通道（拆了连带断开整条
-/// 连接的全部在途流）。h1 无 h2 拒流语义，直拉。
+/// 连接的全部在途流）。
 async fn fetch_retried(
-    leg: &Leg<'_>,
+    up: &crate::pool::ledger::H2Upstream,
     host: &str,
     url: &str,
     referer: Option<&str>,
     conds: &[(String, String)],
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let mut fetched = fetch_bytes(leg, log, url, referer, conds).await;
-    if matches!(leg, Leg::H2(_)) {
-        let path = path_of_url(url);
-        let mut n = 0;
-        loop {
-            let refused = matches!(&fetched, Err(e) if e.contains("refused stream"));
-            if !refused || n == 3 {
-                break;
-            }
-            n += 1;
-            (log)(&format!(
-                "[分片] {host}{path} 上游拒流, 等 500ms 原通道重试({n}/3)"
-            ));
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            fetched = fetch_bytes(leg, log, url, referer, conds).await;
+    let mut fetched = fetch_bytes(up, log, url, referer, conds).await;
+    let path = path_of_url(url);
+    let mut n = 0;
+    loop {
+        let refused = matches!(&fetched, Err(e) if e.contains("refused stream"));
+        if !refused || n == 3 {
+            break;
         }
+        n += 1;
+        (log)(&format!(
+            "[分片] {host}{path} 上游拒流, 等 500ms 原通道重试({n}/3)"
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        fetched = fetch_bytes(up, log, url, referer, conds).await;
     }
     fetched
 }
 
-/// 分片拨腿：h2 骑池通道复用；h1 一段一条连接现拨用完即弃不进池。
-enum Leg<'a> {
-    /// 池通道：各段挤同一条 h2 连接（并发流受限的域走 H1）。
-    H2(crate::pool::ledger::H2Upstream),
-    /// h1 直拨：host 进串发候选选 IP，每段各拨一条。
-    H1 { host: &'a str },
-}
-
-impl Leg<'_> {
-    /// 路名标签（日志用）。
-    fn tag(&self) -> &'static str {
-        match self {
-            Self::H2(_) => "",
-            Self::H1 { .. } => "(h1)",
-        }
-    }
-
-    /// 发一个请求：h2 骑池；h1 现拨一条新连接，用完即弃。
-    async fn send(
-        &self,
-        req: hyper::Request<BoxBody>,
-        log: &LogFn,
-    ) -> Result<hyper::Response<BoxBody>, String> {
-        match self {
-            Self::H2(up) => upstream::h2_send(up, &req, &None::<Bytes>).await,
-            Self::H1 { host } => {
-                let dialed = serial_dial_skip(
-                    DialSkip {
-                        host,
-                        tls_handshake: true,
-                        proto: DialProto::H1,
-                    },
-                    Some(log),
-                )
-                .await
-                .map_err(|e| format!("h1 拨号失败: {e}"))?
-                .0;
-                upstream::h1_send(dialed, req).await
-            }
-        }
-    }
-}
-
-/// 拉取全程：腿(池通道/h1 直拨) → 初片探大小 → 按需开段 → 合并，返回 (状态, 头快照, 体)。
+/// 拉取全程：初片探大小 → 按需开段 → 合并，返回 (状态, 头快照, 体)。
 /// 响应组装在调用方（库存路径要入库后再组装）。conds 空表 = 不带条件请求头
 /// （库存路径要拿全量 200 入库，不替浏览器做 304 舞）。
 async fn fetch_bytes(
-    leg: &Leg<'_>,
+    up: &crate::pool::ledger::H2Upstream,
     log: &LogFn,
     url: &str,
     referer: Option<&str>,
@@ -172,7 +115,7 @@ async fn fetch_bytes(
     let req2 = probe_request(url, referer, conds)?;
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(HEAD_STALL_SECS),
-        leg.send(req2, log),
+        upstream::h2_send(up, &req2, &None::<Bytes>),
     )
     .await
     .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
@@ -208,8 +151,7 @@ async fn fetch_bytes(
         let remaining = total - SEGMENT_BYTES;
         let strands = strand_count(remaining);
         (log)(&format!(
-            "[分片] {name} 总 {total}B, 头到即开 {strands} 段并发{}",
-            leg.tag()
+            "[分片] {name} 总 {total}B, 头到即开 {strands} 段并发"
         ));
         let enc = parts
             .headers
@@ -223,7 +165,7 @@ async fn fetch_bytes(
             let (a, b) = (offset, end);
             offset = end + 1;
             futs.push(pull_range(
-                leg,
+                up,
                 url,
                 a,
                 b,
@@ -409,7 +351,7 @@ fn check_segment(
 /// 单段拉取失败重试一次（h1 重试即重拨新连接），两败则整批放弃。
 /// 校验：206 分段交付、段定位与总长不漂移（防上游换版错位）、压缩与初片同锚（压缩一致才拼得拢）。
 async fn pull_range(
-    leg: &Leg<'_>,
+    up: &crate::pool::ledger::H2Upstream,
     url: &str,
     a: u64,
     b: u64,
@@ -427,7 +369,7 @@ async fn pull_range(
             let req = range_request(url, a, b, referer)?;
             let resp = tokio::time::timeout(
                 std::time::Duration::from_secs(HEAD_STALL_SECS),
-                leg.send(req, log),
+                upstream::h2_send(up, &req, &None::<Bytes>),
             )
             .await
             .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;

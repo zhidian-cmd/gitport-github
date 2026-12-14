@@ -47,6 +47,27 @@ fn roundtrip_and_gate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// viewscreen 按资产待遇：js 过类型门入库可命中；text/html 200 是错误页被类型门拒收。
+#[test]
+fn viewscreen_is_treated_as_assets() {
+    let (dir, _g) = own_dir("viewscreen");
+    let url = "https://viewscreen.githubusercontent.com/static/assets/7139-928d6cf.js";
+    let _ = put(url, "viewscreen.githubusercontent.com", 200, &js_hdrs(), b"js-body");
+    let (hit, _at) = take(url).expect("viewscreen 的 js 应入库命中");
+    assert_eq!(hit.body, &b"js-body"[..]);
+
+    let html_url = "https://viewscreen.githubusercontent.com/static/placeholder";
+    let _ = put(
+        html_url,
+        "viewscreen.githubusercontent.com",
+        200,
+        &html_hdrs(),
+        b"<html>placeholder</html>",
+    );
+    assert!(take(html_url).is_none(), "viewscreen 的 text/html 200 是错误页，类型门必须拒收");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 哈希碰撞自愈：文件在、键不符 = miss，坏文件当场删掉。
 #[test]
 fn collision_never_serves_wrong_url() {
@@ -124,7 +145,7 @@ fn touch_refreshes_mtime() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// TTL 纯函数钉子：raw 10 分钟、其余 24h、无出生戳不过期、边界整点不过期。
+/// TTL 纯函数钉子：raw 10 分钟、私图 30 分钟、其余 24h；资产类永不过期（URL 即内容指纹）。
 #[test]
 fn ttl_boundaries() {
     let min = 60 * 1000u64;
@@ -133,6 +154,15 @@ fn ttl_boundaries() {
     assert!(!is_expired("avatars.githubusercontent.com", 1, 1 + 23 * 60 * min), "头像 23h 不过期");
     assert!(is_expired("avatars.githubusercontent.com", 1, 1 + 24 * 60 * min + 1), "头像超 24h 过期");
     assert!(!is_expired("raw.githubusercontent.com", 0, u64::MAX), "无出生戳不过期");
+    // 资产类（githubassets/viewscreen）：永不过期，重拉与按时间清扫都不该发生。
+    assert!(
+        !is_expired("github.githubassets.com", 1, u64::MAX),
+        "githubassets 永不过期（URL 即内容指纹）"
+    );
+    assert!(
+        !is_expired("viewscreen.githubusercontent.com", 1, u64::MAX),
+        "viewscreen 永不过期（URL 即内容指纹）"
+    );
 }
 
 /// take 级 TTL：取不判过期——出生戳过期的条目照样交旧（先顶上，管负责重拉覆盖），

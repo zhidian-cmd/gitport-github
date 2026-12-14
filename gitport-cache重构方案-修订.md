@@ -79,15 +79,16 @@ src/tests/server/mitm/cache/
 
 | 域名 | 路径限定 | 库 | 保鲜期 | 拉法 |
 |---|---|---|---|---|
-| github.githubassets.com | 全域 | 资产库 | 24 小时 | 分片 |
-| camo.githubusercontent.com | 全域 | 图库 | 24 小时 | 分片 |
-| avatars.githubusercontent.com | 全域 | 图库 | 24 小时 | 分片 |
-| user-images.githubusercontent.com | 全域 | 图库 | 24 小时 | 分片 |
-| private-user-images.githubusercontent.com | 全域 | 图库 | 30 分钟 | 分片 |
-| raw.githubusercontent.com | 全域 | 图库 | 10 分钟 | 分片 |
+| github.githubassets.com | 全域 | 资产库 | 永不过期 | 分片 |
+| viewscreen.githubusercontent.com | 全域 | 资产库 | 永不过期 | 直答（通道池取通道整包 GET，不分段——它接受 Range 但分段不可靠） |
+| camo.githubusercontent.com | 全域 | 图库 | 24 小时 | 直答 |
+| avatars.githubusercontent.com | 全域 | 图库 | 24 小时 | 直答 |
+| user-images.githubusercontent.com | 全域 | 图库 | 24 小时 | 直答 |
+| private-user-images.githubusercontent.com | 全域 | 图库 | 30 分钟 | 直答 |
+| raw.githubusercontent.com | 全域 | 图库 | 10 分钟 | 直答 |
 | github.com | 恰好 `/`，无查询串 | 首页库 | 7 天 | 随请求 |
 
-- 拉法有"分片""直连""随请求"三种。直连指一个不带 Range 的整包请求，现在没有行用它，留给以后不分片的域名（YAGNI，只留枚举不实现分支也行）。
+- 拉法有"分片""直连""随请求"三种。直连指从通道池取一条通道、发一个不带 Range 的整包请求——图片五域和 viewscreen 用它（viewscreen 接受 Range 但分段不可靠，经你定调不分段）。
 - **随请求只有 github.com 首页这一行**，它有两处天生和别的行不同：
   1. **存不能自己拉。** 首页内容看登录态，不带 cookie 拉回来的是未登录的落地页，存下来再发给登录用户就错了。所以首页没命中时，用这次请求自己走直连拿回来的响应：门检过了就存，原响应照常交给浏览器。做法是总机调取的时候附带一个"没有就这样去拿"的直连拉取器，只有随请求的行会用它，别的行忽略。
   2. **不后台重拉，过期直接删。** 没人能在后台替它刷新。取不判过期（所有行一样），所以过期后第一次请求会拿到旧版；管收到通知发现过期就把条目删掉，下一次请求未命中，走直连并存新的。代价是每 7 天有一次首页按正常速度加载。
@@ -135,7 +136,7 @@ src/tests/server/mitm/cache/
 1. 登记：同 URL 已有人在拉，后来者挂上去等同一份；没人拉就自己登记、起独立任务（与浏览器连接无关，页面关了也拉完）。
 2. 选拉法：查域名表，分片或直连，调分片下载器。
 3. 先交付：结果发给所有等着的取。
-4. 再落盘：门检通过才写。必须 200、无 no-store；资产库单条 ≤8MB 且类型 js/css/font；图库不设单条上限；临时文件 + 原子 rename；Set-Cookie 不落盘；写入带 `x-gitport-stored`。
+4. 再落盘：门检通过才写。必须 200、无 no-store；资产库类型门 js/css/font（**单条无大小上限**——原稿"单条 ≤8MB"经你定调修正）；图库不设单条上限；临时文件 + 原子 rename；Set-Cookie 不落盘；写入带 `x-gitport-stored`。
 5. 撤登记。
 
 **首页**（随请求行）：不走登记、在途合并、独立任务——没有"重复拉"可合并，也没有后台任务。流程：取调直连拉取器拿到响应 → 交存（随请求来源）→ 门检过了就原子写 `keep/`（带 `x-gitport-stored`），原响应照常交给浏览器。直连拉取失败照总机直连腿现状处理（502），不落盘。
@@ -157,8 +158,8 @@ src/tests/server/mitm/cache/
 入库时刻从条目头里的 `x-gitport-stored` 读，取顺手带来，管不读盘。
 
 **每 10 分钟到点，扫一遍库**：
-1. 资源两库：入库时刻距今超过"保鲜期 + 7 天"的，删。
-2. 资产库另做：总量超过 256MB 时，按 mtime 从旧到新删到 224MB 以内（留 1/8 余量，沿用现状）。
+1. 图库：入库时刻距今超过"保鲜期 + 7 天"的，删（资产类永不过期，不走这条）。
+2. 资产库另做：总量超过 8MB 时，按 mtime 从旧到新删（留 1/8 余量；原稿 256MB/单条 8MB 经你定调修正为总量 8MB、单条无上限）。
 3. 图库不设容量上限。
 4. `keep/`：7 天 mtime 超期的清掉（沿用现状；原文写的"5MB 累计清盘"回代码核实并不存在，不添加）。被访问摸新了 mtime 的过期条目清扫不删，靠管的"过期删除"兜底：只要有访问就会投邮箱，删得掉。
 

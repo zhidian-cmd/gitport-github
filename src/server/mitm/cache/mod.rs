@@ -13,24 +13,14 @@ pub(in crate::server::mitm) mod fetch;
 
 // ---------- 内容资格表：哪些请求算"内容类"，该进缓存这扇门 ----------
 
-/// 分片名单：三域全域接管（viewscreen 走只拉不存，githubassets 由库存接管）。
-const SHARD_HOSTS: &[&str] = &[
-    "github.githubassets.com",
-    "camo.githubusercontent.com",
-    "viewscreen.githubusercontent.com",
-];
-
-/// 媒体扩展名：任何域的路径以此结尾就进分片（覆盖 raw 图片、user-images 视频等）。
+/// 媒体扩展名：任何域的路径以此结尾就算内容类（覆盖 raw 图片、user-images 视频等）。
 const MEDIA_EXTS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp4", ".webm", ".mov",
 ];
 
-/// 分片资格：域级全域 + 任何域媒体扩展名路径（query 不算）。
-pub(in crate::server::mitm) fn takes(host: &str, path_with_query: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    if SHARD_HOSTS.contains(&h.as_str()) {
-        return true;
-    }
+/// 内容资格表：URL 表没命中的请求里，哪些还算"内容类"。域级全域（githubassets/
+/// viewscreen/camo）已全部进 URL 表，这里只剩媒体后缀路径判断（query 不算）。
+pub(in crate::server::mitm) fn takes(path_with_query: &str) -> bool {
     let path = path_with_query.split('?').next().unwrap_or("");
     let lower = path.to_ascii_lowercase();
     MEDIA_EXTS.iter().any(|e| lower.ends_with(e))

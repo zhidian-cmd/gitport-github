@@ -104,7 +104,7 @@
 | 分片拉取器段粒度 | 128KB：初片探大小兼首段，剩余等分，段数无上限 | cache/fetch.rs |
 | 分片拉取器停滞 | 头 30s / 体 30s 无数据判装死；失败重试一次→502 | cache/fetch.rs |
 | 首页快照缓存 | 7 天，过期管直接删条目，下一次访问随请求存新 | cache/store.rs |
-| 资产库存淘汰 | 总量超 256MB 按 mtime 从旧到新删到 224MB；单条 8MB 上限 | cache/store.rs |
+| 资产库存治理 | 永不过期（URL 即内容指纹，不重拉）；总量超 8MB 按 mtime 从旧到新删（留 1MB 余量）；类型门 js/css/font；单条无大小上限 | cache/store.rs |
 | 图片库存保鲜 | raw 10 分钟、私图 30 分钟、其余 24h；超期后台重拉，超"保鲜期+7 天"清扫删 | cache/store.rs |
 | MITM 现签证书的缓存 | 512 张，满淘汰最旧 | certgen.rs |
 | 浏览器下载弹窗 | downloadPopup 默认开：开=唤起托盘窗口切下载页，关=204 静默 | settings.rs |

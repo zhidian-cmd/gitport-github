@@ -101,8 +101,8 @@ pub(in crate::server::mitm) async fn get(
             store::Kind::Assets => store::serve_assets(log, req, host, path).await,
         });
     }
-    // ② 内容资格表（表外媒体：viewscreen、任何域媒体后缀）：分片只拉不存，不登记、不落盘。
-    if takes(host, path) {
+    // ② 内容资格表（表外媒体：任何域媒体后缀）：分片只拉不存，不登记、不落盘。
+    if takes(path) {
         return Some(match fetch::pull(log, req, host).await {
             Ok((st, hdrs, body)) => Ok((
                 store::response_from_strings(st, &hdrs, body, None),

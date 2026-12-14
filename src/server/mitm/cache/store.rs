@@ -14,8 +14,8 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use std::time::SystemTime;
 
-/// 库存总量上限；越界后清到留 1/8 余量，免得每写一条就触发一次清点。
-const STORE_CAP_BYTES: u64 = 256 * 1024 * 1024;
+/// 库存总量上限（所有资产加起来）；越界后清到留 1/8 余量，免得每写一条就触发一次清点。
+const STORE_CAP_BYTES: u64 = 8 * 1024 * 1024;
 
 #[cfg(test)]
 pub(crate) static STORE_CAP_OVERRIDE: AtomicU64 = AtomicU64::new(0);
@@ -47,8 +47,8 @@ pub struct Cached {
 #[cfg(test)]
 pub(crate) static STORE_DIR_OVERRIDE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// 分文件夹：资产（githubassets 的 js/css/font）一个夹层，图片/头像等一个夹层，
-/// 首页用 keep（沿用现状目录名）。
+/// 分文件夹：资产（githubassets/viewscreen 的 js/css/font）一个夹层，
+/// 图片/头像等一个夹层，首页用 keep（沿用现状目录名）。
 fn dir_for(host: &str) -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(d) = STORE_DIR_OVERRIDE
@@ -59,7 +59,7 @@ fn dir_for(host: &str) -> std::path::PathBuf {
         return d;
     }
     let shelf = match host {
-        "github.githubassets.com" => "assets",
+        "github.githubassets.com" | "viewscreen.githubusercontent.com" => "assets",
         "github.com" => "keep",
         _ => "images",
     };
@@ -80,7 +80,8 @@ fn ensure_dir(dir: &std::path::Path) -> bool {
     true
 }
 
-/// 库存域分类（URL 表）：Assets 走分片器内部（Range 分片拉取），Content 由总机直答（单 GET），
+/// 库存域分类（URL 表）：Assets 走分片器内部（Range 分片拉取），Content 由总机直答
+/// （从通道池取一条通道整包 GET，不分段——viewscreen 接受 Range 但分段不可靠），
 /// Home 是首页随请求行（路径限定恰好 / 且无查询串，由 take.rs 比对）。
 pub(crate) enum Kind {
     Assets,
@@ -95,17 +96,20 @@ pub(crate) fn kind(host: &str) -> Option<Kind> {
         | "avatars.githubusercontent.com"
         | "user-images.githubusercontent.com"
         | "private-user-images.githubusercontent.com"
-        | "raw.githubusercontent.com" => Some(Kind::Content),
+        | "raw.githubusercontent.com"
+        | "viewscreen.githubusercontent.com" => Some(Kind::Content),
         "github.com" => Some(Kind::Home),
         _ => None,
     }
 }
 
-/// 保鲜期（毫秒）：raw 同名会改内容取短；私图签名 URL 取保守短值；首页 7 天；其余 24h。
+/// 保鲜期（毫秒）：raw 同名会改内容取短；私图签名 URL 取保守短值；首页 7 天；
+/// 资产（githubassets/viewscreen）的 URL 即内容指纹，永不过期（u64::MAX，只靠总量淘汰）。
 fn ttl_ms(host: &str) -> u64 {
     match host {
         "raw.githubusercontent.com" => 10 * 60 * 1000,
         "private-user-images.githubusercontent.com" => 30 * 60 * 1000,
+        "github.githubassets.com" | "viewscreen.githubusercontent.com" => u64::MAX,
         "github.com" => 7 * 24 * 60 * 60 * 1000,
         _ => 24 * 60 * 60 * 1000,
     }
@@ -116,17 +120,11 @@ pub(crate) fn is_expired(host: &str, at_ms: u64, now_ms: u64) -> bool {
     at_ms != 0 && now_ms.saturating_sub(at_ms) > ttl_ms(host)
 }
 
-/// 单条入库上限：大件不收，照旧直连流式。
-const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
-
 /// 出生戳伪头：入库时写进条目元数据，命中读出判 TTL 后剥离，不回给浏览器。
 pub(crate) const STORED_AT: &str = "x-gitport-stored";
 
-/// 入库内容门：githubassets 只收 js/css/font（text/html 200 是错误页）；其余域照单全收。
-fn storeable_hdrs(host: &str, hdrs: &[Vec<String>]) -> bool {
-    if host != "github.githubassets.com" {
-        return true;
-    }
+/// 资产类型门：只收 js/css/font（text/html 200 是错误页）。由 is_assets_host 守卫。
+fn storeable_hdrs(hdrs: &[Vec<String>]) -> bool {
     hdrs.iter()
         .filter(|p| p[0].eq_ignore_ascii_case("content-type"))
         .any(|p| {
@@ -250,7 +248,15 @@ pub(crate) fn touch(url: &str, host: &str) {
 
 // ---------- 写：入库 + 越界淘汰 ----------
 
-/// 入库；非 200、超单条上限、类型门不过不收（返回拒存/失败原因，调用方记日志）。
+/// 资产类域：走类型门（js/css/font），落 assets 夹层、参与总量淘汰。
+fn is_assets_host(host: &str) -> bool {
+    matches!(
+        host,
+        "github.githubassets.com" | "viewscreen.githubusercontent.com"
+    )
+}
+
+/// 入库；非 200、类型门不过不收（返回拒存/失败原因，调用方记日志）。单条无大小上限。
 /// 台账在写前取基线（写后扫描会把本条算两次），覆盖同名 URL 时扣旧账。
 pub(crate) fn put(
     url: &str,
@@ -259,13 +265,13 @@ pub(crate) fn put(
     hdrs: &[Vec<String>],
     body: &[u8],
 ) -> Result<(), String> {
-    let assets = host == "github.githubassets.com";
     if status != 200 {
         return Err(format!("非 200({status})"));
     }
-    // 资产夹层：单条 8MB 上限 + 内容门；图片/首页夹层：不设单条上限（首页 2MB 在门检做）。
-    if assets && (body.len() > MAX_ENTRY_BYTES || !storeable_hdrs(host, hdrs)) {
-        return Err("资产门检不过(超 8MB 或非 js/css/font)".to_string());
+    // 资产类：内容门（js/css/font）；图片/首页：照单全收。单条无大小上限，
+    // 夹层总量超 8MB 由管的定时清扫按 mtime 淘汰。
+    if is_assets_host(host) && !storeable_hdrs(hdrs) {
+        return Err("资产类型门不过(非 js/css/font)".to_string());
     }
     let dir = dir_for(host);
     if !ensure_dir(&dir) {
