@@ -70,7 +70,7 @@
 | 缓存门 | 总机进门判一次：GET、无 Range、无 no-cache（强刷绕过）**且过行限定**（github.com 首页行要恰好 `/`、viewscreen 行要资产后缀、其余行全域）才进缓存层 |
 | URL 表 | 库存域分类：githubassets=资产（分片任务）、viewscreen=资产（整包直答任务）、camo/avatars/user-images/private-user-images/raw=图库（直答任务）、github.com=首页（随请求行） |
 | 资格表 | 表外请求里任何域的媒体后缀（png/jpg/mp4/…）= 分片只拉不存 |
-| 夹层 | 磁盘分目录：`assets/`（githubassets，8MB）、`viewscreen/`（2MB）、`images/`（图库）、`keep/`（首页），两个资产夹层独立总量记账互不挤占 |
+| 夹层 | 磁盘分目录：`assets/`（githubassets，4MB）、`viewscreen/`（1.5MB）、`images/`（图库）、`keep/`（首页），两个资产夹层独立总量记账互不挤占 |
 | 时间戳 | 条目文件自身的修改时间：入库自然生成，续期 304 确认后 touch 重置——取只读它判过期，全缓存唯一刷新点在续期"没失效"之后 |
 | 保鲜期 | 图库五域统一 24 小时（含义=多久问一次 GitHub）；首页 7 天；资产不过期（URL 即内容指纹）只做超量淘汰 |
 | 续期 | 取命中图库行发现过期时当场唤起（在 store.rs，取直接调）：带条目头里的 ETag/Last-Modified 向 GitHub 问一句——304 时间戳重置 / 200 与其余（404 等）回退整包重拉（200 才覆盖）；同 URL 在途合并去重 |
@@ -120,7 +120,7 @@
 | 分片拉取器停滞 | 头 30s / 体 30s 无数据判装死；失败重试一次→502 | cache/fetch.rs |
 | 首页快照缓存 | 7 天，过期取当场删条目，下一次访问随请求存新 | cache/store.rs |
 | 图片库存保鲜 | 统一 24 小时；过期（时间戳超 24h）命中时交旧 + 问 GitHub：304 时间戳重置 / 200 与其余（404 等）回退整包重拉（200 才覆盖）；超 24h+7 天宽限的残留清扫删 | cache/store.rs |
-| 资产库存治理 | 不过期不核对（js/css 内容指纹，纯交回）；时间戳=入库时刻；超量（githubassets 8MB、viewscreen 2MB）存入库时当场按时间戳从旧删到留 1/8 余量；类型门 js/css/font；单条无大小上限 | cache/store.rs |
+| 资产库存治理 | 不过期不核对（js/css 内容指纹，纯交回）；时间戳=入库时刻；超量（githubassets 4MB、viewscreen 1.5MB）存入库时当场按时间戳从旧删到留 1/8 余量；类型门 js/css/font；单条无大小上限 | cache/store.rs |
 | 清扫节流 | 距上次清扫超 10 分钟的那次请求才真跑一轮（CAS 抢占只赢一个，闲时不空转）；图库冷条目 = 时间戳超 24h+7 天宽限删 | cache/manage.rs |
 | MITM 请求体缓冲 | 缓冲上限 1MB：git 智能协议 POST 与声明超限直接转流式，缓冲超限也转流式 | server/mitm/mod.rs |
 | MITM 客户端 TLS 握手 / 风控重试 | 客户端握手 15s 限时；风控页换 IP 至多 24 次（≈候选全试一遍），全败原样返回 | server/mitm/mod.rs、defuse.rs |

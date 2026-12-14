@@ -16,9 +16,11 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use std::time::SystemTime;
 
-/// 资产夹层总量上限（各自独立记账淘汰，互不挤占）：githubassets 8MB，viewscreen 2MB。
-const GITHUB_ASSETS_CAP_BYTES: u64 = 8 * 1024 * 1024;
-const VIEWSCREEN_CAP_BYTES: u64 = 2 * 1024 * 1024;
+/// 资产夹层总量上限（各自独立记账淘汰，互不挤占）：githubassets 4MB，viewscreen 1.5MB。
+/// 2026-12-14 实测存量：assets 2.24MB（最大单条 170KB）、viewscreen 1.10MB（最大单条 484KB），
+/// 上限留发版日换新余量即可，单条远小于淘汰线（cap−cap/8），无抖动。
+const GITHUB_ASSETS_CAP_BYTES: u64 = 4 * 1024 * 1024;
+const VIEWSCREEN_CAP_BYTES: u64 = 1536 * 1024;
 
 #[cfg(test)]
 pub(crate) static STORE_CAP_OVERRIDE: AtomicU64 = AtomicU64::new(0);
