@@ -41,23 +41,23 @@ pub(in crate::server::mitm) async fn get(
     //    进到这里的表内行都是匹配的。表在前、资格表在后：表内行优先于媒体后缀。
     if let Some(kind) = store::kind(host) {
         let url = format!("https://{host}{path}");
-        // 表内行统一先查库存：交回（先顶上，不管新旧）+ 顺手判过期并唤起处理。
-        if let Some((cached, at)) = store::take(&url) {
-            let expired = store::is_expired(host, at, crate::util::now_ms());
+        // 表内行统一先查库存：旧版先交回顶上（不管新旧），过期再唤起对应处理。
+        if let Some((cached, ts)) = store::take(&url) {
+            let expired = store::is_expired(host, ts, crate::util::now_ms());
             match kind {
                 store::Kind::Home => {
+                    // 首页：时间戳超 7 天 = 过期 → 删条目（仅删除，下次随请求拿新），旧版交回。
                     if expired {
                         store::remove(&url, "github.com");
                         (log)("[缓存] 首页快照过期, 删除条目, 下次访问随请求存新");
-                    } else {
-                        store::touch(&url, "github.com"); // 新鲜：摸 mtime
                     }
+                    // 没过期：纯交回（固定 7 天换新，命中不刷新时间戳）。
                 }
-                _ => {
+                store::Kind::Content => {
+                    // 图库：时间戳超 24h = 过期（本地算术）→ 旧版交回 + 唤起管问 GitHub
+                    // 失效没失效（没失效重置时间戳 / 失效覆盖 / 没了仅删）。没过期纯交回。
                     if expired {
-                        // 图库行过期：带凭证唤起存的续期（304 续保鲜期 / 200 覆盖 /
-                        // 问不出结果回退整包重拉），在途合并去重，先顶上的旧版不受影响。
-                        (log)(&format!("[库存] {url} 已过保鲜期, 后台续期"));
+                        (log)(&format!("[库存] {url} 已过期, 后台问 GitHub 核对"));
                         store::revalidate(
                             &url,
                             host,
@@ -65,10 +65,11 @@ pub(in crate::server::mitm) async fn get(
                             store::header_of(&cached.hdrs, "last-modified"),
                             log,
                         );
-                    } else {
-                        store::touch(&url, host); // 新鲜：摸 mtime
                     }
                 }
+                // 资产（Assets/Whole）：纯交回——不过期、不核对时间戳，
+                // 时间戳归入库与超量淘汰（存唤起管接口二）。
+                _ => {}
             }
             let resp =
                 store::response_from_strings(cached.status, &cached.hdrs, cached.body, None);

@@ -1,5 +1,7 @@
-//! 库存层：磁盘夹层 + 后台拉取合并。资产（githubassets 的 js/css/font）一个夹层，
-//! 图片/头像等另一个夹层；同 URL 并发只拉一份（在途合并），命中即摸新 mtime。
+//! 库存层：磁盘夹层 + 后台拉取合并。资产（githubassets/viewscreen）各一个夹层，
+//! 图库五域一个夹层，首页一个夹层；同 URL 并发只拉一份（在途合并）。
+//! 时间戳唯一载体 = 条目文件自身的修改时间：入库自然生成，管"没失效"确认后重置——
+//! 取只读它判过期，存只在入库时生成它。
 use super::entry;
 use crate::fsx;
 use crate::server::mitm::{plain_502, UpstreamInfo};
@@ -104,25 +106,21 @@ pub(crate) fn kind(host: &str) -> Option<Kind> {
     }
 }
 
-/// 保鲜期（毫秒）：raw 同名会改内容取短；私图签名 URL 取保守短值；首页 7 天；
-/// 资产（githubassets/viewscreen）的 URL 即内容指纹，永不过期（u64::MAX，只靠总量淘汰）。
+/// 保鲜期（毫秒）：图库五域统一 24h（"多久问一次 GitHub"），首页 7 天。
+/// 资产（githubassets/viewscreen）不过期不判定——取纯交回，唯一管理动作是超量淘汰。
 fn ttl_ms(host: &str) -> u64 {
-    match host {
-        "raw.githubusercontent.com" => 10 * 60 * 1000,
-        "private-user-images.githubusercontent.com" => 30 * 60 * 1000,
-        "github.githubassets.com" | "viewscreen.githubusercontent.com" => u64::MAX,
-        "github.com" => 7 * 24 * 60 * 60 * 1000,
-        _ => 24 * 60 * 60 * 1000,
+    if host == "github.com" {
+        7 * 24 * 60 * 60 * 1000
+    } else {
+        24 * 60 * 60 * 1000
     }
 }
 
-/// 过期判定：纯函数供钉子。at=0（无出生戳）按不过期处理。
-pub(crate) fn is_expired(host: &str, at_ms: u64, now_ms: u64) -> bool {
-    at_ms != 0 && now_ms.saturating_sub(at_ms) > ttl_ms(host)
+/// 过期判定（纯函数供钉子）：时间戳超保鲜期 = 过期（本地算术）。
+/// 失效与否由管问 GitHub 才知道——过期 ≠ 失效。ts=0（读不到时间）保守按不过期。
+pub(crate) fn is_expired(host: &str, ts_ms: u64, now_ms: u64) -> bool {
+    ts_ms != 0 && now_ms.saturating_sub(ts_ms) > ttl_ms(host)
 }
-
-/// 出生戳伪头：入库时写进条目元数据，命中读出判 TTL 后剥离，不回给浏览器。
-pub(crate) const STORED_AT: &str = "x-gitport-stored";
 
 /// 资产类型门：只收 js/css/font（text/html 200 是错误页）。由 is_assets_host 守卫。
 fn storeable_hdrs(hdrs: &[Vec<String>]) -> bool {
@@ -166,8 +164,9 @@ fn set_total(dir: &std::path::Path, n: u64) {
     *lock(&TOTALS) = Some((dir.to_path_buf(), n));
 }
 
-/// 越界清点淘汰：按 mtime 从旧到新删，删到留出 1/8 余量为止；台账重算。
-fn evict_if_over(dir: &std::path::Path, cap: u64) {
+/// 越界清点淘汰（管的接口二执行体，存入库超量时唤起）：按时间戳从旧到新删，
+/// 删到留出 1/8 余量为止；台账重算。
+pub(in crate::server::mitm) fn evict_if_over(dir: &std::path::Path, cap: u64) {
     let mut total = total_of(dir);
     if total <= cap {
         return;
@@ -197,11 +196,11 @@ fn evict_if_over(dir: &std::path::Path, cap: u64) {
 
 // ---------- 读：秒回 ----------
 
-/// 命中 = ((状态, 头快照, 体), 出生时刻毫秒)；键不符（碰撞）/损坏当 miss，坏条目删文件自愈。
-/// 取不判过期——过期条目照样交出去（先顶上），过期由管判定后重拉覆盖；
-/// 命中也不摸 mtime（取对磁盘只读），摸新由管在判定新鲜时做。出生戳随返回值交取投邮箱。
+/// 命中 = ((状态, 头快照, 体), 时间戳毫秒)。时间戳 = 条目文件的修改时间
+/// （入库那一刻生成，管"没失效"确认后重置它——全缓存唯一的时间戳）。
+/// 键不符（碰撞）/损坏当 miss，坏条目删文件自愈。取不判过期不摸新——
+/// 判定与唤起在 take.rs，刷新只在管问 GitHub 得到"没失效"之后。
 pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
-    // 目录按 host 分夹层；出生戳在条目头里，读出后剥离。
     let host = url
         .parse::<http::Uri>()
         .ok()
@@ -209,6 +208,12 @@ pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
         .unwrap_or_default();
     let dir = dir_for(&host);
     let path = dir.join(crate::util::stable_hash16(url));
+    let ts_ms = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
     let raw = std::fs::read(&path).ok()?;
     let e = match entry::decode(&raw, url) {
         Ok(e) => e,
@@ -217,26 +222,24 @@ pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
             return None;
         }
     };
-    let mut at_ms = 0u64;
-    let mut hdrs: Vec<Vec<String>> = Vec::with_capacity(e.headers.len());
-    for (k, v) in e.headers {
-        if k.as_str() == STORED_AT {
-            at_ms = v.to_str().ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-            continue;
-        }
-        hdrs.push(vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()]);
-    }
+    let hdrs: Vec<Vec<String>> = e
+        .headers
+        .iter()
+        .map(|(k, v)| {
+            vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()]
+        })
+        .collect();
     Some((
         Cached {
             status: 200,
             hdrs,
             body: e.body,
         },
-        at_ms,
+        ts_ms,
     ))
 }
 
-/// 摸 mtime 复新（管在命中新鲜时调，表示最近被取过）。
+/// 刷新时间戳为现在（管向 GitHub 确认"没失效"（304）之后调——全缓存唯一的刷新点）。
 pub(crate) fn touch(url: &str, host: &str) {
     let dir = dir_for(host);
     let path = dir.join(crate::util::stable_hash16(url));
@@ -268,8 +271,7 @@ pub(crate) fn put(
     if status != 200 {
         return Err(format!("非 200({status})"));
     }
-    // 资产类：内容门（js/css/font）；图片/首页：照单全收。单条无大小上限，
-    // 夹层总量超 8MB 由管的定时清扫按 mtime 淘汰。
+    // 资产类：内容门（js/css/font）；图片/首页：照单全收。单条无大小上限。
     if is_assets_host(host) && !storeable_hdrs(hdrs) {
         return Err("资产类型门不过(非 js/css/font)".to_string());
     }
@@ -277,71 +279,49 @@ pub(crate) fn put(
     if !ensure_dir(&dir) {
         return Err("缓存目录创建失败".to_string());
     }
-    // 出生戳写进条目元数据（管判 TTL 后剥离）。
-    let mut hdrs: Vec<Vec<String>> = hdrs.to_vec();
-    hdrs.push(vec![STORED_AT.to_string(), crate::util::now_ms().to_string()]);
     let path = dir.join(crate::util::stable_hash16(url));
     let pre = total_of(&dir);
     let existed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    let buf = entry::encode(url, &hdrs, body);
+    let buf = entry::encode(url, hdrs, body);
     fsx::write_atomic(&path, &buf).map_err(|e| e.to_string())?;
     set_total(&dir, pre.saturating_sub(existed) + buf.len() as u64);
+    // 资产夹层超量：当场唤起管淘汰（时间戳从旧删到留余量，事件驱动不等工作轮）。
+    if is_assets_host(host) {
+        let cap = cap(if host == "viewscreen.githubusercontent.com" {
+            VIEWSCREEN_CAP_BYTES
+        } else {
+            GITHUB_ASSETS_CAP_BYTES
+        });
+        if total_of(&dir) > cap {
+            super::manage::evict_shelf(&dir, cap);
+        }
+    }
     Ok(())
 }
 
-/// 资产夹层超量淘汰（管的定时清扫调）：各夹层独立记账，越界按 mtime 从旧到新删。
-pub(in crate::server::mitm) fn sweep_assets() {
-    evict_if_over(&dir_for("github.githubassets.com"), cap(GITHUB_ASSETS_CAP_BYTES));
-    evict_if_over(&dir_for("viewscreen.githubusercontent.com"), cap(VIEWSCREEN_CAP_BYTES));
-}
-
-/// 图片夹层定时清扫（管的定时清扫调）：超"保鲜期 + 7 天宽限"的条目删。
-/// 宽限给管的过期重拉留时间：重拉一直失败的条目最多留 7 天。
+/// 图库夹层清扫兜底（管的节流轮调）：时间戳超"24h 保鲜期 + 7 天宽限"的残留删——
+/// 过期条目等命中时删除即可，这里只清一直没人访问的冷条目（占盘卫生）。
 pub(in crate::server::mitm) fn sweep_images() {
     let dir = dir_for("camo.githubusercontent.com");
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     let now = crate::util::now_ms();
+    const GALLERY_TTL_MS: u64 = 24 * 60 * 60 * 1000;
     const GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
     for e in rd.flatten() {
         let p = e.path();
-        let Some((url, at)) = head_of(&p) else {
-            continue;
-        };
-        let host = url
-            .parse::<http::Uri>()
+        let expired = e
+            .metadata()
             .ok()
-            .and_then(|u| u.host().map(|h| h.to_ascii_lowercase()))
-            .unwrap_or_default();
-        let ttl = ttl_ms(&host);
-        if at != 0 && now.saturating_sub(at) > ttl.saturating_add(GRACE_MS) {
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| now.saturating_sub(d.as_millis() as u64) > GALLERY_TTL_MS + GRACE_MS)
+            .unwrap_or(false);
+        if expired {
             let _ = std::fs::remove_file(&p);
         }
     }
-}
-
-/// 轻读条目头（4B 长度 + json 元数据），取 (URL, 出生戳)；坏头跳过不删。
-fn head_of(path: &std::path::Path) -> Option<(String, u64)> {
-    use std::io::Read as _;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut len_buf = [0u8; 4];
-    f.read_exact(&mut len_buf).ok()?;
-    let hlen = u32::from_be_bytes(len_buf) as usize;
-    if hlen == 0 || hlen > 64 * 1024 {
-        return None;
-    }
-    let mut hb = vec![0u8; hlen];
-    f.read_exact(&mut hb).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&hb).ok()?;
-    let url = v.get("key")?.as_str()?.to_string();
-    let arr = v.get("headers")?.as_array()?;
-    for pair in arr {
-        if pair.get(0)?.as_str()? == STORED_AT {
-            return Some((url, pair.get(1)?.as_str()?.parse().ok()?));
-        }
-    }
-    None
 }
 
 // ---------- 内容直答：同 URL 合并等一份，独立任务拉取入库 ----------
@@ -467,33 +447,10 @@ fn revalidate_conds(
     v
 }
 
-/// 304 续期：条目内容与头不动，只把出生戳更新到现在（保鲜期重新起算）。
-/// 条目重写一次小文件（头段换个时间戳），记账同步修正。
+/// 304 续期：GitHub 确认"没失效"——把时间戳重置为现在（保鲜期重新起算），条目不动。
 fn touch_revalidate(url: &str, host: &str, log: &LogFn) {
-    let dir = dir_for(host);
-    let path = dir.join(crate::util::stable_hash16(url));
-    let Ok(raw) = std::fs::read(&path) else {
-        (log)("[缓存] 续期时条目已不在, 跳过");
-        return;
-    };
-    let Ok(e) = entry::decode(&raw, url) else {
-        return;
-    };
-    let mut hdrs: Vec<Vec<String>> = e
-        .headers
-        .iter()
-        .map(|(k, v)| {
-            vec![k.as_str().to_string(), v.to_str().unwrap_or("").to_string()]
-        })
-        .collect();
-    hdrs.retain(|p| !p[0].eq_ignore_ascii_case(STORED_AT));
-    hdrs.push(vec![STORED_AT.to_string(), crate::util::now_ms().to_string()]);
-    let pre = total_of(&dir);
-    let existed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    let buf = entry::encode(url, &hdrs, &e.body);
-    if fsx::write_atomic(&path, &buf).is_ok() {
-        set_total(&dir, pre.saturating_sub(existed) + buf.len() as u64);
-    }
+    touch(url, host);
+    (log)("[缓存] GitHub 确认没失效, 时间戳重置");
 }
 
 /// 回退：无条件 GET 整包重拉，200 才落盘覆盖（非 200 条目不动，旧版继续顶上）。

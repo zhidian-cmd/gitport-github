@@ -31,11 +31,11 @@ fn html_hdrs() -> Vec<Vec<String>> {
 fn roundtrip_and_gate() {
     let (dir, _g) = own_dir("rt");
     let _ = put("https://x/a.js", "github.githubassets.com", 200, &js_hdrs(), b"body-a");
-    let (hit, at) = take("https://x/a.js").expect("入库应命中");
+    let (hit, ts) = take("https://x/a.js").expect("入库应命中");
     assert_eq!(hit.status, 200);
     assert_eq!(hit.body, &b"body-a"[..]);
     assert!(hit.hdrs.iter().any(|p| p[0] == "content-type"));
-    assert_ne!(at, 0, "出生戳应随命中传出（供取投邮箱给管）");
+    assert_ne!(ts, 0, "时间戳（文件修改时间）应随命中传出（供取判过期）");
 
     let _ = put("https://x/err.html", "github.githubassets.com", 200, &html_hdrs(), b"<html/>");
     assert!(take("https://x/err.html").is_none(), "text/html 200 是错误页不收");
@@ -82,7 +82,7 @@ fn collision_never_serves_wrong_url() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// LRU：越界按 mtime 从旧到新删，最新的留住（淘汰由管的定时清扫触发，不再挂在写入路径）。
+/// 超量淘汰（事件驱动）：存入库后台账超限当场删——按时间戳从旧到新、删到留余量。
 #[test]
 fn lru_eviction_keeps_recent() {
     let (dir, _g) = own_dir("lru");
@@ -90,8 +90,7 @@ fn lru_eviction_keeps_recent() {
     let _ = put("https://x/old.js", "github.githubassets.com", 200, &js_hdrs(), &[b'a'; 1_000]);
     backdate(&dir, "https://x/old.js"); // 保证 oldest 地位（mtime 分辨率足够但仍钉死）
     let _ = put("https://x/mid.js", "github.githubassets.com", 200, &js_hdrs(), &[b'b'; 1_000]);
-    let _ = put("https://x/new.js", "github.githubassets.com", 200, &js_hdrs(), &[b'c'; 1_000]); // 越界
-    sweep_assets(); // 管的定时清扫触发淘汰
+    let _ = put("https://x/new.js", "github.githubassets.com", 200, &js_hdrs(), &[b'c'; 1_000]); // 越界：put 内当场唤起淘汰
     assert!(take("https://x/old.js").is_none(), "最旧应被淘汰");
     assert!(take("https://x/mid.js").is_some(), "次新必须留住");
     assert!(take("https://x/new.js").is_some(), "最新必须留住");
@@ -128,7 +127,8 @@ async fn pending_merge_and_finish() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 摸新：管的 touch 把 mtime 复活，LRU/清扫记账以最近使用为准（取命中不再摸新）。
+/// 摸新：touch 把时间戳刷到现在——唯一调用方是管（向 GitHub 确认"没失效"（304）之后）。
+/// 取命中永不摸（没过期纯交回）。
 #[test]
 fn touch_refreshes_mtime() {
     let (dir, _g) = own_dir("touch");
@@ -138,65 +138,51 @@ fn touch_refreshes_mtime() {
     let before = std::fs::metadata(&path).unwrap().modified().unwrap();
     take("https://x/t.js").expect("应命中");
     let untouched = std::fs::metadata(&path).unwrap().modified().unwrap();
-    assert_eq!(untouched, before, "取命中不许摸新（取对磁盘只读）");
+    assert_eq!(untouched, before, "取命中不许碰时间戳（刷新只在管 304 后）");
     touch("https://x/t.js", "github.githubassets.com");
     let after = std::fs::metadata(&path).unwrap().modified().unwrap();
-    assert!(after >= untouched, "管的 touch 必须把 mtime 摸新");
+    assert!(after >= untouched, "管确认没失效后必须把时间戳刷到现在");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// TTL 纯函数钉子：raw 10 分钟、私图 30 分钟、其余 24h；资产类永不过期（URL 即内容指纹）。
+/// 过期判定钉子：图库统一 24 小时、首页 7 天；时间戳读不到（0）保守按不过期。
 #[test]
 fn ttl_boundaries() {
     let min = 60 * 1000u64;
-    assert!(is_expired("raw.githubusercontent.com", 1, 1 + 10 * min + 1), "raw 超 10 分钟过期");
-    assert!(!is_expired("raw.githubusercontent.com", 1, 1 + 10 * min), "raw 整 10 分钟不过期");
+    let day = 24 * 60 * min;
+    // 图库五域统一 24h（raw/私图特例已删）。
     assert!(!is_expired("avatars.githubusercontent.com", 1, 1 + 23 * 60 * min), "头像 23h 不过期");
-    assert!(is_expired("avatars.githubusercontent.com", 1, 1 + 24 * 60 * min + 1), "头像超 24h 过期");
-    assert!(!is_expired("raw.githubusercontent.com", 0, u64::MAX), "无出生戳不过期");
-    // 资产类（githubassets/viewscreen）：永不过期，重拉与按时间清扫都不该发生。
-    assert!(
-        !is_expired("github.githubassets.com", 1, u64::MAX),
-        "githubassets 永不过期（URL 即内容指纹）"
-    );
-    assert!(
-        !is_expired("viewscreen.githubusercontent.com", 1, u64::MAX),
-        "viewscreen 永不过期（URL 即内容指纹）"
-    );
+    assert!(is_expired("avatars.githubusercontent.com", 1, 1 + day + 1), "头像超 24h 过期");
+    assert!(is_expired("raw.githubusercontent.com", 1, 1 + day + 1), "raw 也统一 24h");
+    // 首页 7 天。
+    assert!(!is_expired("github.com", 1, 1 + 7 * day - min), "首页 7 天内不过期");
+    assert!(is_expired("github.com", 1, 1 + 7 * day + 1), "首页超 7 天过期");
+    // 时间戳读不到（0）保守按不过期。
+    assert!(!is_expired("avatars.githubusercontent.com", 0, u64::MAX), "无时间戳不过期");
 }
 
-/// take 级 TTL：取不判过期——出生戳过期的条目照样交旧（先顶上，管负责重拉覆盖），
-/// 且命中结果不带出生戳伪头、出生戳随返回值传出。
+/// take 级时间戳：命中返回条目文件的修改时间（唯一时间戳），过期与否由调用方按它判定；
+/// 时间戳拨旧 25h 的头像条目照样交旧（先顶上，过期处理由取命中唤起）。
 #[test]
-fn take_serves_stale_entry_without_judging_ttl() {
+fn take_returns_file_timestamp_and_serves_stale() {
     let (dir, _g) = own_dir("ttl");
     let url = "https://avatars.githubusercontent.com/u/1?s=40&v=4";
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    let stale = now - 25 * 60 * 60 * 1000; // 25h 前：头像保鲜期 24h，已过期
-    let mut hdrs = js_hdrs();
-    hdrs.push(vec![STORED_AT.to_string(), stale.to_string()]);
     let path = dir.join(crate::util::stable_hash16(url));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(&path, entry::encode(url, &hdrs, b"img")).unwrap();
-    let (hit, at) = take(url).expect("过期条目照样交旧（先顶上）");
+    std::fs::write(&path, entry::encode(url, &js_hdrs(), b"img")).unwrap();
+    // 拨旧 25h（头像保鲜期 24h，已过期）。
+    let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(stale))
+        .unwrap();
+    let (hit, ts) = take(url).expect("过期条目照样交旧（先顶上）");
     assert_eq!(hit.body, &b"img"[..]);
-    assert_eq!(at, stale, "过期条目的出生戳应传出（管按它判过期重拉）");
-
-    // 新鲜条目：命中且出生戳剥离、随返回值传出。
-    let fresh = now - 1000;
-    let mut hdrs2 = js_hdrs();
-    hdrs2.push(vec![STORED_AT.to_string(), fresh.to_string()]);
-    std::fs::write(&path, entry::encode(url, &hdrs2, b"img2")).unwrap();
-    let (hit2, at2) = take(url).expect("新鲜条目应命中");
-    assert_eq!(hit2.body, &b"img2"[..]);
-    assert_eq!(at2, fresh, "出生戳应随命中传出");
-    assert!(
-        !hit2.hdrs.iter().any(|p| p[0] == STORED_AT),
-        "出生戳不许回给浏览器"
-    );
+    let ts_ms = ts as i64;
+    let stale_ms = stale.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    assert!((ts_ms - stale_ms).abs() < 5000, "返回的时间戳应等于文件修改时间");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -237,44 +223,4 @@ fn revalidate_conds_builds() {
 fn header_of_case_insensitive() {
     let hdrs = vec![vec!["ETag".to_string(), "\"x\"".to_string()]];
     assert_eq!(super::header_of(&hdrs, "etag").as_deref(), Some("\"x\""));
-}
-
-/// 续期磁盘行为：只把出生戳更新到现在（保鲜期重新起算），内容与响应头（含凭证）原样保留。
-#[test]
-fn touch_revalidate_refreshes_stored_at_only() {
-    let (dir, _g) = own_dir("reval");
-    let url = "https://avatars.githubusercontent.com/u/7?s=40&v=4";
-    let old = crate::util::now_ms() as i64 - 25 * 3600 * 1000; // 25h 前：头像保鲜期 24h，早已过期
-    let hdrs = vec![
-        vec!["content-type".to_string(), "image/png".to_string()],
-        vec!["etag".to_string(), "\"v7\"".to_string()],
-        vec![STORED_AT.to_string(), old.to_string()],
-    ];
-    let path = dir.join(crate::util::stable_hash16(url));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(&path, entry::encode(url, &hdrs, b"png-bytes")).unwrap();
-    super::touch_revalidate(url, "avatars.githubusercontent.com", &log_sink());
-
-    let raw = std::fs::read(&path).unwrap();
-    let e = entry::decode(&raw, url).unwrap();
-    assert_eq!(&e.body[..], b"png-bytes", "内容不许动");
-    let mut etag_seen = false;
-    let mut new_at = 0u64;
-    for (k, v) in e.headers {
-        match k.as_str() {
-            "etag" => {
-                assert_eq!(v.to_str().unwrap(), "\"v7\"", "凭证头必须原样保留（下次续期还要用）");
-                etag_seen = true;
-            }
-            s if s == STORED_AT => new_at = v.to_str().unwrap().parse().unwrap(),
-            _ => {}
-        }
-    }
-    assert!(etag_seen, "etag 必须还在");
-    let now = crate::util::now_ms();
-    assert!(
-        (now as i64 - new_at as i64).abs() < 5000,
-        "出生戳应更新到现在（保鲜期重新起算）"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
 }

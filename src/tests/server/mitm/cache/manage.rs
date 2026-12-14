@@ -16,13 +16,16 @@ fn own_dir(tag: &str) -> (std::path::PathBuf, MutexGuard<'static, ()>) {
 fn put_avatar(dir: &std::path::Path, url: &str, stale_hours_ago: u64) {
     let path = dir.join(crate::util::stable_hash16(url));
     std::fs::create_dir_all(dir).unwrap();
-    let born = (crate::util::now_ms() as i64) - (stale_hours_ago as i64 * 3600 * 1000);
-    let hdrs = vec![vec![
-        store::STORED_AT.to_string(),
-        born.to_string(),
-    ]];
-    let body = b"img".to_vec();
-    std::fs::write(&path, super::super::entry::encode(url, &hdrs, &body)).unwrap();
+    let hdrs = vec![vec!["content-type".to_string(), "image/png".to_string()]];
+    std::fs::write(&path, super::super::entry::encode(url, &hdrs, b"img")).unwrap();
+    // 时间戳拨旧：入库时刻 = 文件修改时间。
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(stale_hours_ago * 3600);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(past))
+        .unwrap();
 }
 
 // ---------- 清扫节流 ----------
@@ -56,13 +59,14 @@ async fn sweep_if_due_claims_and_updates() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 宽限清扫：超保鲜期但在 7 天宽限内的条目保留（等续期覆盖），超宽限的删。
+/// 宽限清扫：时间戳超"24h 保鲜期 + 7 天宽限"的残留删（31 天没人碰的冷条目），
+/// 25h（过期但宽限内）和 1h（新鲜）的保留。
 #[test]
 fn sweep_images_grace_window() {
     let (dir, _g) = own_dir("grace");
-    // 头像保鲜期 24h：25h 前出生 = 过期但宽限内；8 天前 = 超宽限；1h 前 = 新鲜。
+    // 头像保鲜期 24h：31h 前的时间戳 = 超宽限；25h 前 = 过期但宽限内；1h 前 = 新鲜。
     put_avatar(&dir, "https://avatars.githubusercontent.com/u/1", 25);
-    put_avatar(&dir, "https://avatars.githubusercontent.com/u/2", 24 * 8);
+    put_avatar(&dir, "https://avatars.githubusercontent.com/u/2", 31 * 24);
     put_avatar(&dir, "https://avatars.githubusercontent.com/u/3", 1);
     store::sweep_images();
     assert!(
@@ -80,26 +84,10 @@ fn sweep_images_grace_window() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 无出生戳的条目不参与宽限清扫（head_of 取不到出生戳就跳过）。
-#[test]
-fn sweep_images_skips_entries_without_stored_at() {
-    let (dir, _g) = own_dir("nostamp");
-    let url = "https://avatars.githubusercontent.com/u/9";
-    let path = dir.join(crate::util::stable_hash16(url));
-    std::fs::create_dir_all(&dir).unwrap();
-    let hdrs = vec![vec!["content-type".to_string(), "image/png".to_string()]];
-    std::fs::write(&path, super::super::entry::encode(url, &hdrs, b"img")).unwrap();
-    store::sweep_images();
-    assert!(path.exists(), "无出生戳的条目不许被清扫误删");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-// ---------- 首页过期条目：取唤起删除（不续期，见 take.rs） ----------
-
-fn put_home(dir: &std::path::Path, url: &str, born_ms: u64) -> std::path::PathBuf {
+fn put_home(dir: &std::path::Path, url: &str) -> std::path::PathBuf {
     let path = dir.join(crate::util::stable_hash16(url));
     std::fs::create_dir_all(dir).unwrap();
-    let hdrs = vec![vec![store::STORED_AT.to_string(), born_ms.to_string()]];
+    let hdrs = vec![vec!["content-type".to_string(), "text/html".to_string()]];
     std::fs::write(&path, super::super::entry::encode(url, &hdrs, b"<html></html>")).unwrap();
     path
 }
@@ -113,8 +101,7 @@ fn log_sink() -> crate::util::LogFn {
 fn remove_deletes_entry_file() {
     let (dir, _g) = own_dir("home-exp");
     let url = "https://github.com/";
-    let now = crate::util::now_ms();
-    let path = put_home(&dir, url, now - 8 * 24 * 3600 * 1000); // 8 天前出生：超 7 天保鲜期
+    let path = put_home(&dir, url);
     store::remove(url, "github.com");
     assert!(!path.exists(), "过期的首页条目必须被删除");
     let _ = std::fs::remove_dir_all(&dir);

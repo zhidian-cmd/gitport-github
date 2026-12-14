@@ -104,7 +104,7 @@
 | 分片拉取器段粒度 | 128KB：初片探大小兼首段，剩余等分，段数无上限 | cache/fetch.rs |
 | 分片拉取器停滞 | 头 30s / 体 30s 无数据判装死；失败重试一次→502 | cache/fetch.rs |
 | 首页快照缓存 | 7 天，过期管直接删条目，下一次访问随请求存新 | cache/store.rs |
-| 资产库存治理 | 永不过期（URL 即内容指纹，不重拉）；两夹层各自独立记账：githubassets 超 8MB、viewscreen 超 2MB 各按 mtime 淘汰；类型门 js/css/font；单条无大小上限 | cache/store.rs |
-| 图片库存保鲜 | raw 10 分钟、私图 30 分钟、其余 24h；超期带凭证问一句续期（304 只续保鲜期 / 200 覆盖 / 回退重拉），超"保鲜期+7 天"清扫删 | cache/store.rs |
+| 图片库存保鲜 | 统一 24 小时；过期（时间戳超 24h）命中时交旧 + 问 GitHub：304 时间戳重置 / 200 覆盖 / 404 仅删；超 24h+7 天宽限的残留清扫删 | cache/store.rs |
+| 资产库存治理 | 不过期不核对（js/css 内容指纹，纯交回）；时间戳=入库时刻；超量（githubassets 8MB、viewscreen 2MB）存入库时当场按时间戳从旧删到留 1/8 余量；类型门 js/css/font；单条无大小上限 | cache/store.rs |
 | MITM 现签证书的缓存 | 512 张，满淘汰最旧 | certgen.rs |
 | 浏览器下载弹窗 | downloadPopup 默认开：开=唤起托盘窗口切下载页，关=204 静默 | settings.rs |
