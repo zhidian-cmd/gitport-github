@@ -4,7 +4,7 @@
 //! 管无常驻任务：取命中时顺手判过期（过期唤起续期/删除），清扫按节流唤起。
 //!
 //! 调用方向只有一条：总机 → 取(take) → 存(store) → 拉取器(fetch) → 通道池/上游；
-//! 取给管(manage)只投邮箱，管调存做后台重拉。
+//! 取命中过期当场唤起存的续期/删除；管只剩节流清扫与超量淘汰。
 
 pub(in crate::server::mitm) mod entry;
 pub(in crate::server::mitm) mod manage;

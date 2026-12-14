@@ -57,16 +57,6 @@ pub(in crate::server::mitm) async fn pull_on(
     fetch_retried(&up, host, url, referer, &[], log).await
 }
 
-/// 资产整包拉取（存的后台重拉用）：池通道 + 拒流重试，不带条件头（要全量 200 入库）。
-pub(in crate::server::mitm) async fn fetch_whole(
-    url: &str,
-    host: &str,
-    log: &LogFn,
-) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let (up, _) = crate::pool::get_or_build(host, log).await?;
-    fetch_retried(&up, host, url, None, &[], log).await
-}
-
 /// 整包直答拉取（viewscreen 存用 / 图库续期问询共用）：不带 Range 的普通 GET。
 /// conds = 条件请求头（续期带 If-None-Match/If-Modified-Since；空表 = 无条件整包重拉）。
 /// 该域接受 Range 但分段不可靠，经你定调整包拉。停滞界（头 30s / 体 30s）在本函数自管：

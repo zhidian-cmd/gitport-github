@@ -188,10 +188,6 @@ fn take_returns_file_timestamp_and_serves_stale() {
 
 // ---------- 续期钉子 ----------
 
-fn log_sink() -> LogFn {
-    std::sync::Arc::new(|_: &str| {})
-}
-
 /// 分类钉子：304 走续期、200 走覆盖、其余（404/403/500）回退整包重拉。
 #[test]
 fn probe_classification() {

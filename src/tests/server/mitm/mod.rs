@@ -152,19 +152,23 @@ fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
     );
 }
 
-/// no-store 开闸：出口一律覆写 cache-control，上游的 immutable/must-revalidate 全让位。
+/// no-store 只对库存域开（store::kind 命中）：浏览器缓存让位代理库存（重复不再回源）；
+/// 无库存的受管域（pixiv）透传上游缓存策略。
 #[test]
 fn write_upstream_forces_no_store() {
     let log: LogFn = std::sync::Arc::new(|_| {});
     let info = UpstreamInfo::default();
-    let resp = hyper::Response::builder()
-        .status(200)
-        .header("cache-control", "public, max-age=31536000, immutable")
-        .body(upstream::full_body(Bytes::from_static(b"js")))
-        .unwrap();
+    let mk = |cc: &str| {
+        hyper::Response::builder()
+            .status(200)
+            .header("cache-control", cc)
+            .body(upstream::full_body(Bytes::from_static(b"js")))
+            .unwrap()
+    };
+    // 库存域（githubassets）：覆写 no-store。
     let resp = write_upstream(
         &log,
-        resp,
+        mk("public, max-age=31536000, immutable"),
         "shard",
         &info,
         "github.githubassets.com",
@@ -173,6 +177,20 @@ fn write_upstream_forces_no_store() {
     assert_eq!(
         resp.headers().get("cache-control").unwrap(),
         "no-store",
-        "出口必须覆写为 no-store"
+        "库存域必须覆写为 no-store"
+    );
+    // 无库存受管域（pixiv）：上游缓存头原样透传。
+    let resp = write_upstream(
+        &log,
+        mk("public, max-age=31536000"),
+        "direct",
+        &info,
+        "www.pixiv.net",
+        "/a.png",
+    );
+    assert_eq!(
+        resp.headers().get("cache-control").unwrap(),
+        "public, max-age=31536000",
+        "无库存域不写 no-store"
     );
 }
