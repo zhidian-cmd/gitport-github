@@ -61,7 +61,7 @@ fn acceptor_selecting(chain_pem: &str, key_pem: &str, alpn: &'static [u8]) -> Ss
     b.set_certificate_chain_file(&chain_path).unwrap();
     b.set_private_key(&PKey::private_key_from_pem(key_pem.as_bytes()).unwrap())
         .unwrap();
-    b.set_alpn_select_callback(move |_, _| Ok(alpn)); // 就地修改，返回 ()
+    b.set_alpn_select_callback(move |_, _| Ok(alpn));
     b.build()
 }
 
@@ -191,7 +191,7 @@ async fn session_resumed_on_second_dial() {
     let second = {
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut ssl = client_ssl().unwrap();
-        ssl.set_hostname(sni).unwrap(); // 域名拨号语义：SNI 供 session 缓存分键
+        ssl.set_hostname(sni).unwrap();
         apply_cached_session(&mut ssl, sni);
         let mut tls = tokio_boring::SslStreamBuilder::new(ssl, tcp)
             .connect()
@@ -208,9 +208,7 @@ async fn session_resumed_on_second_dial() {
     assert_eq!(server.await.unwrap(), [false, true], "服务端视角同判定");
 }
 
-/// h1 专路拨号契约：ALPN 只报 http/1.1。服务端选 h1 → 通且两端协商结果都是 http/1.1；
-/// 服务端选 h2 → boring 客户端握手层即拒(INVALID_ALPN_PROTOCOL)；服务端无视 ALPN
-/// 则由 dial_one_h1 的核对兜底报 Unsupported。总之 h1 请求不许上非 h1 连接。
+/// h1 专路契约：ALPN 只报 http/1.1，服务端选 h2 或无视 ALPN 都必须被拒。
 #[tokio::test]
 async fn dial_one_h1_alpn_contract() {
     let Some((chain_pem, key_pem)) = official_material() else {

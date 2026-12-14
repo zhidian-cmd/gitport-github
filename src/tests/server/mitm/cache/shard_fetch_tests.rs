@@ -1,4 +1,4 @@
-/// 段数公式钉子：剩余 ÷128KB 向上取整，无顶格——几就是几，不稀碎不排队。
+/// 段数公式钉子：剩余 ÷128KB 向上取整，无上限。
 #[test]
 fn strand_count_formula() {
     use super::{strand_count, SEGMENT_BYTES};
@@ -10,7 +10,7 @@ fn strand_count_formula() {
     assert_eq!(strand_count(SEGMENT_BYTES + 1), 2);
     // 剩余 900KB：8 段（128×7=896 不够，向上取整）。
     assert_eq!(strand_count(900 * 1024), 8);
-    // 剩余 6.875MB（7MB 总长减 128KB 初片）：55 段（顶格已废，是几开几）。
+    // 剩余 6.875MB（7MB 总长减 128KB 初片）：55 段。
     assert_eq!(strand_count(7 * 1024 * 1024 - SEGMENT_BYTES), 55);
     // 剩余 63.875MB：511 段，无上限硬开。
     assert_eq!(strand_count(64 * 1024 * 1024 - SEGMENT_BYTES), 511);
@@ -32,8 +32,7 @@ fn takes_routing() {
     assert!(!takes("/search?q=.png")); // query 里的扩展名不算
 }
 
-/// h1 上线请求改写钉子：绝对 URI → origin-form + 显式 Host（hyper h1 把 URI 原样
-/// 上请求行且不补 Host，无 Host 会被 GitHub 边缘路由到默认后端回 4B "OK"）。
+/// h1 上线请求改写钉子：绝对 URI → origin-form + 显式 Host（无 Host 会被 GitHub 边缘路由到默认后端回 4B "OK"）。
 #[test]
 fn h1_origin_form_rewrites_uri_and_host() {
     use crate::server::upstream::h1_origin_form;

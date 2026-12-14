@@ -1,7 +1,5 @@
-//! 库存层：磁盘夹层 + 后台拉取合并。资产（githubassets/viewscreen）各一个夹层，
-//! 图库五域一个夹层，首页一个夹层；同 URL 并发只拉一份（在途合并）。
-//! 时间戳唯一载体 = 条目文件自身的修改时间：入库自然生成，管"没失效"确认后重置——
-//! 取只读它判过期，存只在入库时生成它。
+//! 库存层：磁盘夹层 + 后台拉取合并，资产（githubassets/viewscreen）/图库/首页各一个夹层；同 URL 并发只拉一份（在途合并）。
+//! 时间戳唯一载体 = 条目文件自身的修改时间：入库自然生成，只有管"没失效"确认后重置，取只读它判过期。
 use super::entry;
 use crate::fsx;
 use crate::server::mitm::{plain_502, UpstreamInfo};
@@ -17,8 +15,6 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 /// 资产夹层总量上限（各自独立记账淘汰，互不挤占）：githubassets 4MB，viewscreen 1.5MB。
-/// 2026-12-14 实测存量：assets 2.24MB（最大单条 170KB）、viewscreen 1.10MB（最大单条 484KB），
-/// 上限留发版日换新余量即可，单条远小于淘汰线（cap−cap/8），无抖动。
 const GITHUB_ASSETS_CAP_BYTES: u64 = 4 * 1024 * 1024;
 const VIEWSCREEN_CAP_BYTES: u64 = 1536 * 1024;
 
@@ -49,8 +45,7 @@ pub struct Cached {
 #[cfg(test)]
 pub(crate) static STORE_DIR_OVERRIDE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// 分文件夹：githubassets 与 viewscreen 各一个资产夹层（独立总量账互不挤占），
-/// 图片/头像等一个夹层，首页用 keep（沿用现状目录名）。
+/// 分文件夹：githubassets/viewscreen 各一个资产夹层（独立总量账互不挤占），图片一个夹层，首页用 keep。
 fn dir_for(host: &str) -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(d) = STORE_DIR_OVERRIDE
@@ -83,10 +78,8 @@ fn ensure_dir(dir: &std::path::Path) -> bool {
     true
 }
 
-/// 库存域分类（URL 表）：Assets 走分片器内部（Range 分片拉取），Content 由总机直答
-/// （从通道池取通道整包 GET），Whole 由存函数**自己**从通道池取通道、自己发不带 Range
-/// 的整包 GET、超时自己管（viewscreen 接受 Range 但分段不可靠，也不蹭 get_direct 的
-/// 2s 预算），Home 是首页随请求行（路径限定恰好 / 且无查询串，由 take.rs 比对）。
+/// 库存域分类（URL 表）：Assets 走分片器、Content 走总机直答（get_direct）、
+/// Whole 存函数自管整包 GET（viewscreen 接受 Range 但分段不可靠，不蹭 get_direct 预算）、Home 首页随请求行。
 pub(crate) enum Kind {
     Assets,
     Content,
@@ -108,8 +101,7 @@ pub(crate) fn kind(host: &str) -> Option<Kind> {
     }
 }
 
-/// 保鲜期（毫秒）：图库五域统一 24h（"多久问一次 GitHub"），首页 7 天。
-/// 资产（githubassets/viewscreen）不过期不判定——取纯交回，唯一管理动作是超量淘汰。
+/// 保鲜期（毫秒）：图库统一 24h（多久问一次 GitHub），首页 7 天；资产不过期不判定，唯一管理动作是超量淘汰。
 fn ttl_ms(host: &str) -> u64 {
     if host == "github.com" {
         7 * 24 * 60 * 60 * 1000
@@ -118,13 +110,12 @@ fn ttl_ms(host: &str) -> u64 {
     }
 }
 
-/// 过期判定（纯函数供钉子）：时间戳超保鲜期 = 过期（本地算术）。
-/// 失效与否由管问 GitHub 才知道——过期 ≠ 失效。ts=0（读不到时间）保守按不过期。
+/// 过期判定（纯函数供钉子）：时间戳超保鲜期 = 过期；过期 ≠ 失效（失效由管问 GitHub 才知道），ts=0 保守按不过期。
 pub(crate) fn is_expired(host: &str, ts_ms: u64, now_ms: u64) -> bool {
     ts_ms != 0 && now_ms.saturating_sub(ts_ms) > ttl_ms(host)
 }
 
-/// 资产类型门：只收 js/css/font（text/html 200 是错误页）。由 is_assets_host 守卫。
+/// 资产类型门：只收 js/css/font（text/html 200 是错误页）。
 fn storeable_hdrs(hdrs: &[Vec<String>]) -> bool {
     hdrs.iter()
         .filter(|p| p[0].eq_ignore_ascii_case("content-type"))
@@ -166,8 +157,7 @@ fn set_total(dir: &std::path::Path, n: u64) {
     *lock(&TOTALS) = Some((dir.to_path_buf(), n));
 }
 
-/// 越界清点淘汰（管的接口二执行体，存入库超量时唤起）：按时间戳从旧到新删，
-/// 删到留出 1/8 余量为止；台账重算。
+/// 越界清点淘汰（存入库超量时事件驱动唤起）：按时间戳从旧到新删到留 1/8 余量，台账重算。
 pub(in crate::server::mitm) fn evict_if_over(dir: &std::path::Path, cap: u64) {
     let mut total = total_of(dir);
     if total <= cap {
@@ -198,10 +188,8 @@ pub(in crate::server::mitm) fn evict_if_over(dir: &std::path::Path, cap: u64) {
 
 // ---------- 读：秒回 ----------
 
-/// 命中 = ((状态, 头快照, 体), 时间戳毫秒)。时间戳 = 条目文件的修改时间
-/// （入库那一刻生成，管"没失效"确认后重置它——全缓存唯一的时间戳）。
-/// 键不符（碰撞）/损坏当 miss，坏条目删文件自愈。取不判过期不摸新——
-/// 判定与唤起在 take.rs，刷新只在管问 GitHub 得到"没失效"之后。
+/// 命中 = ((状态, 头快照, 体), 条目文件 mtime 毫秒)；键不符（碰撞）/损坏当 miss，坏条目删文件自愈。
+/// 取不判过期不摸新——判定与唤起在 take.rs，刷新只在管 304 确认"没失效"之后。
 pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
     let host = url
         .parse::<http::Uri>()
@@ -273,7 +261,7 @@ pub(crate) fn put(
     if status != 200 {
         return Err(format!("非 200({status})"));
     }
-    // 资产类：内容门（js/css/font）；图片/首页：照单全收。单条无大小上限。
+    // 资产类过类型门（js/css/font）；图片/首页照单全收。
     if is_assets_host(host) && !storeable_hdrs(hdrs) {
         return Err("资产类型门不过(非 js/css/font)".to_string());
     }
@@ -287,7 +275,7 @@ pub(crate) fn put(
     let buf = entry::encode(url, hdrs, body);
     fsx::write_atomic(&path, &buf).map_err(|e| e.to_string())?;
     set_total(&dir, pre.saturating_sub(existed) + buf.len() as u64);
-    // 资产夹层超量：当场唤起管淘汰（时间戳从旧删到留余量，事件驱动不等工作轮）。
+    // 资产夹层超量：当场唤起淘汰（事件驱动，不等工作轮）。
     if is_assets_host(host) {
         let cap = cap(if host == "viewscreen.githubusercontent.com" {
             VIEWSCREEN_CAP_BYTES
@@ -301,14 +289,13 @@ pub(crate) fn put(
     Ok(())
 }
 
-/// 图库夹层清扫兜底（管的节流轮调）：时间戳超"24h 保鲜期 + 7 天宽限"的残留删——
-/// 过期条目等命中时删除即可，这里只清一直没人访问的冷条目（占盘卫生）。
+/// 图库夹层清扫兜底（节流轮调）：只删 31 天无人访问的冷条目（不问 GitHub），过期条目归命中路径管。
 pub(in crate::server::mitm) fn sweep_images() {
     sweep_dir_by_age(&dir_for("camo.githubusercontent.com"), 31 * 24 * 60 * 60 * 1000);
 }
 
-/// mtime 超龄清扫（管的节流轮调）：扫一目录，修改时间超 max_age_ms 的条目删。
-/// Duration 原生比较（毫秒截断会吃掉压线的亚毫秒余量，把"刚超龄"误判成没超）。
+/// mtime 超龄清扫：扫一目录，修改时间超 max_age_ms 的条目删。
+/// 用 Duration 原生比较：毫秒截断会把"刚超龄"误判成没超。
 fn sweep_dir_by_age(dir: &std::path::Path, max_age_ms: u64) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
@@ -331,11 +318,8 @@ fn sweep_dir_by_age(dir: &std::path::Path, max_age_ms: u64) {
 
 // ---------- 内容直答：同 URL 合并等一份，独立任务拉取入库 ----------
 
-/// 直答三兄弟（内容/资产/整包）共用外壳：begin 在途合并 → 未命中派独立拉取任务
-/// （任务与浏览器解耦，跳转掐断不伤入库）→ 等结果组装响应。
-/// Ok = (组装好的响应, "store")；Err = 最终 502（拉取放弃）。
-/// fetch 只写"这一族怎么拉"：参数 (url, 任务日志)，返回拉取 future 或预检错误
-/// （预检失败当场摘牌回 502，不派任务）。
+/// 直答三兄弟（内容/资产/整包）共用外壳：begin 在途合并 → 未命中派独立拉取任务（与浏览器解耦，跳转掐断不伤入库）→ 等结果组装。
+/// Ok = (响应, "store")；Err = 最终 502。fetch 只写怎么拉：返回拉取 future 或预检错误（预检失败当场摘牌回 502，不派任务）。
 async fn serve_via<F, Fut>(
     log: &LogFn,
     host: &str,
@@ -450,8 +434,7 @@ pub(crate) fn header_of(hdrs: &[Vec<String>], name: &str) -> Option<String> {
         .map(|p| p[1].clone())
 }
 
-/// 续期问询结果分类（纯函数供钉子）：304 续期（内容没变，只续保鲜期）、
-/// 200 覆盖（内容变了）、其余（404/403 等）回退整包重拉。
+/// 续期问询结果分类（纯函数供钉子）：304 续期（只续保鲜期）、200 覆盖、其余回退整包重拉。
 pub(crate) enum ProbeAction {
     Revalidate,
     Replace,
@@ -504,9 +487,8 @@ async fn fallback_pull(u: &str, h: &str, lg: &LogFn) -> Result<Cached, String> {
     })
 }
 
-/// 过期续期（管调）：登记在途（重复触发落空），独立任务带凭证问一句——
-/// 304 只续保鲜期、200 新内容覆盖、没凭证或问不出结果回退整包重拉。
-/// 任务与浏览器解耦：先顶上的旧版不受影响，这里无感后台执行。
+/// 过期续期（管调）：登记在途（重复触发落空），独立任务带凭证问一句——304 只续期、200 覆盖、其余回退整包重拉。
+/// 任务与浏览器解耦：先顶上的旧版不受影响，无感后台执行。
 pub(crate) fn revalidate(
     url: &str,
     host: &str,
@@ -553,8 +535,7 @@ pub(crate) fn revalidate(
 }
 // ---------- 响应构造与首页随请求入库 ----------
 
-/// 由 (状态, 字符串头对, 体) 重建响应：坏头对跳过。tag=Some 时打 x-gitport-cache 标。
-/// 缓存层唯一的响应构造器（命中回放、库存组装、分片交付共用）。
+/// 由 (状态, 字符串头对, 体) 重建响应（坏头对跳过）；缓存层唯一响应构造器，tag=Some 打 x-gitport-cache 标。
 pub(crate) fn response_from_strings(
     status: u16,
     hdrs: &[Vec<String>],
@@ -650,8 +631,7 @@ fn resp_no_store(headers: &http::HeaderMap) -> bool {
 /// 首页单条上限：解压后 2MB。
 const HOME_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-/// 首页门检（随请求写入侧）：解压后 ≤2MB、无 no-store、HTML 完整（</html>）、非闸门页。
-/// Some = 拒存原因。
+/// 首页门检（随请求写入侧）：无 no-store、HTML 完整（</html>）、非闸门页；Some = 拒存原因。
 fn home_reject_reason(
     bytes: &[u8],
     enc: &str,
@@ -670,8 +650,7 @@ fn home_reject_reason(
     None
 }
 
-/// 随请求入库（首页行）：收干这次请求自己的直连响应 → 门检 → 解压存明文（spawn_blocking
-/// 落盘，主路径零磁盘等待）→ 原响应照常交回浏览器（体与头原样，含压缩）。
+/// 随请求入库（首页行）：收干这次请求自己的直连响应 → 门检 → 解压存明文（spawn_blocking 落盘，主路径零磁盘等待）→ 原响应照常交回。
 /// 收体失败回 502（上游断了）；门检不过只记日志、响应照常交付。
 pub(in crate::server::mitm) async fn store_home_response(
     url: &str,
@@ -751,15 +730,14 @@ pub(crate) fn remove(url: &str, host: &str) {
     let _ = std::fs::remove_file(dir_for(host).join(crate::util::stable_hash16(url)));
 }
 
-/// keep 夹层定时清扫（管的定时清扫调）：mtime 超 7 天的清掉（沿用现状判据）。
+/// keep 夹层定时清扫（定时轮调）：mtime 超 7 天的清掉。
 pub(in crate::server::mitm) fn sweep_keep() {
     sweep_dir_by_age(&dir_for("github.com"), 7 * 24 * 60 * 60 * 1000);
 }
 
 // ---------- 资产行叫存：在途合并 + 独立任务分片拉取入库 ----------
 
-/// 资产行（githubassets）叫存：未命中登记在途（同 URL 并发等一份），独立任务走
-/// 分片拉取器整包拉取入库（下个访问者秒回）；防盗链域带 Referer。
+/// 资产行（githubassets）叫存：未命中登记在途（同 URL 并发等一份），独立任务走分片拉取器入库（下个访问者秒回）；防盗链域带 Referer。
 pub(in crate::server::mitm) async fn serve_assets(
     log: &LogFn,
     req: &hyper::Request<Incoming>,
@@ -804,8 +782,7 @@ pub(in crate::server::mitm) async fn serve_assets(
 
 // ---------- 整包直答（viewscreen）：存函数自己取通道、自己拉、超时自己管 ----------
 
-/// viewscreen 直答：**从通道池取通道（get_or_build），自己发一个不带 Range 的整包 GET
-/// （30s 停滞界自管，不蹭 get_direct 的预算与记账）**，拉完入库。
+/// viewscreen 直答：自己从通道池取通道（get_or_build）、发不带 Range 的整包 GET（停滞界自管，不蹭 get_direct 的预算与记账），拉完入库。
 pub(in crate::server::mitm) async fn serve_whole(
     log: &LogFn,
     _req: &hyper::Request<Incoming>,
@@ -843,8 +820,7 @@ type PendingTx = tokio::sync::watch::Sender<Option<Result<Cached, String>>>;
 static PENDING: LazyLock<Mutex<HashMap<String, PendingTx>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 在途合并原子原语：同 URL 有任务 = Joined（订阅）；没有 = Started（登记，调用方派任务）。
-/// 单锁内完成查+登，杜绝两请求同时 miss 各自派任务。
+/// 在途合并原子原语：同 URL 有任务 = Joined（订阅），没有 = Started（登记，调用方派任务）；单锁内查+登，杜绝并发双派。
 pub(crate) enum Begin {
     Joined(tokio::sync::watch::Receiver<Option<Result<Cached, String>>>),
     Started(tokio::sync::watch::Receiver<Option<Result<Cached, String>>>),
@@ -860,8 +836,8 @@ pub(crate) fn begin(url: &str) -> Begin {
     Begin::Started(rx)
 }
 
-/// 任务收尾：发结果给全部订阅者并摘牌；任务 panic 时 sender 随 task 析构，
-/// 订阅者 changed() 返回 Err 自行按失败处理，不会楔死。
+/// 任务收尾：发结果给全部订阅者并摘牌。
+/// 任务 panic 时 sender 随 task 析构，订阅者 changed() 返回 Err 按失败处理，不会楔死。
 pub(crate) fn finish(url: &str, res: Result<Cached, String>) {
     if let Some(tx) = lock(&PENDING).remove(url) {
         let _ = tx.send(Some(res));

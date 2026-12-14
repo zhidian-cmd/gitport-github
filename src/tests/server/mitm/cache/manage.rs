@@ -1,4 +1,4 @@
-//! 管的钉子：清扫节流（距上次超 10 分钟才触发、CAS 抢占只赢一个）、图片夹层宽限清扫、
+//! 管的钉子：清扫节流（距上次超 10 分钟才触发、CAS 抢占只赢一个）、图片夹层超龄清扫、
 //! keep mtime 清扫、首页过期条目删除。目录覆盖是进程级单值，全局状态用例共用一把锁串行。
 
 use super::super::store;
@@ -59,23 +59,21 @@ async fn sweep_if_due_claims_and_updates() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 宽限清扫：时间戳超"24h 保鲜期 + 7 天宽限"的残留删（31 天没人碰的冷条目），
-/// 25h（过期但宽限内）和 1h（新鲜）的保留。
+/// 清扫删线钉子：31 天无人访问的冷条目删，远未到线（25h/1h）的保留。
 #[test]
 fn sweep_images_grace_window() {
     let (dir, _g) = own_dir("grace");
-    // 头像保鲜期 24h：31h 前的时间戳 = 超宽限；25h 前 = 过期但宽限内；1h 前 = 新鲜。
     put_avatar(&dir, "https://avatars.githubusercontent.com/u/1", 25);
     put_avatar(&dir, "https://avatars.githubusercontent.com/u/2", 31 * 24);
     put_avatar(&dir, "https://avatars.githubusercontent.com/u/3", 1);
     store::sweep_images();
     assert!(
         dir.join(crate::util::stable_hash16("https://avatars.githubusercontent.com/u/1")).exists(),
-        "过期但宽限内的条目必须保留"
+        "未到 31 天删线的条目必须保留"
     );
     assert!(
         !dir.join(crate::util::stable_hash16("https://avatars.githubusercontent.com/u/2")).exists(),
-        "超保鲜期+7 天宽限的条目应被删"
+        "31 天无人访问的条目应被删"
     );
     assert!(
         dir.join(crate::util::stable_hash16("https://avatars.githubusercontent.com/u/3")).exists(),
@@ -107,8 +105,7 @@ fn remove_deletes_entry_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// keep 清扫（管的定时一轮）：mtime 超 7 天的清掉，新近的不动（沿用现状判据）。
-/// 目录覆盖下 dir_for 直接返回覆盖目录，文件写在覆盖根（与 store 测试同款风格）。
+/// keep 清扫钉子：mtime 超 7 天的清掉，新近的不动；目录覆盖下文件直接写在覆盖根。
 #[test]
 fn sweep_keep_deletes_only_old_mtime() {
     let (dir, _g) = own_dir("keep-sweep");

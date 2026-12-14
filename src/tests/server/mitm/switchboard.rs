@@ -1,5 +1,4 @@
-//! 总机钉子：缓存门的行限定（cache_row_open）——
-//! github.com 首页行要恰好 `/`；viewscreen 行要资产后缀（端点路径走直连）；其余行全域。
+//! 总机钉子：缓存门的行限定（cache_row_open）——github.com 首页要恰好 `/`，viewscreen 要资产后缀，其余全域。
 
 use crate::server::mitm::switchboard::cache_row_open;
 
@@ -12,8 +11,7 @@ fn home_row_limit_is_literal() {
     assert!(!cache_row_open("github.com", "/octocat/repo"));
 }
 
-/// viewscreen 行：js/css/font 后缀进缓存（大小写不敏感、query 不碍事），
-/// 无资产后缀的端点路径（/markdown/mermaid）不进缓存。
+/// viewscreen 行：资产后缀进缓存（大小写不敏感、query 不碍事），端点路径不进。
 #[test]
 fn viewscreen_row_limit_is_asset_suffix() {
     assert!(cache_row_open(

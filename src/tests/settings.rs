@@ -8,7 +8,7 @@ fn normalize_dir_collapses_separators() {
     assert_eq!(normalize_dir("  "), "");
 }
 
-/// 事故回归：旧档（downloadThreads:32 + 含手加镜像）parse 往返不得丢线程数与镜像。
+/// 旧档 parse 往返不得丢 downloadThreads 与 workerMirrors。
 #[test]
 fn parse_keeps_download_threads_and_mirrors() {
     let raw = r#"{

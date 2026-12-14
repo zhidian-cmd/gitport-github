@@ -1,5 +1,4 @@
-//! 总机：URL 级分诊单点，进门判一次即分流——下载转交/缓存门/直连。
-//! 缓存分诊（首页骨架/库存直答/分片）全在 cache::take 的 cache.get 里。
+//! 总机：URL 级分诊单点，进门判一次即分流——下载转交/缓存门/直连（缓存分诊在 cache::take）。
 use super::super::upstream::{empty_body, BoxBody, REQUEST_BUDGET};
 use super::super::upstream::{stream_on, ERR_BUDGET_TIMEOUT};
 use super::{cache, gh_defuse, mitm_unavailable, path_of, quiet, UpstreamInfo};
@@ -37,10 +36,8 @@ fn dl_takes(host: &str, path: &str) -> bool {
     h == "github.com" && path.contains("/releases/download/")
 }
 
-/// 缓存门的行限定：进缓存前各行自己的路径要求（进门判一次即分流——
-/// 注定不缓存的请求直接去直连，不进缓存绕一圈）。
-/// github.com 首页行要恰好 `/`；viewscreen 行要资产后缀（与类型门 js/css/font 对得上）；
-/// 其余行全域。
+/// 缓存门的行限定：注定不缓存的请求直接去直连，不进缓存绕一圈。
+/// github.com 首页行要恰好 `/`，viewscreen 行要资产后缀，其余行全域。
 fn cache_row_open(host: &str, path: &str) -> bool {
     if host == "github.com" {
         return path == "/" || path.is_empty();
@@ -76,8 +73,7 @@ pub(super) async fn dispatch(
             .unwrap();
         return Ok((resp, "telemetry"));
     }
-    // 转交下载器：GET 且无 Range 的发布资产/仓库压缩包 → 孤岛下载器落盘。
-    // 忙碌/未配目录/启动失败 → 原路 get_direct；popup 开 302 去工作台下载页，关 204 静默。
+    // 转交下载器：GET 且无 Range 的发布资产/仓库压缩包；转交不成落回下面的直连。
     if req.method() == Method::GET && !req.headers().contains_key("range") && dl_takes(host, path) {
         let url = format!(
             "https://{}{}",
@@ -100,12 +96,9 @@ pub(super) async fn dispatch(
                 .unwrap();
             return Ok((resp, "dlhandoff"));
         }
-        // 下载器忙/未配目录：继续走下面的直连，浏览器照常下载。
     }
-    // 缓存门：GET、不带 Range、不带 no-cache（强刷绕过缓存——现状规则），
-    // 且过各行的路径限定（判定单点 cache::gate_open + 上面的 cache_row_open）。
-    // 总机把这次请求的上游形态（out_body/info/replay）一并交给取：随请求行（首页）未命中时，
-    // 取借这条直连腿自己拉（含风控重试），总机的直连腿不再重复走；别的行忽略它。
+    // 缓存门：GET、无 Range、无 no-cache（强刷绕过），且过各行的路径限定。
+    // 上游形态随请求交给 cache::take：首页未命中时它借这条直连腿自取，直连腿不重复走。
     if cache::gate_open(req.method(), req.headers()) && cache_row_open(host, path) {
         match cache::take::get(log, req, out_body, host, path, info, replay).await {
             Some(Ok((resp, route))) => return Ok((resp, route)),
@@ -118,8 +111,7 @@ pub(super) async fn dispatch(
     resp.map(|r| (r, "direct"))
 }
 
-/// 直连腿全套：get_direct（通道/重试/记账）+ 风控页 gh_defuse 重试 + 兜底页。
-/// 总机直连腿与缓存门随请求行（首页）共用同一条腿，保证行为一致。
+/// 直连腿全套：get_direct + 风控页 gh_defuse 重试 + 兜底页；与缓存门随请求行共用同一条腿。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn direct_full(
     log: &LogFn,
@@ -167,8 +159,7 @@ pub(super) async fn direct_full(
 
 const SESSION_REQUEST_BUDGET: Duration = Duration::from_millis(2500); // 会话域响应头预算
 
-/// 响应头预算按 host 分类：静态/其他 2s（REQUEST_BUDGET），会话域 2.5s。
-/// （viewscreen 的直答不再走 get_direct——存函数自取通道自管 30s 停滞界。）
+/// 响应头预算按 host 分类：静态/其他 2s，会话域 2.5s。
 fn request_budget(host: &str) -> Duration {
     if crate::robot::host_class(host) == crate::robot::HostClass::Session {
         SESSION_REQUEST_BUDGET
@@ -237,8 +228,7 @@ fn note_reuse_failure(log: &LogFn, host: &str, ip: &str, why: &str, budget: Dura
     }
 }
 
-/// 直连腿：发请求与记账。重试名额按通道算：复用失败给一次重试，新通道首流失败
-/// 再给一次（失败 IP 已被记账暂缓，串发自动换下一个候选）；三个通道都败才认输。
+/// 直连腿：发请求与记账；复用失败与新通道首流失败各给一次重试（失败 IP 记账暂缓），全败才认输。
 pub(super) async fn get_direct(
     log: &LogFn,
     out: &hyper::Request<BoxBody>,

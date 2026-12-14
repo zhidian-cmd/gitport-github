@@ -1,5 +1,4 @@
 ﻿//! 上游工具房：h2 开流原语 + 镜像连接器 + 头规则 + 服务层共用体类型与预算。
-//! （原 protocol.rs 的"隔离层"名存实亡——mitm 与 robot 本就同时引用两处，故并档。）
 //! 通道账本在 pool/ledger.rs，搭建在 robot/，统一取用走 pool::get_or_build。
 use crate::pool::ledger::{conn_pool, now_secs, H2Upstream};
 use crate::robot::hands::Dialed;
@@ -212,14 +211,13 @@ pub fn h2_spawn_pump(
                 }
             }
         }
-        let _ = send.send_data(Bytes::new(), true); // 干净收尾: EOS
+        let _ = send.send_data(Bytes::new(), true);
         (log)(&format!("[上游] 请求体转发完成: {sent}B"));
     })
 }
 /* ---------- h1 发送原语（分片 h1 专路与镜像试探共用） ---------- */
 
-/// hyper h1 把 URI 原样上请求行且不自动补 Host：绝对-form 无 Host 会被服务端路由到
-/// 默认后端（实测 GitHub 边缘回 4B "OK"）。发送前改 origin-form + 显式补 Host。
+/// hyper h1 不自动补 Host，绝对-form 会被服务端路由到默认后端；发送前改 origin-form + 显式补 Host。
 pub(crate) fn h1_origin_form(mut req: hyper::Request<BoxBody>) -> Result<hyper::Request<BoxBody>, String> {
     let host = req
         .uri()
@@ -241,8 +239,7 @@ pub(crate) fn h1_origin_form(mut req: hyper::Request<BoxBody>) -> Result<hyper::
     Ok(req)
 }
 
-/// h1 发送栈：一条连接一个请求。连接随响应体用完即弃，本函数返回后发送端即弃，
-/// 连接任务读完体自灭。
+/// h1 发送栈：一条连接一个请求，连接随响应体用完即弃，连接任务读完体自灭。
 pub(crate) async fn h1_send(
     dialed: Dialed,
     req: hyper::Request<BoxBody>,
@@ -259,8 +256,7 @@ pub(crate) async fn h1_send(
     Ok(resp.map(|b| BoxBody::new(b.map_err(std::io::Error::other))))
 }
 
-/// Range GET 统一构造（下载器/分片共用）：GET + 浏览器 UA + Range（含端 first..=last）
-/// + extra 追加头（字节原样透传）。h2 客户端从 URI 取 :scheme/:authority/:path——直接用绝对 URL。
+/// Range GET 统一构造（下载器/分片共用）：GET + 浏览器 UA + Range + extra 头；用绝对 URL（h2 从 URI 取 :authority）。
 pub fn get_range(
     url: &str,
     first: u64,
@@ -300,21 +296,20 @@ fn accepts_token<B>(req: &hyper::Request<B>, token: &str) -> bool {
             continue;
         };
         if rest.is_empty() {
-            return true; // 裸 token = 默认接受
+            return true;
         }
         let Some(params) = rest.strip_prefix(';') else {
             continue; // 前缀误中（"gzipx" 之于 "gzip"），跳过
         };
         for kv in params.split(';') {
             if let Some(q) = kv.strip_prefix("q=") {
-                // q=0 / 0.0 / 0.000 = 明确拒绝
                 let zero = q == "0"
                     || q.strip_prefix("0.")
                         .is_some_and(|rest| rest.chars().all(|c| c == '0'));
                 return !zero;
             }
         }
-        return true; // 有 token 无 q 参数 = 接受
+        return true;
     }
     false
 }
@@ -328,8 +323,6 @@ pub fn accepts_gzip<B>(req: &hyper::Request<B>) -> bool {
 pub fn accepts_brotli<B>(req: &hyper::Request<B>) -> bool {
     accepts_token(req, "br")
 }
-
-/// 编码档：br 优先、gzip 兜底、否则 identity；强制编码与缓存解析同源。
 
 /// 重写上游请求：绝对 URL 化 + 剥代理头；嗅探型 host 强制压缩协商。
 pub fn upstream_request<B>(
@@ -387,7 +380,7 @@ pub fn prepend_body(prefix: Vec<bytes::Bytes>, tail: BoxBody) -> BoxBody {
     BoxBody::new(http_body_util::StreamBody::new(stream))
 }
 
-/* ---------- 服务层共用体类型：体别名与构造器、请求预算（原 protocol.rs 并档） ---------- */
+/* ---------- 服务层共用体类型：体别名与构造器、请求预算 ---------- */
 
 pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
 pub type Incoming = hyper::body::Incoming;

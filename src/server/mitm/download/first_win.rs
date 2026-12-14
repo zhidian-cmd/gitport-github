@@ -1,5 +1,4 @@
-//! 首包胜出（codeload 专用）：这类包不认 Range，切段全灭；改为多源普通 GET，
-//! 首帧先到者赢、其余掐断，赢家一条流从头写到尾。
+//! 首包胜出（codeload 专用）：这类包不认 Range，切段全灭；改为多源普通 GET，首帧先到者赢、其余掐断，赢家一条流写到底。
 
 use super::HEAD_BUDGET;
 use crate::pool::ledger::H2Upstream;
@@ -26,8 +25,7 @@ pub(crate) enum FirstFrame {
     Timeout,
 }
 
-/// 限时等首个非空数据帧（探路与首包胜出共用的内核）：空帧（h2 头帧）跳过，
-/// 错误/流尽/超时即收手。body 所有权进出——首包胜出要把体移交给赢家，原样奉还。
+/// 限时等首个非空数据帧（探路与首包胜出共用）：空帧（h2 头帧）跳过，错误/流尽/超时收手；body 所有权原样奉还。
 pub(crate) async fn first_data_frame(body: BoxBody, deadline: Instant) -> (FirstFrame, BoxBody) {
     let mut body = body;
     loop {
@@ -71,8 +69,7 @@ fn has_token(url: &str) -> bool {
     })
 }
 
-/// 请求带一个超大固定 Range（end 远超任何文件大小）：各家要么回 200+Content-Length、
-/// 要么回 206+Content-Range，响应头都带总长，体照常给整文件。一个请求同时拿总长和体。
+/// 超大固定 Range：响应头必带总长（200 或 206 形态），一个请求同时拿总长和整文件体。
 const RANGE_END: u64 = 1_000_000_000;
 
 /// 从响应头读总长：206 看 Content-Range 的 `/总长`，200 看 Content-Length；都没有返回 0。
@@ -167,8 +164,7 @@ async fn race(chans: Vec<(usize, H2Upstream, String)>, log: &LogFn) -> Result<Fi
 /// 首包胜出整条下载：赢家从首帧写到尾；半路断就整条重来一次。
 pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     super::TOTAL_DONE.store(0, Ordering::Relaxed);
-    // 独立速度采样：每 100ms 读一次总落盘字节，差值 ÷ 实际经过时间。
-    // 字节不涨速度就归零，不再被一大帧撑出的旧值顶在半空。
+    // 独立速度采样：每 100ms 读总落盘字节算速度，字节不涨即归零。
     let _sampler = super::spawn_speed_sampler(|speed, _| super::set_status(|s| s.speed = speed));
 
     // 源清单 + 探路：带 token 的私有包只走直连（不给镜像），其余走公共入口。

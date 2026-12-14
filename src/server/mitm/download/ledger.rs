@@ -1,6 +1,5 @@
-//! 段账本：唯一的调度真值（主循环独占，worker 只报事件）。不变量（测试钉死）：
-//! 段表按起点首尾相接覆盖 [head,total)；每个未下字节只在无主段或某持有者的 [cursor,end) 里；
-//! 每字节至多写一次（游标只进不退）。进度/剩余/完成全从账本推导，无影子状态。
+//! 段账本：唯一调度真值（主循环独占，worker 只报事件）。不变量（测试钉死）：段表首尾相接覆盖 [head,total)，
+//! 每字节至多写一次（游标只进不退）；进度/剩余/完成全从账本推导，无影子状态。
 
 #[cfg(test)]
 #[path = "../../../tests/server/mitm/download_ledger.rs"]
@@ -75,8 +74,7 @@ impl Ledger {
         self.done() == self.total
     }
 
-    /// 起步均分注入：把无主段整体替换为给定分段（首尾相接覆盖同区间）。
-    /// 只允许在无人持有时调用（起步态）。
+    /// 起步均分注入：无主段整体替换为给定分段；只允许在无人持有时调用（起步态）。
     pub fn seed(&mut self, spans: Vec<(u64, u64)>) {
         debug_assert!(self.spans.iter().all(|s| s.holder.is_none()));
         self.spans = spans
@@ -95,8 +93,7 @@ impl Ledger {
             .map(|s| (s.start, s.end, s.cursor))
     }
 
-    /// 派发登记：无主段 [start, …) 交给 holder。不存在/已有主/已完 → false。
-    /// 这是不变量②的落点：assign 即入账，不存在账本外状态。
+    /// 派发登记：无主段交给 holder，不存在/已有主/已完 → false；assign 即入账，无账本外状态。
     pub fn assign(&mut self, start: u64, holder: u32) -> bool {
         let Some(s) = self.spans.iter_mut().find(|s| s.start == start) else {
             return false;
@@ -108,14 +105,12 @@ impl Ledger {
         true
     }
 
-    /// 切尾产物插回账本为无主段。段须首尾相接不重叠，起点相同或区间相交即拒绝返 false；
-    /// 重叠会让两条流写同一字节区间，调用方须据此停派发。
+    /// 切尾产物插回为无主段；起点相同或区间相交即拒绝（重叠=两条流写同一区间），调用方须停派发。
     pub fn insert_unowned(&mut self, start: u64, end: u64) -> bool {
         if end <= start {
             return false;
         }
         if self.spans.iter().any(|s| {
-            // 起点重复，或区间 [start,end) 与 [s.start,s.end) 相交（半开区间）。
             s.start == start || (start < s.end && s.start < end)
         }) {
             return false;
@@ -126,12 +121,10 @@ impl Ledger {
         true
     }
 
-    /// 续传时把游标对齐到文件已有长度。Written 事件可能滞后/丢失，以磁盘为准，
-    /// 保证账本游标 == 文件已覆盖字节，杜绝账本说完成而文件有洞。
+    /// 游标对齐到文件已有长度：以磁盘为准，杜绝账本说完成而文件有洞。
     pub fn resume(&mut self, holder: u32, start: u64, have: u64) -> bool {
         if let Some(s) = self.spans.iter_mut().find(|s| s.holder == Some(holder) && s.start == start) {
-            // 游标只进不退：文件长度比账本多就追上（纠正 Written 丢失），
-            // 比账本少就保留（切尾已钳过的游标不许回退）。
+            // 游标只进不退：磁盘多则追上（纠 Written 丢失），磁盘少则保留（已钳游标不回退）。
             let disk = (start + have).clamp(s.start, s.end);
             s.cursor = s.cursor.max(disk);
             true
@@ -140,8 +133,7 @@ impl Ledger {
         }
     }
 
-    /// 上报写入 n 字节：按 (holder,段起点) 精确匹配推进游标。带段起点防错投——
-    /// 迟到的旧段事件不能推新段游标；匹配不到（已切走/重派）即作废。
+    /// 上报写入 n 字节：按 (holder, 段起点) 精确匹配推进游标，防迟到旧段事件错投新段。
     pub fn written(&mut self, holder: u32, start: u64, n: u64) {
         if let Some(s) = self.spans.iter_mut()
             .find(|s| s.holder == Some(holder) && s.start == start)
@@ -165,8 +157,7 @@ impl Ledger {
         }
     }
 
-    /// 切尾：持有者段终点缩到 new_end（不小于游标——已写的字节不回吐），
-    /// 余量 [new_end, 旧end) 作为 Tail 返回（可能长度 0 = 没得切）。
+    /// 切尾：段终点缩到 new_end（不小于游标，已写不回吐）；余量作为 Tail 返回（0 = 没得切）。
     pub fn shrink(&mut self, holder: u32, new_end: u64) -> Tail {
         let Some(s) = self.spans.iter_mut().find(|s| s.holder == Some(holder)) else {
             return Tail { start: 0, end: 0 };

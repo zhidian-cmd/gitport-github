@@ -1,10 +1,5 @@
-//! 缓存层封面：缓存实例（根目录）、URL 表、内容资格表、缓存门准入；声明子文件。
-//! 子文件：entry（条目格式）、take（取主流程）、store（库存夹层+首页随请求入库+续期）、
-//! fetch（分片拉取器+整包拉取）、manage（按需唤起的清扫包）。
-//! 管无常驻任务：取命中时顺手判过期（过期唤起续期/删除），清扫按节流唤起。
-//!
-//! 调用方向只有一条：总机 → 取(take) → 存(store) → 拉取器(fetch) → 通道池/上游；
-//! 取命中过期当场唤起存的续期/删除；管只剩节流清扫与超量淘汰。
+//! 缓存层封面：缓存实例（根目录）、URL 表、内容资格表、缓存门准入；子文件 entry/take/store/fetch/manage。
+//! 调用方向只有一条：总机 → 取(take) → 存(store) → 拉取器(fetch) → 通道池/上游；管无常驻任务，过期与清扫按需唤起。
 
 pub(in crate::server::mitm) mod entry;
 pub(in crate::server::mitm) mod manage;
@@ -19,16 +14,14 @@ const MEDIA_EXTS: &[&str] = &[
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp4", ".webm", ".mov",
 ];
 
-/// 内容资格表：URL 表没命中的请求里，哪些还算"内容类"。域级全域（githubassets/
-/// viewscreen/camo）已全部进 URL 表，这里只剩媒体后缀路径判断（query 不算）。
+/// 内容资格表：URL 表没命中的请求里，剩媒体后缀路径判断（域级全域已进 URL 表，query 不算）。
 pub(in crate::server::mitm) fn takes(path_with_query: &str) -> bool {
     let path = path_with_query.split('?').next().unwrap_or("");
     let lower = path.to_ascii_lowercase();
     MEDIA_EXTS.iter().any(|e| lower.ends_with(e))
 }
 
-/// 缓存门准入：GET、不带 Range、不带 no-cache（强刷要绕过缓存——现状规则）。
-/// 总机缓存门按此判定，测试钉住边界。
+/// 缓存门准入：GET、不带 Range、不带 no-cache（强刷必须绕过缓存）。
 pub(in crate::server::mitm) fn gate_open(method: &http::Method, headers: &http::HeaderMap) -> bool {
     method == http::Method::GET
         && !headers.contains_key("range")
@@ -41,12 +34,10 @@ pub(in crate::server::mitm) fn gate_open(method: &http::Method, headers: &http::
 
 // ---------- 缓存实例 ----------
 
-/// 缓存根目录（.cache/）。启动时由启动处给定。
-/// 管无常驻任务——过期处理由取命中时按需唤起（见 take.rs），清扫按节流唤起（见 manage.rs）。
+/// 缓存根目录（.cache/），启动时给定。
 static CACHE_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-/// 启动时装根目录。不 spawn 任何任务——
-/// 过期处理与清扫都在请求路径上按需唤起，启动期零异步依赖。
+/// 启动时装根目录，不 spawn 任何任务（过期/清扫都在请求路径上按需唤起，启动期零异步依赖）。
 pub(crate) fn init(root: std::path::PathBuf, log: crate::util::LogFn) {
     let _ = CACHE_ROOT.set(root);
     log("[缓存] 实例就绪");

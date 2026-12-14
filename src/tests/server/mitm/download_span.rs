@@ -50,8 +50,7 @@ fn view(id: u32, speed: f64, pos: u64, end: u64) -> ChanView {
 
 #[test]
 fn cuts_align_every_stream_to_min_ect() {
-    // 三通道速度同为 1MB/s：min_ect = 200KB÷1MB/s = 0.1953125s。
-    // id1、id2 的 ect 超线 → 全部切到 pos + 0.1953125×1MB，全场与 id0 同刻完工。
+    // 三通道同速 1MB/s：全部切到 pos + min_ect×速度，全场与 id0 同刻完工。
     let cands = vec![
         view(0, MB as f64, 0, 200 * 1024),
         view(1, MB as f64, 200 * 1024, MB),
@@ -67,9 +66,7 @@ fn cuts_align_every_stream_to_min_ect() {
 
 #[test]
 fn cuts_slow_to_min_ect() {
-    // 慢通道 ect 远超对齐线：切到 pos + min_ect×速度。
-    // A: 100KB/s 持 8MB → ect 80s；B: 10MB/s 持 1MB → ect 0.1s。
-    // 对齐线 = 0.1s → A 切到 pos + 0.1×100KB = 10KB。
+    // 慢通道 A(100KB/s) 的 ect 远超快通道 B(10MB/s) 的对齐线 → A 切到 pos + 0.1s×100KB = 10KB。
     let cands = vec![
         view(0, 100.0 * 1024.0, 0, 8 * MB),
         view(1, 10.0 * MB as f64, 8 * MB, 9 * MB),
@@ -90,8 +87,7 @@ fn single_channel_never_cuts() {
 
 #[test]
 fn trickle_straggler_still_cut() {
-    // 慢通道持大段：必被切、只留豁免线份——没有字节下限，
-    // 涓流钉死大段是 97.2% 停滞的根因，min_ect 锚定从构造上消灭它。
+    // 慢通道持大段必被切、只留豁免线份——没有字节下限，涓流钉死大段从构造上被 min_ect 消灭。
     let straggler = vec![
         view(0, 100.0 * 1024.0, 0, 8 * MB),
         view(1, 9900.0 * 1024.0, 8 * MB, 9 * MB),
@@ -107,7 +103,6 @@ fn trickle_straggler_still_cut() {
 fn cuts_from_current_position_not_span_start() {
     // 切点从已写位置起算：A 已下到 5MB（段 [0,30)），对齐线份 10MB÷3 ≈ 3.33MB → 切点 = 5+3.33 = 8.33MB。
     let cands = vec![view(0, MB as f64, 5 * MB, 30 * MB), view(1, 3.0 * MB as f64, 30 * MB, 40 * MB)];
-    // min_ect = B 的 10MB÷3MB/s ≈ 3.33s → A 切到 5MB + 3.33MB。
     let cuts = plan_cuts(&cands);
     assert_eq!(cuts.len(), 1);
     assert_eq!(cuts[0].0, 0);

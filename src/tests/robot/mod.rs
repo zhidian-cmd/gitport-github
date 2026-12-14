@@ -58,7 +58,6 @@ fn host_classes_split_race_and_session() {
     ] {
         assert_eq!(host_class(h), HostClass::Session, "{h} 应归串发域");
     }
-    // raw.github.com 归串发域，raw.githubusercontent.com 归竞速域。
     assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Race);
 }
 

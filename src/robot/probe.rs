@@ -1,5 +1,4 @@
-//! IP 串发测速：全部节点 IP 串发建通道（TCP+TLS），建连耗时即延迟，逐个掐断。
-//! latency 落盘 routes.json 并清游标；排序由 latency 升序 + 同 IP 互避接管。
+//! IP 串发测速：全部节点 IP 串发建通道，建连耗时即延迟；latency 落盘 routes.json 并清游标。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;

@@ -37,16 +37,15 @@ fn on_by_default() -> bool {
     true
 }
 
-/// 首启内置 10 家镜像，按实测吞吐选家、失败顺延，删后不再出现。
+/// 首启内置镜像默认表：失败顺延，用户删后不再出现。
 fn default_worker_mirrors() -> Vec<WorkerMirror> {
     [
-        ("https://gh-proxy.org", ""), // 788ms
-        ("https://gh-proxy.com", ""), // 822ms
-        ("https://ghgo.de5.net", ""), // 950ms
-        ("https://gh.meali.top", ""), // 1011ms
-        ("https://gh.dpik.top", ""), // 1064ms
-        ("https://ghproxy.icu", ""), // 1070ms
-        // 以下 4 家带模板。
+        ("https://gh-proxy.org", ""),
+        ("https://gh-proxy.com", ""),
+        ("https://ghgo.de5.net", ""),
+        ("https://gh.meali.top", ""),
+        ("https://gh.dpik.top", ""),
+        ("https://ghproxy.icu", ""),
         ("https://v4.gh-proxy.org", "{mirror}/{url}"),
         ("https://v6.gh-proxy.org", "{mirror}/{url}"),
         ("https://cdn.gh-proxy.org", "{mirror}/{url}"),
@@ -62,15 +61,14 @@ fn default_worker_mirrors() -> Vec<WorkerMirror> {
     .collect()
 }
 
-/// 进程内设置真源：单锁整包（读为短临界区，单机负载无感）。
-/// 注意：持 state() 守卫期间不得再调任何读设置的函数（同线程锁不可重入）。
+/// 进程内设置真源，单锁整包；持 state() 守卫期间不得再调任何读设置的函数（同线程锁不可重入）。
 static SETTINGS: OnceLock<Mutex<SettingsFile>> = OnceLock::new();
 static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// 启动读 settings.json 失败即置位：本会话设置层拒绝写入，宁可不保存也不拿缺省值覆盖用户文件。
 static LOAD_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn state() -> std::sync::MutexGuard<'static, SettingsFile> {
-    // load 前的兜底初值：downloadPopup 默认开、镜像表铺内置 10 家（与旧版逐字段初始化一致）。
+    // load 前的兜底初值：downloadPopup 默认开、镜像表铺内置默认。
     SETTINGS
         .get_or_init(|| {
             Mutex::new(SettingsFile {
@@ -108,18 +106,16 @@ pub fn set_github_pac(on: bool) -> Result<(), String> {
     save_with_rollback(|| state().github_pac, |v| state().github_pac = v, on)
 }
 
-/// 下载器通道数上限（旧档 0=按文件大小自动，UI 档位 8/16/32 封顶 32）；settings.json 手改生效。
+/// 下载器通道数上限（0=按文件大小自动，UI 档位封顶 32）；settings.json 手改生效。
 pub fn download_threads() -> u32 {
     state().download_threads
 }
 
-/// 上次使用的下载保存目录。
 pub fn download_path() -> String {
     state().download_path.clone()
 }
 
-/// 保存下载目录（UI 选择或手填后调用）；入口统一清洗：统一反斜杠、
-/// 折叠连续分隔符（保留 UNC 开头的 `\\`）、去尾分隔符（保留 `C:\` 根）。
+/// 保存下载目录（UI 选择或手填后调用），入口先经 normalize_dir 清洗。
 pub fn set_download_path(p: String) -> Result<(), String> {
     save_with_rollback(
         || state().download_path.clone(),
@@ -172,7 +168,7 @@ pub fn set_download_done_hide_window(on: bool) -> Result<(), String> {
     )
 }
 
-/// 线程数写入（0=自动），settings.json 持久化。
+/// 线程数写入（0=自动）。
 pub fn set_download_threads(n: u32) -> Result<(), String> {
     save_with_rollback(
         || state().download_threads,
@@ -320,7 +316,7 @@ fn force_pac_flag() -> Result<(), String> {
     if flags & (PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT)
         == (PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT)
     {
-        return Ok(()); // 已经是 直连+PAC
+        return Ok(());
     }
     force_conn_flags(flags | PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_DIRECT)
 }
@@ -334,14 +330,13 @@ pub fn ensure_system_proxy() -> Result<String, String> {
         // 备份判定以 last_pac 认自己的残留，不用 is_our_pac。
         let last = state().last_pac.clone();
         if should_backup_foreign(&cur, &pac, &last) {
-            state().proxy_backup = cur.clone(); // 备份用户自己的设置
+            state().proxy_backup = cur.clone();
         }
         // 不走 cur == pac 早退：重复设置无副作用。
         let note =
             match apply_conn_options(PROXY_TYPE_DIRECT | PROXY_TYPE_AUTO_PROXY_URL, Some(&pac)) {
                 Ok(()) => "已接管".to_string(),
                 Err(code) => {
-                    // 调用失败时退回直接补 PAC 位。
                     force_pac_flag().map_err(|e| {
                         format!("InternetSetOption 失败(Win32 {code})，补 PAC 位也失败: {e}")
                     })?;
@@ -352,7 +347,7 @@ pub fn ensure_system_proxy() -> Result<String, String> {
         mirror_auto_config_url(Some(&pac));
         // 回读确认镜像值写入；未写入时连接级仍生效，需在返回值说明。
         let mirrored = get_auto_config_url(&key).trim() == pac.trim();
-        state().last_pac = pac.clone(); // 记下我们写的
+        state().last_pac = pac.clone();
         refresh_wininet();
         let git_note = ensure_git_proxy();
         save_logged();
@@ -502,7 +497,6 @@ pub fn set_window_rect(l: i32, t: i32, w: i32, h: i32) -> Result<(), String> {
 
 /// 开关统一写法：存内存+落盘；落盘失败回滚内存（SAVE_LOCK 全程持锁，prev 即真前值）。
 fn save_with_rollback<T>(get: impl Fn() -> T, set: impl Fn(T), val: T) -> Result<(), String> {
-    // 改内存与写盘须持同一把锁。
     let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let prev = get();
     set(val);
@@ -513,7 +507,6 @@ fn save_with_rollback<T>(get: impl Fn() -> T, set: impl Fn(T), val: T) -> Result
     Ok(())
 }
 
-/// 布尔开关写法：存内存+落盘，失败回滚。
 pub fn set_close_to_tray(on: bool) -> Result<(), String> {
     save_with_rollback(|| state().close_to_tray, |v| state().close_to_tray = v, on)
 }
@@ -549,7 +542,7 @@ impl LastIpTable {
     }
 }
 
-// 全新安装也铺满键位，落盘为 6 个空串而非空对象。
+// 全新安装也铺满键位，落盘为空串而非空对象。
 impl Default for LastIpTable {
     fn default() -> Self {
         Self::from_marks(std::iter::empty::<(String, String)>())
@@ -614,7 +607,6 @@ where
                 },
                 One::Full(m) => m,
             };
-            // 与界面同校验：只收 https、无空格，去尾斜杠。
             let url = sanitize_mirror_url(&m.url)?;
             Some(WorkerMirror {
                 url,
@@ -643,7 +635,7 @@ struct SettingsFile {
     /// 上次使用的下载保存目录。
     #[serde(deserialize_with = "lenient")]
     download_path: String,
-    /// 浏览器下载转交后是否弹出进度页（camelCase 落盘为 downloadPopup）。
+    /// 浏览器下载转交后是否弹出进度页。
     #[serde(deserialize_with = "lenient")]
     download_popup: bool,
     /// 浏览器转交的下载完成后自动收窗（缩回托盘，代理不停）；UI 手输不受影响。
@@ -667,8 +659,7 @@ fn settings_path() -> PathBuf {
     exe_dir().join("settings.json")
 }
 
-/// 坏 JSON 捞回：按 key:value 找到值起点，交给 serde_json 流式解析器解一个 String
-/// （转义解码自带；截断/非字符串/缺字段一律 None，绝不编造）。
+/// 坏 JSON 捞回单个字符串字段：按 key:value 定位后交给 serde_json 流式解析，截断/非字符串一律 None，绝不编造。
 fn salvage_str_field(raw: &str, key: &str) -> Option<String> {
     let pat = format!("\"{key}\"");
     let rest = &raw[raw.find(&pat)? + pat.len()..];
@@ -729,8 +720,7 @@ pub fn load() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             save_logged();
         }
-        // 读失败绝不静默（否则内存缺省值会在后续保存时整包顶掉用户文件）：
-        // 置拒绝写标志，本会话设置层只读不写，crash.log 留痕。
+        // 读失败绝不静默：置拒绝写标志，本会话设置层只读不写（否则缺省值会在后续保存时整包顶掉用户文件）。
         Err(e) => {
             LOAD_FAILED.store(true, Ordering::Relaxed);
             crate::logger::crash(&format!(
@@ -748,7 +738,6 @@ pub fn load() {
 /// 测试诊断用小解析器。
 #[cfg(test)]
 fn parse(raw: &str) -> SettingsFile {
-    // serde_json 不认 UTF-8 BOM。
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     serde_json::from_str(raw).unwrap_or_default()
 }
@@ -823,8 +812,7 @@ const GIT_PROXY_KEYS: &[&str] = &["http.proxy", "https.proxy"];
 /// 备份两段的分隔符。
 const GIT_BACKUP_SEP: char = '\u{1}';
 
-// ---- git 全局配置：直接编辑 ~/.gitconfig ----
-// 直接编辑文件避免 git.exe 子进程崩溃(0xc0000142)；只动 8 个键，解析失败只读不动。
+// git 全局配置直接编辑 ~/.gitconfig，避免 git.exe 子进程崩溃(0xc0000142)；只动白名单键，解析失败只读不动。
 
 /// git 全局配置路径：GIT_CONFIG_GLOBAL > HOME > USERPROFILE。
 fn git_config_path() -> Option<PathBuf> {
@@ -856,9 +844,7 @@ struct GitEntry {
     raw: String,
 }
 
-/// 转义解码核心：对 Chars 流就地解 \\ \" \n \t \b（sub=true 只认 \\ \"，同 git 段头子节）。
-/// terminator=Some(c) 时遇未转义 c 即收束（引号段的 `"`）；None 一路解到流尾（裸值）。
-/// ctx 进错误文案（引号段带定位，裸值为空）。返回 (内容, 是否以终止符收束)。
+/// 转义解码核心：sub=true 只认 \\ \"（同 git 段头子节）；terminator=Some 时遇未转义 c 即收束，None 解到流尾（裸值）。
 fn unescape_into(
     it: &mut std::str::Chars<'_>,
     sub: bool,
@@ -889,8 +875,7 @@ fn git_unescape(s: &str) -> Result<String, String> {
     Ok(unescape_into(&mut s.chars(), false, None, "")?.0)
 }
 
-/// 引号段逐字符读取：读到未转义的 `"` 为止，内嵌转义就地解码。
-/// 全值表含 \n \t \b（sub=false）；段头子节只认 \\ 与 \"（sub=true）。返回 (内容, 引号后余文)。
+/// 引号段读取：读到未转义的 `"` 为止，内嵌转义就地解码（sub=true 为段头子节，只认 \\ \"）。
 fn read_quoted<'a>(s: &'a str, sub: bool, what: &str, body: &str) -> Result<(String, &'a str), String> {
     let mut it = s.chars();
     let (out, closed) = unescape_into(&mut it, sub, Some('"'), &format!("[{what}] {body:?}"))?;
@@ -1142,7 +1127,7 @@ fn git_pairs(entries: &[GitEntry]) -> Vec<(String, String)> {
     out
 }
 
-/// 读全局键值：多值键取最后（同 --list/--get），文件不存在=空。
+/// 读全局键值 map，文件不存在=空。
 fn git_map() -> Result<HashMap<String, String>, String> {
     let entries = git_load_entries()?;
     let mut m = HashMap::new();
@@ -1167,8 +1152,7 @@ fn git_load_entries() -> Result<Vec<GitEntry>, String> {
     }
 }
 
-/// 按字节清理：只删目标键且值是我们写的整行，其余字节原样；仅 git_map() 失败时兜底。
-/// 行识别复用 git_parse_line（与读取方 git_map 同一道工序）；解析不了的行原样保留。
+/// 按字节清理（git_map 失败时兜底）：只删值是我们写的整行，其余字节原样，解析不了的行原样保留。
 fn git_byte_scrub(path: &Path) -> Result<bool, String> {
     let raw = std::fs::read(path).map_err(|e| format!("读 .gitconfig 失败({e})"))?;
     let ours = git_proxy_url();
@@ -1196,7 +1180,7 @@ fn git_byte_scrub(path: &Path) -> Result<bool, String> {
                 let ours_line = (GIT_PROXY_KEYS.contains(&full.as_str()) && value == ours)
                     || (GIT_CA_KEYS.contains(&full.as_str()) && value == ca_str);
                 if ours_line {
-                    touched = true; // 丢整行
+                    touched = true;
                 } else {
                     out.extend_from_slice(line);
                 }
@@ -1217,7 +1201,7 @@ fn git_save_entries(path: &Path, entries: &[GitEntry]) -> Result<(), String> {
         .map_err(|e| format!("写 .gitconfig 失败({e})"))
 }
 
-/// 写一个全局键（替换最后一次出现）。改动才落盘。
+/// 写一个全局键（替换最后一次出现），改动才落盘。
 fn git_set_key(key: &str, value: &str) -> Result<(), String> {
     let Some(path) = git_config_path() else {
         return Err("找不到 git 全局配置位置".into());
@@ -1419,7 +1403,6 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// 镜像注册表（settings.json 永久记录）。
 pub fn worker_mirrors() -> Vec<WorkerMirror> {
     state().worker_mirrors.clone()
 }
@@ -1441,13 +1424,13 @@ pub fn set_worker_mirrors(list: Vec<WorkerMirror>) -> Result<Vec<String>, String
         for w in list {
             let u = w.url.trim().trim_end_matches('/');
             if u.is_empty() {
-                continue; // 未填完的空行直接忽略
+                continue;
             }
             let Some(u) = sanitize_mirror_url(u) else {
                 return Err(format!("镜像地址须以 https:// 开头且不含空格: {u}"));
             };
             if norm.iter().any(|x| x.url == u) {
-                continue; // 去重
+                continue;
             }
             // 同 URL 旧条目的模板与探测结论须保留。
             let (old_tpl, old_bad) = old_snapshot

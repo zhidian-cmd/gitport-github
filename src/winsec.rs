@@ -1,5 +1,4 @@
-//! Windows 文件 ACL 收紧：ca.key 与 settings.json 只授当前用户与 SYSTEM（私钥可读即可伪造叶子证书）。
-//! 用原生 SetNamedSecurityInfoW，零子进程（icacls 在关机时序会弹 0xc0000142）。
+//! 文件 ACL 收紧：ca.key 与 settings.json 只授当前用户与 SYSTEM（私钥可读即可伪造叶子证书）；原生 SetNamedSecurityInfoW 零子进程（icacls 关机时序会弹 0xc0000142）。
 
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{
@@ -56,7 +55,6 @@ fn restrict(path: &str, rights: u32, inheritance: ACE_FLAGS) -> Result<(), Strin
             return Err(format!("构建新 DACL 失败: {}", ret.0));
         }
 
-        // 4) 落盘：PROTECTED_DACL_SECURITY_INFORMATION 断继承。
         let ret = SetNamedSecurityInfoW(
             &HSTRING::from(path),
             SE_FILE_OBJECT,

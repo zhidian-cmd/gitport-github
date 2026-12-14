@@ -1,14 +1,12 @@
-//! 流字典（来源工厂+流记录+注册表，主流程独占）。只管流与测速记账；
-//! 段区间/游标的唯一真值在 ledger.rs。连接归池子按 IP 共享，流不攥句柄、现取现用，
-//! 出错只弃这条流、不摘连接（同源其他流照用）。
+//! 流字典（来源工厂+流记录+注册表，主流程独占）：只管流与测速记账，段区间/游标唯一真值在 ledger.rs；
+//! 连接归池子共享，流不攥句柄、现取现用，出错只弃流不摘连接（同源其他流照用）。
 
 use crate::server::upstream::BoxBody;
 use std::fs::File;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// 一条流的状态（主流程独占读写，无子任务）。段区间/游标不存这里——每帧向账本要边界、
-/// 写多少进多少，切尾/扩容只改账本，无第二份可漂移状态。
+/// 一条流的状态（主流程独占读写）；段区间/游标不存这里，每帧向账本要边界，无第二份可漂移状态。
 pub(crate) struct ChanRec {
     /// 全局 id（= 账本持有者 id），单调递增，删除后不复用。
     pub(crate) id: u32,
@@ -44,13 +42,11 @@ pub(crate) struct ChanRec {
     pub(crate) span_t0: Instant,
 }
 
-/// 稳态窗口最短时长（= 一拍 500ms）：未满一拍不出速度。
-/// 否则首字节瞬间"产出÷ε"会出假尖峰，把修正/派发带沟里。
+/// 未满一拍不出速度：否则首字节瞬间"产出÷ε"出假尖峰，带歪修正/派发。
 const MIN_STEADY_WINDOW: Duration = Duration::from_millis(500);
 
 impl ChanRec {
-    /// 距首字节的时长。首字节时刻 = given_at + ttfb_ms（on_frame 收首帧即记，逐帧真值）；
-    /// 无首字节 = 0。
+    /// 距首字节时长（首字节时刻 = given_at + ttfb_ms，on_frame 收首帧即记）；无首字节 = 0。
     fn since_first_byte(&self) -> Duration {
         match (self.given_at, self.ttfb_ms) {
             (Some(given), Some(t)) => Instant::now().duration_since(given + Duration::from_millis(t)),
@@ -58,10 +54,8 @@ impl ChanRec {
         }
     }
 
-    /// 速度对外 = 稳态实测：首字节后的累计产出 ÷ 距首字节时长。
-    /// 产出取账本真值 written（逐帧维护），不依赖采样拍——流在两拍之间传完、
-    /// 快镜像一拍内传完，都记得上。无首字节或窗口未满一拍 = 0，不参与派发候选；
-    /// 停摆时 written 不涨、时长在涨，速度诚实衰减归零——没有任何估计尾巴。
+    /// 速度 = 首字节后累计产出（账本真值 written，不依赖采样拍）÷ 距首字节时长；
+    /// 无首字节或窗口未满一拍 = 0 不参与派发候选，停摆时诚实衰减归零。
     pub(crate) fn rate(&self) -> f64 {
         let elapsed = self.since_first_byte();
         if elapsed < MIN_STEADY_WINDOW {
@@ -70,8 +64,7 @@ impl ChanRec {
         self.written as f64 / elapsed.as_secs_f64()
     }
 
-    /// 全生命周期稳态均值（完工结算用）：不受"未满一拍"限制——
-    /// 快镜像一拍内传完整段，也要把真实速度留给源级估速供后续派发。
+    /// 全生命周期均值（完工结算用），不受"未满一拍"限制——快镜像也要留下真实速度。
     pub(crate) fn lifetime_rate(&self) -> f64 {
         let secs = self.since_first_byte().as_secs_f64();
         if secs <= 0.0 {
@@ -81,8 +74,7 @@ impl ChanRec {
     }
 }
 
-/// 一个来源工厂（镜像/直连）：一组通道记录（流）+ 派发公式的源级参数。
-/// 连接本体归池子（按 host 记账），工厂只认 host，取连接走 channel_for；不存 IP。
+/// 来源工厂（镜像/直连）：一组流 + 派发公式的源级参数；连接归池子，工厂只认 host 不存 IP。
 pub(crate) struct Factory {
     pub(crate) label: String,
     pub(crate) dial_host: String,
@@ -189,15 +181,13 @@ pub(crate) fn spawn_chan(reg: &mut Registry, src: usize) -> u32 {
     id
 }
 
-/// 条目清账：数据传完（或弃传），条目移出在传字典；累计落盘、最后速度、
-/// 最后实测爬坡结算给来源——来源级参数始终保持为最新实测。
+/// 条目清账：移出在传字典，落盘/末速/爬坡结算给来源（保持最新实测）；
 /// 连接不碰（归池子），同源其他条目照用。
 pub(crate) fn retire_chan(reg: &mut Registry, id: u32) {
     let Some((si, arc)) = reg.find_src(id) else { return };
     {
         let g = arc.lock().unwrap();
         reg.sources[si].done_bytes += g.written;
-        // 完工结算走全生命周期均值（不受"未满一拍"限制）：快镜像也要留下真实速度。
         let rate = g.lifetime_rate();
         if rate > 0.0 {
             reg.sources[si].last_rate = rate;

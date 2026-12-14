@@ -1,5 +1,4 @@
-//! 通道搭建机器人：竞速取最速、串发游标驻留；握手执行器与钥匙铺随行。
-//! 只管"造"，交付进池子收录；不查池、不分配。IP 测速（probe）也在此：借手拨号量延迟，回写登记处。
+//! 通道搭建机器人：竞速/串发造通道并交付进池收录，只管"造"；IP 测速（probe）也在此。
 
 pub mod hands;
 pub mod probe;
@@ -27,8 +26,7 @@ const _: () = assert!(
     "TCP+TLS 拨号合计必须 > DIAL_SLOW_MS(1500), 否则慢成功检测窗失效"
 );
 
-/// host 三类：内容域/下载域竞速取最速；其余单通道串发。
-/// 下载域清单（硬编码，与资产域/缓存判定同风格）。
+/// 下载域硬编码清单：这些 host 与内容域同归竞速类。
 const DOWNLOAD_HOSTS: [&str; 6] = [
     "codeload.github.com",
     "objects.githubusercontent.com",
@@ -68,7 +66,6 @@ fn dial_order(circle: &[route::NodeIp], start_ip: Option<&str>) -> Vec<usize> {
         let l = circle[i].latency;
         (if l == 0 { u64::MAX } else { l }, i)
     });
-    // 游标置顶。
     if let Some(ip) = start_ip {
         if let Some(pos) = circle.iter().position(|p| p.ip == ip) {
             if let Some(at) = order.iter().position(|&j| j == pos) {
@@ -153,19 +150,18 @@ pub async fn serial_dial_skip(
     let mut tried = 0usize;
     for (oi, &ci) in order.iter().enumerate() {
         let p = &circle[ci];
-        // H1 腿不吃 ech 候选（dial_one_ech 的 ALPN 写死 h2 优先）；现表 h1 域无 ech 行，防漂移。
+        // H1 腿不吃 ech 候选（dial_one_ech 的 ALPN 写死 h2 优先）。
         if proto == DialProto::H1 && p.ech.is_some() {
             continue;
         }
-        // 认领只服务 h2 池去重（另一 host 正拨的 IP，等它建好从池里拿现成，不重复拨）；
-        // h1 一段一条连接不进池，同 IP 多条是设计意图，不读认领表。TCP 隧道腿也不认领。
+        // 认领只服务 h2 池去重；h1 不进池也不读认领表，TCP 隧道腿同理。
         let claim = tls_handshake && proto == DialProto::H2;
         if claim && !claim_dial(&p.ip) {
             continue;
         }
         tried += 1;
         let t0 = Instant::now();
-        // ech 行走双信封拨号（真名锁内层）；TLS 腿才可能触发——纯 TCP 隧道腿照旧。
+        // ech 行走双信封拨号（真名锁内层）；仅 TLS 腿触发。
         let result = match (proto, tls_handshake, &p.ech) {
             (DialProto::H1, true, _) => dial_one_h1(&p.ip).await,
             (DialProto::H2, true, Some(ech_name)) => dial_one_ech(&p.ip, host, ech_name).await,
@@ -175,7 +171,7 @@ pub async fn serial_dial_skip(
             release_dial(&p.ip);
         }
         let dt = t0.elapsed();
-        // 失败留一行（限速）；成功腿必有 [上游] 行，不再双报。
+        // 失败才留行（限速）；成功腿必有 [上游] 行。
         if let (Some(log), Err(e)) = (log, &result) {
             if serial_try_allowed(host) {
                 log(&format!(
@@ -189,7 +185,7 @@ pub async fn serial_dial_skip(
         }
         match result {
             Ok(conn) => {
-                // 成功驻留；落盘 settings.last_ip（无变化则 no-op）。
+                // 成功驻留，快照落盘 settings.last_ip。
                 if track {
                     let snap = cursor_commit(&key, &p.ip);
                     settings::set_last_ips(snap);
@@ -198,7 +194,7 @@ pub async fn serial_dial_skip(
             }
             Err(e) => {
                 last_err = Some(e.to_string());
-                // 前移到下一候选；物理顺序不动、零写盘（内容域不记）。
+                // 失败前移；物理顺序不动、零写盘。
                 if track {
                     let n = order.len();
                     let next = &circle[order[(oi + 1) % n]];
@@ -213,7 +209,7 @@ pub async fn serial_dial_skip(
         // 一条腿都没轮到拨 = 候选全被认领：哨兵让调用方稍候重查池。
         return Err(ERR_ALL_CLAIMED.to_string());
     }
-    // 绕表全灭：如实报错（下一请求会从头重试全部候选，不设冷却窗口）。
+    // 绕表全灭：如实报错，不设冷却窗口。
     if let Some(log) = log {
         log(&format!(
             "[串发] {host} [{key}] 全灭({tried} 试, 累计 {:?})",
@@ -271,12 +267,12 @@ pub async fn h2_from_dialed(
     log: &LogFn,
 ) -> Result<H2Upstream, String> {
     use ledger::NEXT_ID;
-    // h2 窗口顶到 2^31−1（默认 64KB 太窄）：仅是在途额度、不预分配内存，背压靠 release_capacity，连接级须一次给足。
-    let h2_window = i32::MAX as u32; // 2147483647 = h2 MAX_WINDOW_SIZE，三个 builder 的 assert 均通过
+    // h2 窗口顶到 2^31−1（默认 64KB 太窄）：仅是在途额度不预分配内存，连接级须一次给足。
+    let h2_window = i32::MAX as u32; // h2 MAX_WINDOW_SIZE，builder assert 通过
     let mut cb = h2::client::Builder::new();
-    cb.initial_window_size(h2_window) // 流级顶格
-        .initial_connection_window_size(h2_window); // 连接级顶格（所有流共享）
-                                                          // h2 握手限时，防对端装死持有 per-host 拨号锁。
+    cb.initial_window_size(h2_window)
+        .initial_connection_window_size(h2_window);
+    // h2 握手限时，防对端装死持有 per-host 拨号锁。
     let (send, conn) = tokio::time::timeout(
         std::time::Duration::from_secs(crate::config::H2_HANDSHAKE_TIMEOUT_SECS),
         cb.handshake(conn_io),
@@ -316,7 +312,7 @@ pub async fn h2_from_dialed(
 
 /* ---------- h2 建连：单腿串发与多路竞速 ---------- */
 
-/// 单通道拨号：串发选 IP → boring 握手（SNI 骗墙，证书按锚点校验）→ h2。
+/// 单通道拨号：串发选 IP → boring 握手（SNI 骗墙）→ h2。
 pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
     use hands::cursor_note;
     let t_dial = std::time::Instant::now();
@@ -371,7 +367,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
     let mut pending: Vec<tokio::task::JoinHandle<Result<RaceLeg, String>>> = Vec::new();
     for node in cands {
         if !hands::claim_dial(&node.ip) {
-            continue; // 同 IP 别的腿在拨，本腿不出场。
+            continue;
         }
         started.push(node.ip.clone());
         let host2 = host.to_string();
@@ -392,7 +388,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
             })
         }));
     }
-    // 首胜即收：首个成功腿当场交付，不等排名陪跑；全灭/窗到点收摊。
+    // 首胜即收；全灭或窗到点收摊。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(RACE_WINDOW_SECS);
     let mut winner: Option<RaceLeg> = None;
     let mut last: Option<String> = None;
@@ -415,9 +411,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
                 }
             }
             Err(_) => {
-                // 窗到点：select_all 随 future 丢弃 = 腿脱离托管（在途拨号照常走完，
-                // 成品不入池，闲置 20s 由通道驱动焚毁）。竞速窗 8s > 腿最坏 7.5s，
-                // 此路径近乎不可达。
+                // 窗到点：腿脱离托管，在途拨号照常走完，成品不入池由驱动闲置焚毁。
                 break;
             }
         }
@@ -467,11 +461,10 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
 
 /// 串发建连（会话域/低频域恒单腿）：全局认领保证同 IP 同时只一条腿；只建新的不查池。
 async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    // 单腿串发：候选按游标+延迟序逐个试，任务只产一个结果，直接 join + 硬窗。
     let host = host.to_string();
     let log2 = log.clone();
     let handle = tokio::spawn(async move { h2_dial(&host, &log2).await });
-    // 等串发结果用绝对硬窗（同 BUILD_WAIT_SECS）；串发独立跑，超窗只影响本请求。
+    // 串发独立跑，超窗只影响本请求。
     match tokio::time::timeout(Duration::from_secs(BUILD_WAIT_SECS), handle).await {
         Err(_) => Err(format!("串发建连硬窗({}s)耗尽, 走兜底", BUILD_WAIT_SECS)),
         Ok(Err(e)) => Err(format!("串发任务异常: {e}")),
@@ -487,22 +480,19 @@ pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String
     if targets.is_empty() {
         return Err(format!("{host} 表内没有可用候选 IP, 走 fallback"));
     }
-    // 竞速域：多路竞速首胜即收；其余单腿串发。
     if host_class(host) == HostClass::Race {
         return race_build(host, log).await;
     }
     dial_h2_race(host, log).await
 }
 
-/// 表外域名建通道（镜像站）：真 SNI + 证书不校验 + 固定 h2，并发拨候选取最快。
-/// 先拨调用方给的候选 IP（池子 memo 记忆），全灭再 DoH 现取新 IP 重拨一轮。
-/// 返回 (入池通道, 本轮实际参拨的候选, 拨败 IP)——记忆簿记归池子。
+/// 表外镜像站建通道：真 SNI + 证书不校验 + 固定 h2，先拨 memo 候选，全灭 DoH 现取重拨一轮。
+/// 返回 (入池通道, 实际参拨候选, 拨败 IP)，记忆簿记归池子。
 pub(crate) async fn dial_by_name(
     host: &str,
     ips: &[String],
     log: &LogFn,
 ) -> Result<(H2Upstream, Vec<String>, Vec<String>), String> {
-    // 先拨 memo 候选（若有）。
     if !ips.is_empty() {
         match dial_name_race(host, ips, log).await {
             Ok((up, failed)) => return Ok((up, ips.to_vec(), failed)),

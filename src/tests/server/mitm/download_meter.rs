@@ -55,8 +55,7 @@ fn rate_is_steady_state_measured() {
 
 // ---- 端到端：账本游标 == 分片文件长度，release 重派不重叠不遗漏 ------------------------------
 
-/// 冻结退回的不变量：游标=段起点（一个字节没下）时整段原样退回，仍可见、可派、可接手。
-/// 不能走 shrink+complete+insert_unowned——尾巴与残留零长段同起点必拒，整段字节会从账本消失。
+/// 冻结退回不变量：零进展整段原样退回；不能走 shrink+complete+insert（尾巴与零长段同起点必拒，会丢字节）。
 #[test]
 fn released_untouched_span_stays_dispatchable() {
     let (start, end) = (1000u64, 9000u64);
@@ -94,12 +93,12 @@ fn release_and_redispatch_keeps_part_files_contiguous() {
     assert_eq!(cursor_after_crash, start + 3000);
     ledger.release(0);
 
-    // 重派给 worker B：起点仍是 1000（第 1 步修复），文件已有 3000 字节。
+    // 重派给 worker B：起点仍是 1000，文件已有 3000 字节。
     assert!(ledger.assign(start, 1));
     assert!(ledger.resume(1, start, 3000)); // 磁盘真相对齐
     assert_eq!(ledger.holder_span(1).unwrap().2, start + 3000);
 
-    // B 续写剩下的，完成。文件 {1000}.part 最终长 8000，覆盖 [1000, 9000)。
+    // B 续写剩下的；{1000}.part 最终长 8000，覆盖 [1000, 9000)。
     ledger.written(1, start, end - (start + 3000));
     ledger.complete_span(1);
     assert!(ledger.is_complete());

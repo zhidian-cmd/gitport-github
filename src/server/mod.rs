@@ -150,11 +150,11 @@ impl ProxyServer {
         cancel: CancellationToken,
         body_prefix: Vec<u8>,
     ) {
-        // 读头多读的体首段先于 socket 交付，避免握手首段丢失（tokio 现成组合器）。
+        // 读头多读的体首段先交付，避免握手首段丢失。
         let (rd, wr) = client.into_split();
         let mut client = tokio::io::join(Cursor::new(body_prefix).chain(rd), wr);
         let (host, port) = split_target(target, 443);
-        // 开放代理闸：受管域名加速，其他域名仅放 443 透明隧道；非 443 一律 502，bogon 过滤。
+        // 开放代理闸：非受管域名仅放 443 透明隧道，非 443 一律 502。
         if !pool::route::is_managed(&host) && port != 443 {
             (self.log)(&format!(
                 "[拒绝] {host}:{port} 非受管域名且非 443, 不做开放转发(仅加速 GitHub 系与 https 镜像隧道)"
@@ -282,10 +282,9 @@ impl ProxyServer {
             req.push_str(l);
             req.push_str("\r\n");
         }
-        // 一次交换一条连接：第二个请求会被灌给第一个上游（错 Host），强制关闭。
+        // 一次交换一条连接：第二个请求会被灌给第一个上游（错 Host）。
         req.push_str("Connection: close\r\n");
         req.push_str("\r\n");
-        // 先写重拼头，再补体首段，交双向泵。
         let mut head_sent = upstream.write_all(req.as_bytes()).await.is_ok();
         if head_sent && !body_prefix.is_empty() {
             head_sent = upstream.write_all(body_prefix).await.is_ok();
@@ -390,12 +389,11 @@ pub fn split_target(target: &str, def: u16) -> (String, u16) {
     (target.to_lowercase(), def)
 }
 
-/// 上游唯一入口：受管域走池（表内来源），池全灭直接失败——系统 DNS 解析
-/// 出来的还是同一批边缘 IP，没新信息不白等。表外/非 443 走系统 DNS（正常来源）。
+/// 上游唯一入口：受管域走池，表内全灭直接失败（系统 DNS 解不出新信息）；表外/非 443 走系统 DNS。
 pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String), String> {
     // 非 443 不走 IP 表（串发恒拨 443）。
     if port == 443 && pool::route::is_managed(host) {
-        // 按类分流：竞速域 TCP 竞速；会话域串发+游标。表内全灭不落系统 DNS。
+        // 按类分流：竞速域 TCP 竞速，会话域串发+游标。
         return if crate::robot::host_class(host) == crate::robot::HostClass::Race {
             crate::robot::tcp_race_connect(host).await
         } else {
@@ -495,7 +493,6 @@ fn hello_split_ranges(first_read: &[u8]) -> Option<Vec<std::ops::Range<usize>>> 
     }
     let n = first_read.len();
     let r = fresh_rand();
-    // 首刀 1..=16 字节。
     let c1 = 1 + (r % config::HELLO_SPLIT_FIRST_MAX as u64) as usize;
     // 约 2/3 概率三段，二刀落在 n 的 1/3~2/3。
     let three = !(r >> 8).is_multiple_of(3);

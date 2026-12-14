@@ -1,11 +1,10 @@
-//! 管：按需唤起的维修包（无常驻任务）。取命中时顺手判过期——过期的唤起存的续期
-//! （图库）或删除（首页，见 take.rs）；清扫按节流唤起（距上次超 10 分钟，原子抢占
-//! 只赢一个，闲时不空转）。
+//! 管：按需唤起的维修包（无常驻任务）——过期处理由取命中唤起（见 take.rs）。
+//! 清扫按节流唤起：距上次超 10 分钟，原子抢占只赢一个，闲时不空转。
 
 use super::store;
 use crate::util::LogFn;
 
-/// 清扫周期：10 分钟。取的路径上发现距上次超这个数才真跑一轮。
+/// 清扫周期 10 分钟：距上次超这个数才真跑一轮。
 const SWEEP_INTERVAL_MS: u64 = 600_000;
 
 static LAST_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -39,8 +38,7 @@ pub(in crate::server::mitm) fn sweep_if_due(log: &LogFn) {
     tokio::task::spawn_blocking(move || sweep_all(&log2));
 }
 
-/// 清扫一轮（节流唤起）：图库残留兜底（时间戳超 24h+7 天）+ keep 超 7 天删。
-/// 资产夹层不在这里扫——超量淘汰已由存入库时事件驱动唤起（接口二）。
+/// 清扫一轮（节流唤起）：图库残留兜底 + keep 超 7 天删；资产夹层不在这里扫（超量淘汰由存入库时事件驱动唤起）。
 fn sweep_all(log: &LogFn) {
     store::sweep_images();
     store::sweep_keep();

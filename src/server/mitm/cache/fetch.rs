@@ -1,7 +1,5 @@
-//! 分片拉取器：给一个 URL 还完整内容；骑池通道 h2 并发拉满换速度。
-//! 做法：128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并；重试一次仍败报错。
-//! 纯拉取：不认识缓存——不查库存、不登记在途、不落盘，组装与入库都在调用方（取/存）。
-//! （原为 viewscreen 配的 h1 每段直拨专路已删：viewscreen 进库存表走整包直答，不再分段。）
+//! 分片拉取器：给一个 URL 还完整内容；128KB 初片探大小兼 1 号分片，剩余等分并发开流，到齐合并。
+//! 纯拉取不认识缓存——不查库存、不登记在途、不落盘，组装与入库都在调用方（取/存）。
 use crate::server::mitm::download::cache::check_sequential;
 use crate::server::upstream::{self, BoxBody, Incoming};
 use crate::util::LogFn;
@@ -18,8 +16,7 @@ fn strand_count(remaining: u64) -> u64 {
     remaining.div_ceil(SEGMENT_BYTES)
 }
 
-/// 表外媒体拉取入口（取的资格表分支调）：从浏览器请求提取 referer 与条件头，
-/// 骑池通道拉整包。失败报错，组装与 502 在调用方。
+/// 表外媒体拉取入口（取的资格表分支调）：提取 referer 与条件头，骑池通道拉整包；组装与 502 在调用方。
 pub(in crate::server::mitm) async fn pull(
     log: &LogFn,
     req: &hyper::Request<Incoming>,
@@ -45,8 +42,7 @@ pub(in crate::server::mitm) async fn pull(
     fetch_retried(&up, host, &url, referer.as_deref(), &conds, log).await
 }
 
-/// 资产任务拉取（存的在途任务用）：调用方给的池通道 + 拒流重试，不带条件头
-/// （库存路径要拿全量 200 入库，不替浏览器做 304 舞），防盗链域带 Referer。
+/// 资产任务拉取（存在途任务用）：调用方给池通道 + 拒流重试；不带条件头（要全量 200 入库，不替浏览器做 304 舞），防盗链域带 Referer。
 pub(in crate::server::mitm) async fn pull_on(
     up: crate::pool::ledger::H2Upstream,
     url: &str,
@@ -57,10 +53,8 @@ pub(in crate::server::mitm) async fn pull_on(
     fetch_retried(&up, host, url, referer, &[], log).await
 }
 
-/// 整包直答拉取（viewscreen 存用 / 图库续期问询共用）：不带 Range 的普通 GET。
-/// conds = 条件请求头（续期带 If-None-Match/If-Modified-Since；空表 = 无条件整包重拉）。
-/// 该域接受 Range 但分段不可靠，经你定调整包拉。停滞界（头 30s / 体 30s）在本函数自管：
-/// 取了通道想怎么用怎么用，超时是外部调用方的事，与通道池和 get_direct 无关。
+/// 整包直答拉取（viewscreen 存用 / 图库续期问询共用）：不带 Range 的普通 GET；
+/// conds = 条件请求头（空表 = 无条件重拉）。该域接受 Range 但分段不可靠，停滞界（头/体各 30s）在本函数自管。
 pub(in crate::server::mitm) async fn pull_whole_plain(
     up: crate::pool::ledger::H2Upstream,
     url: &str,
@@ -94,8 +88,7 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
-/// 整包请求构造：不带 Range、固定协商 gzip（GitHub 对 br 只回明文，gzip 是它实际能给的最优档）；
-/// conds = 条件请求头（续期问询用；只认这两个固定头名）。
+/// 整包请求构造：不带 Range、固定协商 gzip（GitHub 对 br 只回明文，gzip 是它实际能给的最优档）。
 fn whole_request(
     url: &str,
     conds: &[(String, String)],
@@ -125,9 +118,7 @@ fn path_of_url(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
 }
 
-/// 拒流重试壳：上游拒流(并发顶格/边缘减载)时通道压着在途流在排空，
-/// 等 500ms 即有空位——原通道复用重试至多 3 次，不拆通道（拆了连带断开整条
-/// 连接的全部在途流）。op 每轮重新发请求；tag 进日志（[分片]/[库存]）。
+/// 拒流重试壳：拒流时通道压着在途流在排空、等 500ms 即有空位——原通道复用重试至多 3 次，不拆通道（拆了断开整条连接的全部在途流）。
 async fn retry_on_refused<T, F, Fut>(
     mut op: F,
     tag: &str,
@@ -173,9 +164,7 @@ async fn fetch_retried(
     .await
 }
 
-/// 拉取全程：初片探大小 → 按需开段 → 合并，返回 (状态, 头快照, 体)。
-/// 响应组装在调用方（库存路径要入库后再组装）。conds 空表 = 不带条件请求头
-/// （库存路径要拿全量 200 入库，不替浏览器做 304 舞）。
+/// 拉取全程：初片探大小 → 按需开段 → 合并；响应组装在调用方，conds 空表 = 不带条件头。
 async fn fetch_bytes(
     up: &crate::pool::ledger::H2Upstream,
     log: &LogFn,
@@ -184,7 +173,7 @@ async fn fetch_bytes(
     conds: &[(String, String)],
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
     let name = url.rsplit('/').next().unwrap_or(url);
-    // ② 初片请求：br + Range 首段；防盗链域（如 pximg）带上 Referer。
+    // 初片请求：br + Range 首段；防盗链域（如 pximg）带上 Referer。
     let req2 = probe_request(url, referer, conds)?;
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(HEAD_STALL_SECS),
@@ -194,12 +183,12 @@ async fn fetch_bytes(
     .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
     let (parts, body) = resp.into_parts();
 
-    // ③ 304：浏览器条件请求命中（仅 conditional=true 路径），原样回（空体）。
+    // 304：条件请求命中，原样回（空体）。
     if parts.status == StatusCode::NOT_MODIFIED {
         let hdrs = replay_headers(&parts.headers, 0);
         return Ok((StatusCode::NOT_MODIFIED.as_u16(), hdrs, Bytes::new()));
     }
-    // ④ 206：响应头免费探明总大小，按大小分流。
+    // 206：响应头免费探明总大小，按大小分流。
     if parts.status == StatusCode::PARTIAL_CONTENT {
         let (seg_end, total) = parse_content_range(parts.headers.get("content-range"))
             .ok_or_else(|| "content-range 不可读".to_string())?;
@@ -219,8 +208,7 @@ async fn fetch_bytes(
             (log)(&format!("[分片] {name} 初片即全部 ({}B)", first.len()));
             return Ok((StatusCode::OK.as_u16(), hdrs, first));
         }
-        // 大文件：头一到就开段并发，不等初片收完——初片流继续收着当 1 号分片，
-        // 与并发段同时跑（首包即切，省一整段 128KB 的串行等待）。
+        // 大文件：头一到就开段并发，初片流继续收着当 1 号分片，两拨同跑省一段串行等待。
         let remaining = total - SEGMENT_BYTES;
         let strands = strand_count(remaining);
         (log)(&format!(
@@ -248,7 +236,7 @@ async fn fetch_bytes(
                 log,
             ));
         }
-        // 初片与并发段同跑，两拨都收完才拼（错误语义不变：任何一段败整单败）。
+        // 两拨都收完才拼；任何一段败整单败。
         let (first_res, strand_res) = tokio::join!(
             collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS)),
             futures_util::future::join_all(futs)
@@ -276,7 +264,7 @@ async fn fetch_bytes(
         let hdrs = replay_headers(&parts.headers, full.len());
         return Ok((StatusCode::OK.as_u16(), hdrs, Bytes::from(full)));
     }
-    // ⑤ 其余状态码（200 不理 Range / 404 等）：收体原样回。
+    // 其余状态码（200 不理 Range / 404 等）：收体原样回。
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
         .await
         .map_err(|e| format!("收体失败({e})"))?;
@@ -326,8 +314,7 @@ fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
     out
 }
 
-/// 初片请求构造（h1/h2 两路共用）：Range 首段；防盗链域带 Referer；
-/// conds = 浏览器的条件请求头（304 舞），库存路径传空表（要全量 200 入库）。
+/// 初片请求构造（h1/h2 两路共用）：Range 首段、防盗链域带 Referer；conds = 浏览器条件头，库存传空表要全量 200。
 fn probe_request(
     url: &str,
     referer: Option<&str>,
@@ -381,8 +368,7 @@ fn range_request(
     upstream::get_range(url, a, b, extra)
 }
 
-/// 段响应三道校验（h1/h2 两腿共用）：必须 206 分段交付；段定位与所求完全一致、
-/// 总长与初片探明标称一致（防上游换版错位）；压缩方式与初片同锚（压缩一致才拼得拢）。
+/// 段响应三道校验（h1/h2 两腿共用）：必须 206、段定位与总长不漂移（防上游换版错位）、压缩与初片同锚（一致才拼得拢）。
 fn check_segment(
     parts: &http::response::Parts,
     a: u64,
@@ -422,7 +408,6 @@ fn check_segment(
 }
 
 /// 单段拉取失败重试一次（h1 重试即重拨新连接），两败则整批放弃。
-/// 校验：206 分段交付、段定位与总长不漂移（防上游换版错位）、压缩与初片同锚（压缩一致才拼得拢）。
 async fn pull_range(
     up: &crate::pool::ledger::H2Upstream,
     url: &str,

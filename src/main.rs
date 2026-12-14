@@ -111,14 +111,13 @@ fn run() {
         log: log_fn.clone(),
         authority: ca.clone(),
     });
-    // 缓存实例：根目录由启动处给。无任何启动期 spawn（过期处理与清扫都在请求路径按需唤起）。
+    // 缓存实例：无任何启动期 spawn（过期处理与清扫都在请求路径按需唤起）。
     server::mitm::cache::init(cache_dir.clone(), log_fn.clone());
     if let Err(e) = server::start_proxy_with(&rt, srv, config::proxy_port()) {
         log_fn(&format!("代理启动失败: {e}"));
     } else if no_pac {
         log_fn(&format!("[启动] -nopac: 不接管系统代理"));
     } else {
-        // 系统代理接管失败才留痕。
         if let Err(e) = settings::ensure_system_proxy() {
             log_fn(&format!("[启动] 系统代理: 未接管 —— {e}"));
         }
@@ -135,7 +134,6 @@ fn run() {
     ));
     let me = settings::exe_name();
     match settings::autostart_state() {
-        // 开机自启指向别处才留痕。
         Ok(v) if !v.is_empty() && (me.is_empty() || !v.contains(me.as_str())) => {
             log_fn(&format!("[启动] 开机自启: 指向别处 —— {v}"))
         }
@@ -154,7 +152,6 @@ fn run() {
         let rt = rt.clone();
         let logs = logs.clone();
         logger::spawn("webui", move || {
-            // 绑定失败必须留痕（否则页面打不开却不知原因）。
             if let Err(e) = rt.block_on(webui::serve(app)) {
                 logs.log(&format!("管理界面未启动: {e}"));
             }

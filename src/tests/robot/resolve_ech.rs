@@ -2,8 +2,7 @@
 
 use super::{ech_from_json, ech_from_record, merge_addrs, parse_doh_json};
 
-/// 标准答案：cloudflare-ech.com 的 type65 记录（阿里 DoH JSON 版式），ech 是
-/// 合法 base64（含 padding）。
+/// 标准答案：cloudflare-ech.com 的 type65 记录（阿里 DoH JSON 版式）。
 #[test]
 fn parses_ech_from_https_answer() {
     let body = r#"{"Status":0,"TC":false,"RD":true,"RA":true,"AD":false,"CD":false,
@@ -76,8 +75,7 @@ fn merge_addrs_dedupes_and_filters_bogon() {
 
 #[test]
 fn parse_doh_json_extracts_a_records() {
-    // 只取 type==1 的 A 记录；AAAA/畸形条目忽略。
-    // Status 非 0 / 缺 Answer 统一报错（公共骨架纪律）；ips() 侧错误被静默丢弃，运行行为不变。
+    // 只取 type==1 的 A 记录；Status 非 0 / 缺 Answer 统一报错。
     let body = r#"{"Status":0,"Answer":[
         {"name":"a.com","type":28,"data":"::1"},
         {"name":"a.com","type":1,"data":"1.2.3.4"},

@@ -1,6 +1,4 @@
-//! 独立下载器：不挂代理、不转发浏览器 Range。连接归池子按来源共享，流用完即弃；
-//! 起步均分 → 修正切尾 → 扩容，共用 ect=(在途+待派)÷速度+爬坡；段的边界与游标只在账本存一份，
-//! 主循环独占读帧/写盘/记账，磁盘长度 == 账本游标恒成立。
+//! 独立下载器：连接归池子按来源共享，段边界与游标只在账本存一份，主循环独占读帧/写盘/记账（磁盘长度 == 账本游标恒成立）。
 
 pub(crate) mod cache;
 pub(crate) mod channel;
@@ -90,8 +88,7 @@ fn status_slot() -> &'static Mutex<DownloadStatus> {
 /// 总落盘字节（含首片）——恒等于账本 done，独立采样任务读它算速度与进度。
 pub(crate) static TOTAL_DONE: AtomicU64 = AtomicU64::new(0);
 
-/// run() 存活期间挂着采样任务，任何 return 都随 Drop 掐掉，跨任务不残留。
-/// UI 进度采样与首包胜出共用同一份守卫与循环。
+/// run() 存活期间挂着采样任务，任何 return 都随 Drop 掐掉；UI 进度采样与首包胜出共用。
 pub(crate) struct SamplerGuard(tokio::task::JoinHandle<()>);
 impl Drop for SamplerGuard {
     fn drop(&mut self) {
@@ -99,8 +96,7 @@ impl Drop for SamplerGuard {
     }
 }
 
-/// 速度采样（与首包胜出同口径）：100ms 一拍读 TOTAL_DONE，
-/// 速度 = 相邻两拍差值 ÷ 实际经过时间；每拍回调 (速度, 当前字节)。
+/// 速度采样（与首包胜出同口径）：100ms 一拍读 TOTAL_DONE，速度 = 相邻两拍差值 ÷ 实际经过时间；每拍回调 (速度, 当前字节)。
 pub(crate) fn spawn_speed_sampler(
     mut on_tick: impl FnMut(u64, u64) + Send + 'static,
 ) -> SamplerGuard {
@@ -130,8 +126,7 @@ fn set_status(f: impl FnOnce(&mut DownloadStatus)) {
     f(&mut g);
 }
 
-/// 来源级状态快照：一个镜像一行。done = 该源已清账条目的累计 + 在传条目的实时累计；
-/// alive = 该源还有数据在传。镜像列表稳定，UI 不跳。
+/// 来源级状态快照：done = 已清账累计 + 在传实时累计，alive = 还有数据在传；镜像列表稳定，UI 不跳。
 fn source_infos(reg: &Registry) -> Vec<ChannelInfo> {
     reg.sources
         .iter()
@@ -177,8 +172,7 @@ fn resolve_location(base: &str, loc: &str) -> String {
     format!("{scheme}://{authority}{dir}/{loc}")
 }
 
-/// 下载器的 Range 惯例：to 为开区间端点；转含端后走统一构造器。
-/// 全部 Range 请求（续传/探测/首包胜出/0-0 探路）由此一处出。
+/// Range 惯例：to 为开区间端点；全部 Range 请求（续传/探测/首包胜出）由此一处出。
 pub(crate) fn range_req(
     url: &str,
     from: u64,
@@ -187,9 +181,8 @@ pub(crate) fn range_req(
     upstream::get_range(url, from, to.saturating_sub(1), std::iter::empty())
 }
 
-/// 下载器与首包胜出共用来源清单+探路：镜像注册表（on/未标红）→ 直连跟跳
-/// （github.com release → release-assets，不跟跳只会拿到 302）→ 每源并发向池子
-/// 要一条通道（表内/表外统一入口）。返回 (基础label, url, dial_host, 连接)。
+/// 来源清单+探路共用：镜像注册表（on/未标红）→ 直连跟跳（release 会 302 到 release-assets，
+/// 不跟跳只会拿到 302）→ 每源并发向池子要通道。返回 (基础label, url, dial_host, 连接)。
 /// with_mirrors=false 只直连（带 token 的私有包不给镜像）；follow_log=false 不记跟跳行。
 pub(crate) async fn collect_sources(
     url: &str,
@@ -234,8 +227,7 @@ fn follow_allowed(base: &str, new: &str) -> bool {
     new == base || new.ends_with(&format!(".{base}"))
 }
 
-/// 直连地址先跟跳一次到最终地址（github.com release 会 302 到 release-assets，
-/// 通道若死守 github.com 只会拿到 302）。镜像若也 3xx 则视为该来源不可用，不在这里处理。
+/// 直连先跟跳到最终地址（release 会 302 到 release-assets，死守原 host 只拿到 302）；镜像自身 3xx 不在这里处理。
 async fn resolve_final(url: &str, log: &LogFn) -> String {
     let mut cur = url.to_string();
     // 同 host 跳转复用同一条池通道；换 host 或首次才取。
@@ -243,7 +235,6 @@ async fn resolve_final(url: &str, log: &LogFn) -> String {
     for _ in 0..6 {
         let host = host_of(&cur);
         if conn.as_ref().map(|(h, _)| h != &host).unwrap_or(true) {
-            // 换 host：先放掉旧通道，再按新 host 取。
             drop(conn.take());
             match probe::open_source(&host, log).await {
                 Ok(ch) => conn = Some((host.clone(), ch)),
@@ -282,8 +273,7 @@ fn host_of(url: &str) -> String {
     }
 }
 
-/// 保存路径按文件夹处理：建好文件夹，拼上给的名字。
-/// 同名已存在时自动加 ` (n)` 后缀，绝不静默覆盖用户已有文件。
+/// 建好文件夹拼上名字；同名已存在自动加 ` (n)` 后缀，绝不静默覆盖。
 fn target_path_named(dir: &str, name: &str) -> Result<std::path::PathBuf, String> {
     let folder = std::path::Path::new(dir);
     std::fs::create_dir_all(folder).map_err(|e| format!("创建保存文件夹失败: {e}"))?;
@@ -324,8 +314,7 @@ fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
     target_path_named(dir, &file_name_of(url))
 }
 
-/// 从 Content-Disposition 的 filename 取服务器给的名字；没有就 None。
-/// 只留最后一段、过滤斜杠反斜杠，防镜像塞路径。
+/// 从 Content-Disposition 的 filename 取名字（无则 None）；只留最后一段，防镜像塞路径。
 pub(crate) fn disposition_name(headers: &hyper::HeaderMap) -> Option<String> {
     let cd = headers
         .get(http::header::CONTENT_DISPOSITION)?
@@ -354,8 +343,7 @@ pub(crate) fn disposition_name(headers: &hyper::HeaderMap) -> Option<String> {
     None
 }
 
-/// 分流唯一判据：codeload 的压缩包不认 Range，走首包胜出；其余（release）走分段。
-/// 规则只写在这一处，别散到总机或下载器内部各处。
+/// 分流唯一判据：codeload 不认 Range 走首包胜出，其余走分段；规则只写这一处。
 fn takes_first_win(url: &str) -> bool {
     host_of(url).eq_ignore_ascii_case("codeload.github.com")
 }
@@ -422,10 +410,8 @@ pub fn start(url: String, path: String, log: LogFn, from_browser: bool) -> Resul
 async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     // 新任务计数清零（上一任务的残留在此清掉，首片落盘后再写入真值）。
     TOTAL_DONE.store(0, Ordering::Relaxed);
-    // 独立显示采样：任务诞生的第一毫秒即启动——探测期如实显示 0（状态行"探测
-    // 大小"在说这件事），首字节落地速度立即爬升。100ms 一拍，速度 = 相邻两拍
-    // 差值 ÷ 实际经过时间，与首包胜出同口径，不再被开头探测等待摊薄。
-    // 跟调度 tick 解耦；run() 任何 return 随 Drop 掐掉。
+    // 独立显示采样：任务诞生即启动，探测期如实显示 0；100ms 一拍与调度 tick 解耦，
+    // run() 任何 return 随 Drop 掐掉。
     let _ui = spawn_speed_sampler(|speed, now| {
         set_status(|s| {
             s.speed = speed;
@@ -473,8 +459,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         .map(|(i, b)| (i as u32, b.up.clone(), b.url.clone()))
         .collect();
 
-    // 并发探测：任一来源首帧先到，就用它的响应头拿总大小与首片；
-    // 起步通道的连接探路期已备好，拿到总大小即刻发车。
+    // 并发探测：任一来源首帧先到即拿总大小与首片；连接探路期已备好，即刻发车。
     let probe_out = probe::first_head(probe_chans, log).await?;
     // 探测期取消：主循环还没起，此处认领标志就地收尾。
     if cancelled() {
@@ -572,8 +557,7 @@ let mut corrected_at: Option<Instant> = None;
             Some(wake) = wakes.next() => {
                 match wake {
                     Wake::Conn(id, gen, result) => {
-                        // 连接回来直接用：每条流自己发起取连接、自己收结果（建造锁去重），
-                        // 不再挂到流上、也不必给同源补泵——后建的流从池子直接取现成的。
+                        // 每条流自己取连接自己收结果（建造锁去重）；后建的流从池子直接取现成的，不给同源补泵。
                         match result {
                             Ok(up) => {
                                 if let Some(arc) = reg.find(id) {
@@ -626,7 +610,6 @@ let mut corrected_at: Option<Instant> = None;
                                         }).is_some()
                                     } else { false };
                                     if jumped {
-                                        // 跟跳后 URL/dial_host 已更新：照常把新 host 交给池子取连接重发。
                                         pump_span(&arc, &mut wakes, log);
                                     } else {
                                         fail_span(&mut ledger, &mut reg, id,
@@ -677,8 +660,7 @@ let mut corrected_at: Option<Instant> = None;
                     return Ok(());
                 }
                 let done = ledger.done();
-                // 测速已下放到每条流自己的定时器（Wake::Sample），这里只做调度与巡检。
-                // 首字节静默回收：不受起跑闸门限制——它是闸门的兜底回收者。
+                // 测速已下放到各流自己的定时器（Wake::Sample），这里只做调度与巡检；静默回收是闸门兜底，不受其限。
                 reclaim_silent(&mut ledger, &mut reg, &log);
                 set_status(|s| {
                     s.done = done;
@@ -701,8 +683,7 @@ let mut corrected_at: Option<Instant> = None;
                         ));
                     }
                 }
-                // 起跑闸门：爬坡期的速度是慢启动假象，不修；过线后修正跑一次即收工。
-                // 上限 3s：拖过 3s 还没首字节的按僵尸论处，静默回收会收走它。
+                // 起跑闸门：爬坡期的速度是慢启动假象，不修；拖过 3s 还没首字节的按僵尸交静默回收。
                 let max_ttfb = reg
                     .all()
                     .iter()
@@ -722,15 +703,13 @@ let mut corrected_at: Option<Instant> = None;
                 {
                     expand(&mut ledger, &mut reg, &mut wakes, max_chans, log);
                 }
-                // 派发兜底：唤醒事件驱动之外，巡检拍也派一次——回收/冻结留下的无主尾巴，
-                // 若此时已无在跑流，就再不会有唤醒来派它。
+                // 派发兜底：巡检拍也派一次——回收/冻结留下的无主尾巴可能已无唤醒来派。
                 dispatch_idle(&mut ledger, &mut reg, &mut wakes, max_chans, log);
             }
         }
     }
 
-    // ⑥ 收尾：账本清零、所有 pending 已结清，直接校验合并（缺口/重叠/总长
-    // 不符在动目标文件前精确报错，不写半个坏文件）。
+    // ⑥ 收尾：合并前校验，缺口/重叠/总长不符在动目标文件前精确报错，不写半个坏文件。
     let written = cache::merge(&full_path, total)?;
     // 拼装成功即清分片缓存，垃圾不隔夜（失败路径保留分片供排障）。
     let _ = std::fs::remove_dir_all(cache::cache_dir());
@@ -762,10 +741,8 @@ fn dispatch_idle(
     }
 }
 
-/// 首字节静默回收：持段但迟迟不吐首字节的通道，段交回账本、通道移除。
-/// 零速冻结管"吐过之后"，僵尸判定管"断流之后"，这里管"从头到尾没吭声"。
-/// 宽限 = max(2s, 2×(拨号+爬坡))——覆盖慢拨号+慢首包；反复沉默的源由
-/// fail_count 封印线自然淘汰。不受起跑闸门限制——它是闸门的兜底回收者。
+/// 首字节静默回收：管"从头到尾没吭声"的持段通道（零速冻结管吐过之后、僵尸判定管断流之后）；
+/// 宽限 = max(2s, 2×爬坡) 覆盖慢拨号+慢首包；不受起跑闸门限制——它是闸门的兜底回收者。
 fn reclaim_silent(ledger: &mut Ledger, reg: &mut Registry, log: &LogFn) {
     for arc in reg.all() {
         let g = arc.lock().unwrap();
@@ -780,13 +757,11 @@ fn reclaim_silent(ledger: &mut Ledger, reg: &mut Registry, log: &LogFn) {
         }
         let id = g.id;
         drop(g);
-        // 一行说清：谁、为什么、宽限多久——不再额外打一条无主的"回收段"。
         fail_span(ledger, reg, id, &format!("首字节超时(宽限 {grace_ms}ms)"), log);
     }
 }
 
-/// 规则① 切尾：账本缩段即全部——文件不动（帧按新终点自停），
-/// 通道无段状态可改，磁盘长度 == 账本游标不被破坏。
+/// 规则① 切尾：账本缩段即全部，文件不动（帧按新终点自停），磁盘长度 == 账本游标不破坏。
 fn rebalance(
     ledger: &mut Ledger,
     reg: &mut Registry,
@@ -809,7 +784,7 @@ fn rebalance(
             }
         }
     }
-    // 修正判据 min_ect+0.8：锚定实测 ect 最小值，不碰总剩余（无主尾巴撑不空转）。
+    // 对齐线锚定全场最小 ect，不碰总剩余（会被无主尾巴撑大）。
     for (id, cut) in plan_cuts(&cands) {
         let Some(arc) = reg.find(id) else { continue };
         let tail = ledger.shrink(id, cut);
@@ -822,13 +797,8 @@ fn rebalance(
     }
 }
 
-/// 规则② 扩容：在传条目数不满 K 就继续切。
-/// reg.len() = 各来源在传条目总数。条目 = 一段数据在传期间的记账记录，数据传完
-/// 条目即清——所以它就是"当前同时在传几段"，不是历史累计开过的数量。
-/// 每轮找剩余÷速度最大的持段条目；剩余 > 全场最小地板×2.0 才切——切量按修正期同款
-/// 公式（对齐全场最小 ect），不机械对半（地板 = 爬坡×速度，全场取最小，防碎切）。
-/// 尾巴走两路派发：开新流赢=新条目拿尾巴（继续循环），排队赢=尾巴留账本、本轮收工
-/// （不再制造没人接的尾巴）。每轮重算最大者，捐赠条目被切半后自动退位。
+/// 规则② 扩容：在传条目数（= 当前同时在传段数，传完即清）不满 K 就继续切；每轮切剩余÷速度最大者，
+/// 剩余 > 全场最小地板×2 才动刀（地板=爬坡×速度取最小防碎切），切量对齐全场最小 ect；排队赢则尾巴留账本收工。
 fn expand(
     ledger: &mut Ledger,
     reg: &mut Registry,
@@ -873,8 +843,7 @@ fn expand(
         if holders.is_empty() {
             break;
         }
-        // 切尾按修正期同款公式：对齐全场最小 ect——捐赠者留下 min_ect 的产出，
-        // 尾巴 = (自身ect−最小ect)×速度 交派发器；最大者（剩余÷速度）先挨刀。
+        // 切尾按修正期同款公式对齐全场最小 ect；最大者（剩余÷速度）先挨刀。
         let min_ect = holders
             .iter()
             .map(|&(_, rate, remain, ramp)| remain as f64 / rate + ramp as f64 / 1000.0)
@@ -901,17 +870,15 @@ fn expand(
         if tail.len() == 0 {
             break;
         }
-        // 建连赢=新通道拿尾巴（继续切下一刀）；空闲赢=给空闲（继续）；
-        // 排队赢=尾巴留账本，停（本轮收工）。
+        // 建连/空闲赢=继续切下一刀；排队赢=尾巴留账本，本轮收工。
         if !dispatch_tail(ledger, reg, wakes, tail, k, log) {
             break;
         }
     }
 }
 
-/// 派发尾巴：插回账本，按统一 ect 选排队（在跑的流）或开新流来接。
-/// 空闲流不单列——它无在途，ect 退化成 待派÷该流速度+爬坡，归到排队类；
-/// 但排队赢了不直接指派（无段的流随请求结束已消失），尾巴留账本等下轮。
+/// 派发尾巴：按统一 ect 选排队（在跑的流）或开新流来接；空闲流无在途归入排队类，
+/// 排队赢不直接指派（无段的流随时消失），尾巴留账本等下轮。
 fn dispatch_tail(
     ledger: &mut Ledger,
     reg: &mut Registry,
@@ -934,8 +901,7 @@ fn dispatch_tail(
         .expect("尾巴段必在账本");
     let (start, end, cursor) = (s.start, s.end, s.cursor);
     let piece = end - cursor;
-    // 排队候选：在跑的流 ect=(待派+在途)÷该流速度+爬坡。无段的流（请求已结束）
-    // 不作为候选——它随时消失，留着只会选中一个马上不在的对象。
+    // 排队候选：在跑的流；无段的流（请求已结束）随时消失，不作候选。
     let mut queue: Vec<(f64, u64, u64)> = Vec::new();
     for arc in reg.all() {
         let g = arc.lock().unwrap();
@@ -947,9 +913,7 @@ fn dispatch_tail(
             queue.push((rate, he - hc, reg.sources[g.src].ramp_ms));
         }
     }
-    // 开新流候选：估速 = 该来源每条流的平均产出（合计速度÷有样本流数），
-    // 防堆叠：本轮已建 n 条 → 估速按人均÷(1+n) 递减；连续失败超限的源不参选。
-    // 零拨号：连接归池子现成，开流不付握手成本。
+    // 开新流候选：估速=该源人均产出，本轮已建 n 条按÷(1+n) 递减防堆叠；连续失败超限不参选；开流零握手成本。
     let build: Vec<(usize, f64, u64)> = reg
         .sources
         .iter()
@@ -1030,8 +994,7 @@ fn dead_end_note(log: &LogFn, start: u64, end: u64, reg: &Registry) {
     *last = Some(msg);
 }
 
-/// 给通道指派一段：打开分片文件、游标对齐磁盘、重置测速记账。
-/// 打开失败上抛（说得清的错，不再重试同一次 IO 后 unwrap 恐慌）。
+/// 给通道指派一段：打开分片文件、游标对齐磁盘、重置测速记账；打开失败上抛。
 fn start_span(ledger: &mut Ledger, reg: &Registry, id: u32, start: u64) -> Result<(), String> {
     let Some(arc) = reg.find(id) else { return Ok(()) };
     let (f, have) =
@@ -1053,8 +1016,7 @@ fn start_span(ledger: &mut Ledger, reg: &Registry, id: u32, start: u64) -> Resul
     Ok(())
 }
 
-/// 给一条流挂测速定时器：每 500ms 到点发 Sample(id, gen)，主循环只算这一条。
-/// 数据传完条目即清（find 不到）或换了段（gen 变），到点由 Sample 臂自检不续挂。
+/// 挂测速定时器：每 500ms 发 Sample(id, gen)；条目已清（find 不到）或换段（gen 变）由 Sample 臂自检不续挂。
 fn schedule_sample(id: u32, gen: u64, wakes: &mut FuturesUnordered<WakeFuture>) {
     wakes.push(Box::pin(async move {
         tokio::time::sleep(TICK).await;
@@ -1062,8 +1024,7 @@ fn schedule_sample(id: u32, gen: u64, wakes: &mut FuturesUnordered<WakeFuture>) 
     }));
 }
 
-/// 单条流采样：按账本游标差算速度、记 TTFB、判零速冻结（与主循环统一 tick 解耦）。
-/// 返回该流是否还值得续挂定时器（活着且有段）。
+/// 单条流采样：按账本游标差算速度、记 TTFB、判零速冻结；返回是否值得续挂定时器。
 fn sample_one(
     id: u32,
     reg: &mut Registry,
@@ -1072,9 +1033,7 @@ fn sample_one(
 ) -> bool {
     let Some(arc) = reg.find(id) else { return false };
     let Some((_start, end, cursor)) = ledger.holder_span(id) else { return false };
-    // 已传完：切尾把 end 降到游标之内后，收尾要等下一帧才触发，慢镜像的下一帧可能几秒后才来——
-    // 期间零产出会被三击冤杀（余量 0B 冻结），再被冻结清零放逐出派发候选。
-    // 游标到段尾即磁盘真相齐全，按正常完工结案（源级估速按真实速度结算）。
+    // 游标到段尾即按正常完工结案：若等下一帧才触发收尾，慢镜像期间零产出会被三击冤杀。
     if cursor >= end {
         ledger.complete_span(id);
         crate::server::mitm::download::channel::retire_chan(reg, id);
@@ -1089,19 +1048,15 @@ fn sample_one(
         g.zero_streak = s;
         s
     };
-    // 三击协议：零速第 1、2 拍只警告（网络打嗝不动作，中途回字节清零重计），
-    // 第 3 拍（连续 1.5s 零字节）冻结重派。
+    // 三击协议：第 1、2 拍只警告（中途回字节清零重计），第 3 拍冻结重派。
     if new_streak == 1 || new_streak == 2 {
         let label = arc.lock().unwrap().label.clone();
         (log)(&format!("[下载器] {label} 零速(第 {new_streak} 次)"));
         return true; // 再观察一拍
     }
     if new_streak >= 3 {
-        // 零速三击：余量交回账本重派，文件句柄与在传数据一并弃。
-        // 连接归池子不动（连接健康），同源其他条目照用。
-        // 用 release 原样退回整段余量：段不动、游标保留，下一个持有者从游标续传。
-        // 不能 shrink+complete+insert_unowned——游标=段起点时尾巴与残留零长段同起点，
-        // insert_unowned 必拒且返回值被吞，整段字节从账本消失（压测三轮卡死 91.7% 的根因）。
+        // 零速三击：余量用 release 原样退回（段不动、游标保留，下个持有者从游标续传）；
+        // 不能 shrink+complete+insert_unowned——游标=段起点时尾巴与零长残段同起点必被拒，整段字节从账本消失。
         let remain = end - cursor;
         {
             let mut g = arc.lock().unwrap();

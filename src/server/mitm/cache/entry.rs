@@ -1,5 +1,4 @@
-//! 磁盘条目编解码：`[4B 头长][json{key,status,headers}][体]`，缓存层专用。
-//! 断电安全与容量治理在调用方，这里只管单条目字节进出。
+//! 磁盘条目编解码：`[4B 头长][json 头元数据][体]`，缓存层专用；断电安全与容量治理在调用方。
 
 use bytes::Bytes;
 use hyper::header::{HeaderName, HeaderValue};

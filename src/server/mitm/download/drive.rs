@@ -1,5 +1,4 @@
-//! 唤醒泵：建连、发请求、读帧三件事都是 future，全部塞主循环的同一个池。
-//! 帧到达 → 同步写盘 + 账本推进 + 记账，三者紧挨着，无消息、无 await 间隙。
+//! 唤醒泵：建连、发请求、读帧都是 future，全塞主循环同一个池；帧到达 → 同步写盘+账本推进+记账，无 await 间隙。
 
 use super::HEAD_BUDGET;
 use super::TOTAL_DONE;
@@ -37,8 +36,7 @@ pub(crate) enum Wake {
 }
 pub(crate) type WakeFuture = Pin<Box<dyn Future<Output = Wake> + Send>>;
 
-/// 把 dial_host 交给池子 channel_for 取连接（现成复用，没有才建）。下载器只认 host、不碰 IP。
-/// 连接用完即弃、不挂流上；别的流出错不摘它。
+/// 把 dial_host 交给池子取连接（现成复用，没有才建）；连接不挂流上，别的流出错不摘它。
 pub(crate) fn pump_span(
     arc: &Arc<Mutex<ChanRec>>,
     wakes: &mut FuturesUnordered<WakeFuture>,
@@ -175,8 +173,7 @@ pub(crate) fn on_frame(
         }
         Some(Err(e)) => {
             let label = arc.lock().unwrap().label.clone();
-            // 只弃这条流、不摘池连接：同一连接上其他流照用。
-            // 连接真断开了 ConnDriver 会自摘，下轮 pump 从池子取不到会重建。
+            // 只弃这条流、不摘池连接：同连接其他流照用；真断开由 ConnDriver 自摘，下轮重建。
             (log)(&format!("[下载器] {label} 流错误: {e}"));
             retry_span(ledger, reg, &arc, wakes, id, log);
         }

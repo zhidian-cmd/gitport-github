@@ -1,6 +1,5 @@
-//! 探路：各源并发发大 Range，首个数据帧到即用其响应头拿总大小、首片即这一帧，掐流
-//! （多收一帧都是让大部队白等）。只取大小、不评快慢；探测流就地断、连接不掐
-//! （起步通道克隆它零等待开流）。职责到 total+首片为止。
+//! 探路：各源并发发大 Range，首帧先到者用响应头拿总大小、首片即这一帧，其余掐流（多收一帧都是让大部队白等）；
+//! 只取大小不评快慢；探测流就地断、连接不掐（起步通道克隆它零等待开流）。
 
 use super::HEAD_BUDGET;
 use super::first_win::{first_data_frame, total_of};
@@ -28,8 +27,7 @@ pub async fn open_source(host: &str, log: &LogFn) -> Result<H2Upstream, String> 
     crate::pool::channel_for(host, log).await.map(|(u, _)| u)
 }
 
-/// 并发探测池通道，从首响应者拿总大小与首片。chans=(来源下标,池通道,url)；
-/// 探测流完即弃，连接留池供起步通道开流。
+/// 并发探测，从首响应者拿总大小与首片；探测流完即弃，连接留池供起步开流。
 pub async fn first_head(
     chans: Vec<(u32, H2Upstream, String)>,
     log: &LogFn,

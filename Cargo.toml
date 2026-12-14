@@ -4,8 +4,6 @@ version = "0.6.2"
 edition = "2021"
 description = "GitHub 加速器 —— 路由二部图驱动的本地加速代理"
 license = "Apache-2.0"
-# 建仓后取消注释并填实际地址:
-# repository = "https://github.com/<account>/gitport-github"
 
 [[bin]]
 name = "gitport-github"
@@ -30,7 +28,7 @@ serde_json = "1"
 # 镜像模板 {url_enc} 的百分号编码；url→wry 传递已引入本 crate，升直依赖零编译成本。
 percent-encoding = "2"
 axum = { version = "0.8", features = ["json"] }
-rcgen = { version = "0.14", features = ["x509-parser"] } # Issuer::from_ca_cert_der 需要（2026-10-18 审计误删后构建报错，已恢复）
+rcgen = { version = "0.14", features = ["x509-parser"] } # Issuer::from_ca_cert_der 需要，误删会构建失败
 time = { version = "0.3", features = ["macros", "local-offset"] }
 winreg = "0.56"
 windows = { version = "0.61", features = [
@@ -50,14 +48,10 @@ windows = { version = "0.61", features = [
 ] }
 wry = "0.56"
 tao = "0.34"
-# boring 4.22：dial.rs 的 Chrome 指纹直连腿（GREASE + Chrome 默认套件/扩展
-# 顺序 + ALPN h2 + SNI/校验名解耦）—— BoringSSL 即 Chrome 同款 TLS 实现，
-# 等价 utls HelloChrome 的 Rust 落地。boring-sys 声明 links="boringssl"，
-# 一个依赖图只允许一份 BoringSSL native，勿引入第二份。
+# Chrome 指纹直连腿（BoringSSL 即 Chrome 同款 TLS，等价 utls HelloChrome）；boring-sys 声明 links="boringssl"，全依赖图仅一份 native，勿引入第二份。
 boring = "4"
 tokio-boring = "4"
-# boring-sys 直连：boring 把 ffi 模块设为私有，ECH 双信封要拿原始指针调
-# SSL_set1_ech_config_list / SSL_ech_accepted，只有从这里进（同一份 native）。
+# ECH 双信封需直调 boring 私有 ffi（SSL_set1_ech_config_list / SSL_ech_accepted），只能经 boring-sys 进。
 boring-sys = "4"
 # foreign-types 0.5：boring 的 Ssl/SslRef 指针出口（as_ptr）来自这个 trait。
 foreign-types = "0.5"

@@ -1,7 +1,6 @@
-/* GitPort GitHub 工作台前端: 状态轮询 + 连通性探针 + 日志增量 + 规则/池/设置管理；开关一律由状态对象 S 驱动，不解析按钮文字（双击/慢响应下会串状态）。 */
+/* GitPort GitHub 工作台前端：状态轮询 + 探针 + 日志增量 + 规则/池/设置管理；开关一律由状态对象 S 驱动，不解析按钮文字。 */
 const $ = id => document.getElementById(id);
 
-/* toast（2026-10-18 补：此前函数定义丢失，toast 调用抛 ReferenceError 被 copyText 的 try/catch 静默吞掉） */
 let toastTimer = null;
 function toast(msg) {
   const el = $('toast');
@@ -80,7 +79,7 @@ async function refreshStatus() {
   $('mitmBtn').className = 'btn ' + (s.mitm ? 'danger' : 'primary');
   $('mitmBtn').textContent = s.mitm ? '关闭' : '开启';
 
-  /* 串发候选总数：概览只留一个数；明细页已删（显示不全且无操作价值） */
+  /* 串发候选总数：概览只留一个数 */
   const total = s.poolTotal || 0;
   $('sPoolCount').textContent = total;
   $('sPoolCount').style.color = total ? 'var(--green)' : '';
@@ -89,7 +88,7 @@ async function refreshStatus() {
 /* ---------- 日志增量 ---------- */
 /* 日志行着色：按关键字分级（纯前端，零额外请求） */
 function logTone(l) {
-  // 顺序即优先级：降级类（冷却/垫底/拦截）先判黄——红先判则黄永远走不到（2026-10-18 实测只看到红绿）。
+  // 顺序即优先级：降级类（冷却/垫底/拦截）先判黄——红先判则黄永远走不到。
   if (/冷却|垫底|降权|拦截|假页|退化|注入/.test(l)) return 'warn';
   if (/失败|错误|全灭|超时|拒绝|状态 [45]\d\d/.test(l)) return 'err';
   // 后台动作（建造/换 IP/通道生命周期）：压暗，不与「用通道」这条主线争注意力。
@@ -98,9 +97,7 @@ function logTone(l) {
   return '';
 }
 
-/* 只认这一种链接：release-assets 的资产下载地址（/github-production-release-asset/ 后面
-   挂一长串 SAS 签名查询串）。命中就把 URL 的中间折掉——头留到「?」为止（域名+完整路径），
-   尾留最后一个查询参数；不看字数，不匹配的行一律原样显示。 */
+/* 只认 release-assets 资产地址（带一长串 SAS 签名查询串）：命中把中间折掉——头留到「?」、尾留最后一个参数；不匹配的行原样显示。 */
 const SIGNED_ASSET =
   /(?:https?:\/\/)?release-assets\.githubusercontent\.com\/github-production-release-asset\/\S+/g;
 
@@ -134,7 +131,6 @@ async function refreshLogs() {
       const msg = document.createElement('span');
       msg.className = 'lm';
       const full = m ? m[2] : l;
-      // 只折叠行内那种带签名超长查询串的 URL，其余行无论多长都原样显示（不整行截断）。
       const folded = foldLine(full);
       if (folded !== full) {
         msg.dataset.full = full;
@@ -203,7 +199,7 @@ async function refreshDownload() {
   // 轮询自管：running 即起，非 running 即停——按钮/弹窗/启动各路调用都通用。
   if (!s || !s.running) {
     if (s && (s.stage === '失败' || s.stage === '已取消')) {
-      // 规则 B：失败/取消留着不藏——原因可见到下一次下载；终态不再变，停轮询。
+      // 失败/取消留着不藏——原因可见到下一次下载；终态不变，停轮询。
       if (box) box.style.display = 'block';
       renderDl(s);
       clearInterval(dlTimer);
@@ -297,8 +293,6 @@ async function toggleMitm(on) {
 }
 $('mitmBtn').onclick = () => toggleMitm(!S.mitm);
 
-// poolRefresh 已移除: 串发模式按 routes.json 演化, 无换血刷新
-
 /* ---------- 设置页 ---------- */
 function applySettings(s) {
   $('swAutostart').checked = s.autostart;
@@ -323,14 +317,14 @@ function applyMirrors(s) {
   }
   renderMirrors();
 }
-/* 一次 /api/settings 喂两边：开关回显 + 镜像列表（启动与切页都不再拉两次） */
+/* 一次 /api/settings 喂两边：开关回显 + 镜像列表 */
 async function refreshSettings() {
   let s;
   try { s = await (await fetch('/api/settings')).json(); } catch (e) { return; }
   applySettings(s);
   applyMirrors(s);
 }
-/* 开关乐观翻转：失败只回滚本开关，不再整页重拉 */
+/* 开关乐观翻转：失败只回滚本开关 */
 async function setSetting(path, on, el) {
   const r = await postJSON(path, {on});
   if (!r.ok) { el.checked = !on; alert('设置失败: ' + (r.error || '')); }
@@ -341,9 +335,7 @@ $('swGh').onchange = e => setSetting('/api/settings/githubPAC', e.target.checked
 if ($('swDlPopup')) $('swDlPopup').onchange = e => setSetting('/api/settings/downloadPopup', e.target.checked, e.target);
 if ($('swDlHide')) $('swDlHide').onchange = e => setSetting('/api/settings/downloadDoneHide', e.target.checked, e.target);
 
-/* ---------- 自定义镜像注册表 ----------
-   settings.json 永久记录全部网址（点垃圾桶才彻底消失）；
-   启动/关闭只增删 routes.json 镜像链成员，注册表不受影响。 */
+/* ---------- 自定义镜像注册表：settings.json 永久记录全部网址，启停只增删 routes.json 镜像链成员 ---------- */
 let MIRRORS = [];
 const TRASH_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg>';
 
@@ -356,8 +348,7 @@ function renderMirrors() {
 function mirrorRow(m, i) {
   const toggle = m.on ? '关闭' : '启动';
   const cls = m.on ? 'btn sm' : 'btn sm primary';
-  // 用法试探没过：标红且不进链。地址本身可能没问题（镜像挂了/用法不在已知家族里），
-  // 所以留着让用户改或删，不替他清掉。
+  // 用法试探没过：标红且不进链，但留着让用户改或删，不替他清掉。
   return '<div class="mirror-row">' +
     '<input type="text" class="text-input' + (m.invalid ? ' invalid' : '') + '" value="' + esc(m.url) + '" data-idx="' + i + '" placeholder="https://your-worker.example.com" spellcheck="false" autocomplete="off"' +
     (m.invalid ? ' title="不可用"' : '') + '>' +
@@ -367,7 +358,7 @@ function mirrorRow(m, i) {
 }
 
 async function commitMirrors(opts = {}) {
-  // 合并模式(启停/编辑/删除)：先拉最新清单把服务端新增条目并入本地（防旧页面覆盖新收编条目、双窗口下别家新增也保得住）；drop=本次被删 URL，合并时跳过防刚删的被补回。
+  // 合并模式：先拉服务端最新清单并入本地（防旧页面覆盖新增、双窗口别家新增丢失）；drop=本次被删 URL，合并时跳过。
   const { merge = true, drop = null } = opts;
   if (merge) {
     try {
@@ -424,8 +415,7 @@ $('mirrorRows').addEventListener('input', e => {
 });
 
 /* ---------- IP 串发测速 ---------- */
-// 点击 → 通道池驱动搭建机器人在全部 IP 上串发建通道（TCP+TLS，建完即断）→ 建连耗时写排序基线（routes.json）+ 清空游标（settings.json）→ 结果回显。
-// 串发顺序此后由「latency 升序 + 同 IP 互避防串」接管，游标由运行时成功驻留自然重建。
+// 点击 → 全部 IP 串发建通道（TCP+TLS）实测延迟，写排序基线（routes.json）并清空游标；此后顺序由 latency 升序+同 IP 互避接管。
 async function runProbe(btn) {
   const box = $('probeResult');
   btn.disabled = true;

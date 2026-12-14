@@ -1,5 +1,4 @@
-//! h2 通道账本：池按 IP 记账、门房挑最闲、新连接收录合并、看护任务闲置焚毁。
-//! 搭建归机器人（src/robot/），本文件只管"存货与分配"。
+//! h2 通道账本：池按 IP 记账、门房挑最闲、新连接收录合并、看护任务闲置焚毁；只管存货与分配。
 
 use crate::util::{lock, now_ms, LogFn};
 use bytes::Bytes;
@@ -51,7 +50,7 @@ pub fn cached_h2_in(ips: &[String]) -> Option<H2Upstream> {
         let Some(c) = g.get(ip) else { continue };
         let inflight = c.up.inflight.load(std::sync::atomic::Ordering::Relaxed);
         let cap = c.up.max_streams.max(1);
-        let score = (inflight as f64 + 1.0) / cap as f64; // 占用率最小者胜
+        let score = (inflight as f64 + 1.0) / cap as f64;
         cands.push((score, inflight >= cap, c.up.clone()));
     }
     if cands.is_empty() {

@@ -1,5 +1,4 @@
-//! 路由表：二部图，ips 节点 × 路由键行，边 = 节点服务该路由键；hosts 并集自动认领受管域。
-//! routes.json 只记 content 名单，命中名单的行是内容域，其余行默认会话域。
+//! 路由表：ips 节点 × 路由键行，行由节点 hosts 并集派生；routes.json 只记 content 名单标注内容域。
 
 use crate::util::lock;
 use serde::Deserialize;
@@ -18,8 +17,7 @@ pub struct IpSpec {
     /// 拨号实测毫秒（0 = 未测）；写盘统一标量。
     #[serde(default)]
     pub latency: Option<u64>,
-    /// ECH 钥匙铺域名（如 cloudflare-ech.com）：有值 = 本节点走双信封拨号，
-    /// 无值 = 默认无 SNI 路线。回写原样保留。
+    /// ECH 钥匙铺域名：有值 = 本节点走双信封拨号，回写原样保留。
     #[serde(default)]
     pub ech: Option<String>,
 }
@@ -111,7 +109,6 @@ impl RouteRow {
     #[inline]
     fn hits(&self, host_lower: &str) -> bool {
         if host_lower.len() > self.bare.len() && host_lower.ends_with(&self.bare) {
-            // 边界必须是点（xgithub.com 不命中）。
             if host_lower.as_bytes()[host_lower.len() - self.bare.len() - 1] == b'.' {
                 return true;
             }
@@ -120,8 +117,7 @@ impl RouteRow {
     }
 }
 
-/// 路由行派生：ips 段节点 hosts 并集 + content 名单（未被节点引用的内容键也
-/// 成行，保手改入口）；坏键跳过。行内 content 位 = 键在 content 名单中。
+/// 路由行派生：节点 hosts 并集 + content 名单（未引用键也成行，保手改入口），坏键跳过。
 fn derive_rows(nodes: &[IpNode], content_keys: &[String]) -> Vec<RouteRow> {
     let mut keys: Vec<String> = Vec::new();
     for n in nodes {
@@ -173,7 +169,7 @@ static TABLE: Mutex<Option<Arc<Topology>>> = Mutex::new(None);
 /// host → 命中下标；装载后不变，缓存无需失效。
 static MEMO: Mutex<Option<HashMap<String, Option<usize>>>> = Mutex::new(None);
 
-/// 装载路由表（启动一次；测试可反复调用）。行由节点 hosts 并集 + content 名单派生。
+/// 装载路由表（启动一次；测试可反复调用），行由节点 hosts 并集 + content 名单派生。
 pub fn install(nodes: Vec<IpNode>, content_keys: Vec<String>) {
     let topo = Arc::new(Topology::build(derive_rows(&nodes, &content_keys), nodes));
     *lock(&TABLE) = Some(topo);
@@ -313,7 +309,7 @@ pub fn cursor_keys() -> Vec<String> {
         .collect()
 }
 
-/// PAC 用：走代理的裸域名名单；github 族全走代理（直连列表恒空，已删）。
+/// PAC 用：走代理的裸域名名单，github 族全走代理。
 pub fn pac_lists() -> Vec<String> {
     let g = lock(&TABLE);
     let Some(t) = g.as_ref() else {

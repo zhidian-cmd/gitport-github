@@ -9,7 +9,7 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
 use tao::window::{Window, WindowBuilder};
 
-/// 写系统剪贴板（JS 剪贴板 API 兜底）；失败时句柄仍归调用方，须自行释放。
+/// 写系统剪贴板（JS 剪贴板 API 兜底）。
 #[cfg(target_os = "windows")]
 fn write_clipboard(text: &str) -> bool {
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
@@ -374,7 +374,6 @@ fn spawn_tray(
                         "[启动] 托盘: 注册失败 err={err}, 后台重试中{}",
                         if err == 5 { "；若 WebView2 也报拒绝访问, 检查 exe 目录是否被设了完整性标签(icacls 看 Mandatory Label)" } else { "" }
                     ));
-                    // shell 未就绪交定时器每 2s 重挂。
                     SetTimer(Some(hwnd), TRAY_RETRY_TIMER, 2000, None);
                 }
                 TASKBAR_CREATED.store(
@@ -390,7 +389,7 @@ fn spawn_tray(
         });
     if let Err(e) = spawned {
         let line = format!("[启动] 托盘: 线程起不来 {e}");
-        log(&line); // logger 统一落盘
+        log(&line);
     }
     rx
 }
@@ -631,7 +630,6 @@ fn create_window(
             true
         }
         Err(e) => {
-            // 留住窗口并置 WV_FAILED。
             WV_FAILED.store(true, Ordering::SeqCst);
             window.set_title("GitPort — WebView2 不可用，请安装或修复 WebView2 Runtime");
             g.win = Some(window);
@@ -673,7 +671,6 @@ fn show_or_open(
     url: &str,
     log: &LogFn,
 ) {
-    // 建窗失败不拉系统浏览器，只在窗口标题写明原因。
     if !create_window(slot, elwt, url, log) {
         (log)("WebView2 不可用, 未自动打开浏览器(原因见上一行)");
     }
@@ -753,9 +750,7 @@ pub fn run(args: DesktopArgs) -> ! {
                 }
             }
             Event::UserEvent(AppEvent::ShowDownload) => {
-                // 托盘化的窗口重开时直接带 #download 出生（无竞态）；
-                // 已存在的窗口就地切 hash（页面已加载，app.js 必在），
-                // hash 未变时也显式刷一次（上一帧可能是失败终态）。
+                // 重开时带 #download 出生（无竞态）；已有窗口就地切 hash 并显式刷一次（上一帧可能是失败终态）。
                 let dl_url = format!("{url}#download");
                 if !show_window(&slot) {
                     show_or_open(&slot, elwt, &dl_url, &log);
@@ -767,7 +762,6 @@ pub fn run(args: DesktopArgs) -> ! {
                 }
             }
             Event::UserEvent(AppEvent::HideWindow) => {
-                // 与"关窗到托盘"同一套。
                 hide_to_tray(&slot, &tray_hidden);
             }
             Event::UserEvent(AppEvent::RequestQuit) => do_quit(control_flow),
@@ -783,7 +777,6 @@ pub fn run(args: DesktopArgs) -> ! {
                 ..
             } => {
                 if settings::close_to_tray() {
-                    // 托盘化彻底释放 WebView2，Destroyed 由 tray_hidden 拦截不自愈。
                     hide_to_tray(&slot, &tray_hidden);
                 } else {
                     do_quit(control_flow);

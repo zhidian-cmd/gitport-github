@@ -1,5 +1,4 @@
-//! 分片缓存：.cache/tmp 下每片 {起点}.part 追加写，断点=文件当前长度。
-//! 续传只在单次任务内成立（reset 在新任务清空 tmp）；片齐后按起点排序拼成目标文件。
+//! 分片缓存：.cache/tmp 每片 {起点}.part 追加写，断点=文件长度；续传只在单次任务内成立（reset 清空 tmp）。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -22,8 +21,7 @@ pub fn part_path(start: u64) -> PathBuf {
     cache_dir().join(format!("{start}.part"))
 }
 
-/// 打开某片的缓存并定位到已有长度（断点续写）。
-/// 返回 (文件, 已下字节数)；调用方从「片起点 + 已下」续传。
+/// 打开某片缓存并定位到已有长度；返回 (文件, 已下字节)，调用方从片起点+已下续传。
 pub fn open_part_append(start: u64) -> Result<(File, u64), String> {
     let p = part_path(start);
     let mut f = OpenOptions::new()
@@ -42,8 +40,7 @@ pub fn open_part_append(start: u64) -> Result<(File, u64), String> {
     Ok((f, have))
 }
 
-/// 把某片截断到指定长度（主流程切尾/冻结后按账本边界兜底截断；文件不存在则忽略）。
-/// 幂等：长度不小于当前值时不动作。
+/// 截断某片到指定长度（文件不存在则忽略）；幂等：长度不小于当前值不动作。
 pub fn truncate_part(start: u64, len: u64) -> Result<(), String> {
     let p = part_path(start);
     let Ok(f) = OpenOptions::new().write(true).open(&p) else {

@@ -5,7 +5,6 @@ use std::sync::Arc;
 #[tokio::test]
 async fn probe_resets_running_flag_when_table_empty() {
     let _g = crate::pool::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    // 清场：显式装空表。
     route::install(vec![], Vec::new());
     assert!(route::probe_targets().is_empty(), "空表时无测速目标");
     let log: LogFn = Arc::new(|_| {});

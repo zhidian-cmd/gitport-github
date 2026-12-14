@@ -65,7 +65,7 @@ async fn live_conn(ip: &str) -> H2Upstream {
     }
 }
 
-/// 会话域硬约束：同一 IP 只留一条通道。后到的当场作废、返回池里已有的那条。
+/// 会话域硬约束：同一 IP 只留一条通道，后到的当场作废、返回池里已有的那条。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn one_ip_one_channel() {
@@ -179,7 +179,7 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
     let ip = "9.9.6.1";
     let donor = live_conn(ip).await;
     store_h2(ip, donor);
-    // 同一 IP 先后服务两个不同的目标 host——v1 要借道，v2 是常态路径。
+    // 同一 IP 先后服务两个不同的目标 host。
     for target in [
         "avatars.test-authority.githubusercontent.com",
         "raw.test-authority.githubusercontent.com",
@@ -568,4 +568,4 @@ async fn report_failure_moves_cursor_to_next_candidate() {
     let _ = lock(conn_pool()).remove(&head);
 }
 
-// 看护任务不再保活/补拨，连接死亡由请求结果发现。
+// 无看护保活任务：连接死亡由请求结果发现。

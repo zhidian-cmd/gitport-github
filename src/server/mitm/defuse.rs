@@ -154,7 +154,7 @@ pub(super) async fn gh_defuse(
         // 静默重试（物理换 IP 有拨号日志）。
         resp = match get_direct(log, out, host, info, body).await {
             Ok(r) => r,
-            Err(e) => return Err(e), // 重试全灭：交回错误
+            Err(e) => return Err(e),
         };
     }
 }

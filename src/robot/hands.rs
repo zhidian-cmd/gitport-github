@@ -1,4 +1,4 @@
-//! 握手执行器：按 IP 拨号无 SNI、证书不校验（握上即通）；域名拨镜像由调用方自带 SNI=host。BoringSSL 造 Chrome 指纹。
+//! 握手执行器：按 IP 拨号无 SNI、证书不校验，BoringSSL 造 Chrome 指纹；域名拨镜像由调用方自带 SNI=host。
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use boring::ssl::{NameType, Ssl, SslContextBuilder, SslMethod, SslSession, SslVerifyMode};
@@ -87,10 +87,10 @@ fn apply_cached_session(ssl: &mut Ssl, mode: &str) {
 fn build_ssl_context() -> std::io::Result<boring::ssl::SslContext> {
     let mut ctx_b = SslContextBuilder::new(SslMethod::tls())
         .map_err(|e| std::io::Error::other(format!("BoringSSL 上下文初始化失败: {e}")))?;
-    // 证书不校验：TLS 只负责加密，握上即通；对面是谁不再验。
+    // 证书不校验：TLS 只负责加密，握上即通。
     ctx_b.set_verify(SslVerifyMode::NONE);
-    ctx_b.set_grease_enabled(true); // Chrome GREASE（SSL_CTX_set_grease_enabled）
-                                    // ALPN h2,http/1.1（缺 ALPN 会全灭）。
+    ctx_b.set_grease_enabled(true);
+    // ALPN h2,http/1.1（缺 ALPN 会全灭）。
     ctx_b
         .set_alpn_protos(b"\x02h2\x08http/1.1")
         .map_err(|e| std::io::Error::other(format!("ALPN 配置失败: {e}")))?;
@@ -148,7 +148,7 @@ pub(crate) async fn tls_handshake(
     .map_err(|e| std::io::Error::other(format!("{label}TLS 握手失败: {e}")))
 }
 
-/// 核对协商出的 ALPN 协议：不符即 fail-fast。who 进文案区分上游/镜像。
+/// 核对协商出的 ALPN 协议，不符即 fail-fast（who 进文案区分上游/镜像）。
 pub(crate) fn require_alpn(tls: &BoringTls, expected: &[u8], who: &str) -> std::io::Result<()> {
     let proto = tls.ssl().selected_alpn_protocol().unwrap_or_default();
     if proto == expected {
@@ -206,7 +206,7 @@ pub fn set_dial_port(p: u16) {
     TEST_DIAL_PORT.store(p, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// 限时 TCP 连接（nodelay），超时时长与文案由调用方定。四处拨号共用，行为一致。
+/// 限时 TCP 连接（nodelay），超时时长与文案由调用方定。
 pub(crate) async fn tcp_connect_timeout<A: tokio::net::ToSocketAddrs>(
     addrs: A,
     ms: u64,
@@ -239,14 +239,13 @@ async fn dial_one_inner(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed
     Ok(Dialed::Tls(tls))
 }
 
-/// 拨一条：TCP → 可选 TLS。带全局闸门，供常规请求走。
+/// 拨一条：TCP → 可选 TLS，带全局闸门供常规请求走。
 pub async fn dial_one(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     dial_one_inner(ip, tls_handshake).await
 }
 
-/// 拨一条纯 h1：TCP → TLS，ALPN 只报 http/1.1；协商结果必须 http/1.1，否则 fail-fast。
-/// h1 分片专路用：连接不进池，调用方用完即弃。
+/// 拨一条纯 h1（分片专路，连接不进池用完即弃）：ALPN 只报 http/1.1，不符即 fail-fast。
 pub async fn dial_one_h1(ip: &str) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     let tcp = tcp_connect(ip).await?;
@@ -256,8 +255,7 @@ pub async fn dial_one_h1(ip: &str) -> std::io::Result<Dialed> {
     Ok(Dialed::Tls(tls))
 }
 
-/// 拨一条带真 SNI 的 TLS（表外镜像域名专用：SNI=host，证书仍不校验）。
-/// ALPN 吃上下文默认（h2 优先）；协商结果核对由调用方做。
+/// 拨一条带真 SNI 的 TLS（表外镜像专用：SNI=host，证书不校验），ALPN 核对归调用方。
 pub async fn dial_one_sni(ip: &str, host: &str) -> std::io::Result<BoringTls> {
     let _permit = gate_acquire().await;
     let tcp = tcp_connect(ip).await?;
@@ -277,15 +275,14 @@ pub(crate) fn require_alpn_h2(tls: &BoringTls, ip: &str) -> Result<(), String> {
     })
 }
 
-/// ECH 拨号原语：TCP → 双信封 TLS，真名锁进加密内层，外层 SNI = 公钥公共名（GFW 只见外层）；
-/// 服务器拒收内层即作废钥匙重拉；不参与会话缓存。
+/// ECH 拨号原语：双信封 TLS（真名锁内层，GFW 只见外层），拒收内层即作废钥匙重拉；不走会话缓存。
 pub async fn dial_one_ech(ip: &str, host: &str, ech_name: &str) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     let tcp = tcp_connect(ip).await?;
     let mut ssl = client_ssl()?;
     ssl.set_hostname(host)
         .map_err(|e| std::io::Error::other(format!("ECH 真名设置失败: {e}")))?;
-    // 钥匙点名要 ECH（阿里 + DNSPod 并发，命中缓存秒回，不再白等 IP 解析）。
+    // 钥匙点名要 ECH（阿里 + DNSPod 并发，命中缓存秒回）。
     let cfg = super::resolve::ech(ech_name).await?;
     // SAFETY: 握手前装信封；SSL_set1_ech_config_list 只读这串字节。
     unsafe {
@@ -326,8 +323,7 @@ pub async fn dial_host_h1(host: &str) -> std::io::Result<BoringTls> {
     Ok(tls)
 }
 
-// ---------- 公共拨号簿记：游标 / 拨号认领 / 候选表 ----------
-// h2 机器人与 h1.1 通道架共用同一份状态：一台 IP 死了大家都看得见。
+// ---------- 公共拨号簿记：游标 / 拨号认领 / 候选表（h2 机器人与 h1.1 通道架共用） ----------
 
 use crate::pool::route;
 use crate::util::lock;
@@ -352,7 +348,7 @@ pub(crate) fn serial_install(last_ip: &[(String, String)]) {
     *lock(&SERIAL) = Some(tab);
 }
 
-/// 结果回写游标：成功驻留/失败前移/零写盘；内容域不记游标但清 421/超时短冷却。
+/// 结果回写游标：成功驻留、失败前移、零写盘；内容域不记。
 pub fn cursor_note(host: &str, ip: &str, ok: bool) {
     let Some(row) = route::route_for(host) else {
         return;

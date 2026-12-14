@@ -1,7 +1,6 @@
 ﻿use super::*;
 
-/// 造节点：只装注入的节点（行 = 注入 hosts ∪ content 名单，拨号边测试用）；
-/// 需要种子全集行的测试用 install_seed_routes()。
+/// 造节点：只装注入的节点（行 = 注入 hosts ∪ content 名单）；要种子全集用 install_seed_routes()。
 fn install_nodes(jsons: &[&str]) {
     let nodes: Vec<IpNode> = jsons
         .iter()
@@ -138,7 +137,7 @@ fn classification_is_hardcoded() {
     assert!(is_managed("docs.github.com"));
 }
 
-/// PAC 名单：全部路由行走代理（直连列表已删，github 族没有直连行）。
+/// PAC 名单：全部路由行走代理。
 #[test]
 fn pac_lists_proxy_only() {
     let _g = crate::pool::TEST_LOCK
@@ -299,7 +298,7 @@ fn render_family_dials_k8s_edge_not_fastly() {
             "{h} 不得混入 k8s 边"
         );
     }
-    // 既有渲染域不回退：viewscreen/objects-origin 仍拨 k8s 边。
+    // viewscreen/objects-origin 仍拨 k8s 边。
     for h in [
         "viewscreen.githubusercontent.com",
         "objects-origin.githubusercontent.com",

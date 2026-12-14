@@ -1,4 +1,4 @@
-//! 测试夹具共用：目录覆盖互斥锁 + 唯一临时目录（页面缓存/库存测试同款）。
+//! 测试夹具共用：目录覆盖互斥锁 + 唯一临时目录。
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};

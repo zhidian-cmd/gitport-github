@@ -127,8 +127,7 @@ async fn pending_merge_and_finish() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 摸新：touch 把时间戳刷到现在——唯一调用方是管（向 GitHub 确认"没失效"（304）之后）。
-/// 取命中永不摸（没过期纯交回）。
+/// 摸新钉子：取命中永不碰时间戳，只有管 304 确认"没失效"后 touch 刷到现在。
 #[test]
 fn touch_refreshes_mtime() {
     let (dir, _g) = own_dir("touch");
@@ -150,19 +149,17 @@ fn touch_refreshes_mtime() {
 fn ttl_boundaries() {
     let min = 60 * 1000u64;
     let day = 24 * 60 * min;
-    // 图库五域统一 24h（raw/私图特例已删）。
+    // 图库统一 24h。
     assert!(!is_expired("avatars.githubusercontent.com", 1, 1 + 23 * 60 * min), "头像 23h 不过期");
     assert!(is_expired("avatars.githubusercontent.com", 1, 1 + day + 1), "头像超 24h 过期");
     assert!(is_expired("raw.githubusercontent.com", 1, 1 + day + 1), "raw 也统一 24h");
     // 首页 7 天。
     assert!(!is_expired("github.com", 1, 1 + 7 * day - min), "首页 7 天内不过期");
     assert!(is_expired("github.com", 1, 1 + 7 * day + 1), "首页超 7 天过期");
-    // 时间戳读不到（0）保守按不过期。
     assert!(!is_expired("avatars.githubusercontent.com", 0, u64::MAX), "无时间戳不过期");
 }
 
-/// take 级时间戳：命中返回条目文件的修改时间（唯一时间戳），过期与否由调用方按它判定；
-/// 时间戳拨旧 25h 的头像条目照样交旧（先顶上，过期处理由取命中唤起）。
+/// take 级时间戳钉子：命中返回条目文件 mtime 供调用方判过期；过期条目照样交旧（先顶上）。
 #[test]
 fn take_returns_file_timestamp_and_serves_stale() {
     let (dir, _g) = own_dir("ttl");

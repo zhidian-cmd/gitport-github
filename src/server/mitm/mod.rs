@@ -69,8 +69,8 @@ pub async fn handle_connect_mitm<S>(
     let result = if alpn == b"h2" {
         hyper::server::conn::http2::Builder::new(TokioExecutor::new())
             // h2 窗口顶到 2^31−1（默认 64KB 会把上百流压成按 RTT 串行）；背压靠 release_capacity。
-            .initial_stream_window_size(i32::MAX as u32) // 流级顶格
-            .initial_connection_window_size(i32::MAX as u32) // 连接级顶格（所有流共享）
+            .initial_stream_window_size(i32::MAX as u32)
+            .initial_connection_window_size(i32::MAX as u32)
             .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
             .await
     } else {
@@ -108,8 +108,7 @@ pub(super) type UpstreamInfo = Arc<Mutex<String>>;
 
 #[derive(Clone)]
 pub(super) struct PeekRaw(pub Vec<Bytes>);
-/// 代理主体：TLS 拆封后的收发——受管域检查、请求整形、读体缓冲、流式直通；
-/// 分诊（缓存/302/分片/下载门/直连）全在 switchboard 总机，这里不含任何"归谁"判断。
+/// 代理主体：TLS 拆封后的收发——受管域检查、请求整形、读体缓冲、流式直通；分诊全在 switchboard 总机，这里不含任何"归谁"判断。
 async fn proxy_http(
     log: LogFn,
     mut req: hyper::Request<Incoming>,
@@ -140,13 +139,12 @@ async fn proxy_http(
         }
     }
     let info = UpstreamInfo::default();
-    // 页面缓存/302 记忆/分片/下载门/直连的分诊全在 switchboard 总机。
     let Ok(out) = upstream::upstream_request(&req, &host) else {
         return mitm_unavailable(&req, &host, "上游请求构造失败, 代理正在按表自动重试。");
     };
 
     let path = path_of(req.uri());
-    // git 智能协议 POST 与声明超限转流式（缓冲 >1MB 必 502）。
+    // git 智能协议 POST 与声明超限转流式。
     let mut streaming_reason = stream_decision(req.method(), &path, declared_content_len(&req));
     let mut overflow_prefix: Option<Vec<u8>> = None;
     let mut replay: Option<Bytes> = None;
@@ -186,7 +184,7 @@ async fn proxy_http(
         Some(b) => out.map(|_| upstream::full_body(b.clone())),
         None => out,
     };
-    // 分诊全在 switchboard（政策单点）；路由名随响应返回，统一包一次诊断头。
+    // 路由名随响应返回，统一包一次诊断头。
     let (mut resp, route) =
         match switchboard::dispatch(&log, &req, &out_body, &host, &path, &info, &replay).await {
             Ok(v) => v,
@@ -207,8 +205,7 @@ async fn proxy_http(
     }
     write_upstream(&log, resp, route, &info, &host, &path)
 }
-/// 只在 github.com 认 codeload 别名死路径（/owner/repo/(zip|tar.gz)/refs/... 规范路径
-/// 只在 codeload 存在，出现在主站一律甩给 codeload 应答）。
+/// 只在 github.com 认 codeload 别名死路径（/owner/repo/(zip|tar.gz)/refs/... 只在 codeload 存在，甩给 codeload 应答）。
 fn codeload_alias_host(host: &str, path: &str) -> Option<&'static str> {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     (host == "github.com"
@@ -365,17 +362,14 @@ fn write_upstream(
     host: &str,
     path: &str,
 ) -> axum::response::Response<BoxBody> {
-    // 每请求一行日志（host+路径+状态+路由）；遥测是本地吞掉的 204 黑洞（不转发、
-    // 无可失败环节），零信息量却每分钟刷几十条超长 URL，不上日志。
+    // 遥测是本地吞掉的 204 黑洞，零信息量却刷屏，不上日志。
     if route != "telemetry" {
         (log)(&format!("[请求] {host}{path} -> {} ({route})", resp.status()));
     }
     let (mut parts, body) = resp.into_parts();
     parts.headers.remove("connection");
     parts.headers.remove("transfer-encoding");
-    // no-store 只对库存覆盖的域开（store::kind 命中的七族）：浏览器缓存让位代理库存——
-    // 资产/图片由库存层接（本机回环毫秒级，重复不再回源）。
-    // 其余受管域（pixiv 等）没有库存承接，不写——上游缓存策略原样回浏览器。
+    // no-store 只对有库存承接的域开（浏览器缓存让位库存）；其余受管域上游缓存策略原样透传。
     if cache::store::kind(host).is_some() {
         parts
             .headers

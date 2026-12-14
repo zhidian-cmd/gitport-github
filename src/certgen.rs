@@ -100,7 +100,7 @@ fn sign_leaf(
         .distinguished_name
         .push(rcgen::DnType::CommonName, host);
     params.not_before = now - time::Duration::hours(1);
-    params.not_after = now + time::Duration::days(365); // 1 年
+    params.not_after = now + time::Duration::days(365);
     params.key_usages = vec![
         KeyUsagePurpose::DigitalSignature,
         KeyUsagePurpose::KeyEncipherment,
@@ -143,7 +143,7 @@ pub fn tls_acceptor_of(a: &Arc<Authority>) -> SslAcceptor {
         SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).expect("TLS 基座初始化不会失败");
     base.set_servername_callback(move |ssl, _alert| {
         let Some(host) = ssl.servername(NameType::HOST_NAME) else {
-            return Err(SniError::ALERT_FATAL); // 无 SNI：无证书可出
+            return Err(SniError::ALERT_FATAL);
         };
         // 查表统一转小写（SNI 大小写不敏感）。
         let ctx = authority
@@ -204,7 +204,7 @@ fn generate() -> Result<Arc<Authority>, String> {
         .distinguished_name
         .push(rcgen::DnType::OrganizationName, "gitport-github");
     params.not_before = now - time::Duration::hours(1);
-    params.not_after = now + time::Duration::days(3650); // 10 年
+    params.not_after = now + time::Duration::days(3650);
     params.key_usages = vec![
         KeyUsagePurpose::KeyCertSign,
         KeyUsagePurpose::DigitalSignature,
@@ -239,7 +239,6 @@ impl Authority {
             .open(key_path)
             .map_err(|e| e.to_string())?;
         if let Err(e) = crate::winsec::restrict_to_current_user(&key_path.to_string_lossy()) {
-            // 收紧失败即删钥禁用 MITM。
             drop(f);
             let _ = std::fs::remove_file(key_path);
             return Err(format!("ca.key 权限收紧失败, 已删除该文件(禁用 MITM): {e}"));

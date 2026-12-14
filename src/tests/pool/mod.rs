@@ -5,12 +5,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
-// 全局串行锁在 pool::TEST_LOCK：路由表/串发表/连接池都是进程级全局态。
 
 fn tmpdir() -> PathBuf {
     let n = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
     let d = std::env::temp_dir().join(format!("gitport_test_{}_{n}", std::process::id()));
-    // 先删旧目录：防 pid 复用残留 routes/plans.json 干扰测试。
+    // 先删旧目录：防 pid 复用残留 routes.json 干扰测试。
     let _ = std::fs::remove_dir_all(&d);
     if let Err(e) = std::fs::create_dir_all(&d) {
         panic!("测试临时目录创建失败 {d:?}: {e}");
@@ -113,7 +112,7 @@ fn old_format_routes_rebuild_from_seeds() {
 
 #[test]
 fn former_direct_domains_now_pooled() {
-    // 原 direct 4 域已进池，hosts 行保留 pac 但不再直连。
+    // 原直连域进池：受管且有路由 IP 边，不再直连。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
@@ -246,7 +245,7 @@ fn encode_routes_roundtrip() {
     let ips = back["ips"].as_array().expect("ips 应是数组");
     assert_eq!(ips.len(), 3);
     assert_eq!(ips[1]["ip"], "5.6.7.8");
-    // sni/verify 键已彻底删除：节点只剩 ip/hosts/latency。
+    // 节点只剩 ip/hosts/latency 键。
     assert!(ips[0].get("sni").is_none() && ips[0].get("verify").is_none(), "{b}");
     // routes 段只记 content 名单：查到 = 内容域，查不到 = 会话域（行由 ips 段派生）。
     let routes = back["routes"].as_object().expect("routes 段应是对象");
@@ -511,8 +510,7 @@ async fn h1_dial_never_touches_pool() {
     crate::robot::hands::set_dial_port(0); // 复位，别影响别的测试
 }
 
-/// h1 不读认领表：IP 被认领也照常真拨（哨兵 ERR_ALL_CLAIMED 只服务 h2 池去重，
-/// h1 没有池可重查，等了也没有现成的可拿）。
+/// h1 不读认领表：IP 被认领也照常真拨（哨兵 ERR_ALL_CLAIMED 只服务 h2 池去重）。
 #[tokio::test]
 async fn h1_dial_ignores_dial_claims() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -592,7 +590,7 @@ fn codeload_route_isolated_to_verified_ips() {
     assert_eq!(declared.len(), 2, "codeload 只该挂两个实测可用的 IP");
     assert!(verified.iter().all(|ip| declared.contains(ip)));
 
-    // 生产加载路径要自己补出 codeload 行，别退回 github.com 整组 IP；空目录=全新安装吃种子，dist 目录=现有用户表。
+    // 加载路径要自己补出 codeload 行，别退回 github.com 整组 IP；空目录与 dist 现有表都验。
     let mut dirs = vec![tmpdir()];
     if let Ok(raw) = std::fs::read_to_string("dist/routes.json") {
         let d = tmpdir();
@@ -615,7 +613,7 @@ fn codeload_route_isolated_to_verified_ips() {
     }
 }
 
-/// 镜像链不落盘回写：旧 mirrors* 段停读后落盘只有 ips + routes。全程纯函数不碰磁盘真网。
+/// 镜像链不落盘回写：落盘只有 ips + routes；全程纯函数不碰磁盘。
 #[test]
 fn mirror_chains_no_disk_write() {
     let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());

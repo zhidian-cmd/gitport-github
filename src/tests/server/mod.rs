@@ -387,7 +387,7 @@ fn chunked_request_body_is_refused() {
     assert!(!headers_have_chunked(b""));
 }
 
-/// 分片门槛：TLS 握手(0x16)且够长才拆；SSH/HTTP/过短流不拆。拆分形态：2~3 段、无缝覆盖全量、首刀 1..=16。
+/// 分片门槛：TLS 握手(0x16)且够长才拆，SSH/HTTP/过短流不拆；拆分形态 2~3 段无缝覆盖。
 #[test]
 fn hello_split_ranges_gate() {
     let tls_long: Vec<u8> = std::iter::once(0x16u8)

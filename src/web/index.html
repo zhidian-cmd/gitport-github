@@ -6,10 +6,8 @@
 <title>GitPort GitHub 工作台</title>
 <link rel="stylesheet" href="/style.css">
 <script>
-// 渲染自愈看门狗（治"整块内容消失"）：
-// ① DOM 截断——WebView2 网络栈随系统代理刷新重启时可能拦腰截断页面，断处 DOM 整块丢失且 body 尾的 app.js 不执行 → 看门狗放 head，哨兵缺失即整页重载；
-// ② 合成器停帧（2026-10-10 CDP 实锤）——托盘恢复后合成器卡旧画面，DOM 完整但下半截不重绘 → 轻推 zoom(1.0001 再复原) 强制全量重绘。
-// 加载/恢复可见/获得焦点各查一次，60s 内最多重载 3 次。
+// 渲染自愈看门狗（治"整块内容消失"）：哨兵缺失 = DOM 被拦腰截断（看门狗放 head，body 尾 app.js 可能没执行）→ 整页重载；
+// DOM 完整但合成器停帧 → 轻推 zoom 强制重绘。加载/恢复可见/获得焦点各查一次，60s 内最多重载 3 次。
 (function () {
   var KEY = "fp_dom_heal", N = 3, WIN = 60000;
   function nudgePaint() {
@@ -30,7 +28,7 @@
     }
   }
   document.addEventListener("DOMContentLoaded", function () {
-    // 滚动确定性: 页面每次加载一律从顶部开始(会话恢复曾把位置带回半中央)。
+    // 滚动确定性: 页面每次加载一律从顶部开始。
     try { history.scrollRestoration = "manual"; } catch (e) {}
     requestAnimationFrame(function () { scrollTo(0, 0); });
     setTimeout(heal, 800);
@@ -322,7 +320,7 @@ function sliceResponse(full, range, headOnly) {
 
       <!-- 运行日志 -->
       <section id="view-logs" class="view">
-        <!-- 2026-10-18 去掉外层 panel：页面标题已有“运行日志”，再套就是三层框套框；工具栏单列一行，日志框直接填满。 -->
+        <!-- 不套外层 panel：页面标题已有“运行日志”，工具栏单列一行，日志框直接填满。 -->
         <div class="view-toolbar">
           <label class="check"><input type="checkbox" id="autoScroll" checked> 自动滚动</label>
           <div class="row head-row">

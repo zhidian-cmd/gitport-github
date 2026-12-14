@@ -152,8 +152,7 @@ fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
     );
 }
 
-/// no-store 只对库存域开（store::kind 命中）：浏览器缓存让位代理库存（重复不再回源）；
-/// 无库存的受管域（pixiv）透传上游缓存策略。
+/// no-store 只对库存域开（浏览器缓存让位库存），无库存受管域透传上游缓存策略。
 #[test]
 fn write_upstream_forces_no_store() {
     let log: LogFn = std::sync::Arc::new(|_| {});

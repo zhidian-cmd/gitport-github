@@ -1,5 +1,4 @@
-﻿//! 连接池：通道收录/门房分配/闲置焚毁，统一入口 get_or_build；登记处 route.rs 在侧。
-//! 造通道归机器人（src/robot/），本层只存货接申请。
+﻿//! 连接池：通道收录/门房分配/闲置焚毁，统一入口 get_or_build；造通道归机器人，本层只存货接申请。
 pub mod ledger;
 pub mod route;
 
@@ -54,7 +53,6 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
         }
     };
 
-    // ips：节点实测数据。
     if let Some(ips) = obj.get("ips") {
         match serde_json::from_value::<Vec<route::IpSpec>>(ips.clone()) {
             Ok(v) => doc.ips = v,
@@ -65,8 +63,7 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
         }
     }
 
-    // routes：只认 content 名单 {"content": [域名...]}。session/download 段与
-    // 扁平/旧数组格式全停读——路由行由 ips 段节点 hosts 自动派生，session 不再手记。
+    // routes：只认 content 名单；其余段全停读（路由行由 ips 段 hosts 自动派生）。
     if let Some(serde_json::Value::Object(map)) = obj.get("routes") {
         for (key, value) in map {
             if key == "content" {
@@ -92,7 +89,6 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
                     say("[串发] routes[content] 格式不对, 该段丢弃".into());
                 }
             } else {
-                // 旧分组 session/download、扁平键、其他手写段：一律停读不炸。
                 say(format!("[串发] routes.json routes[{key}] 段已停读(行由 ips 段自动派生)"));
             }
         }
@@ -125,8 +121,7 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
         doc.memo.sort_by(|a, b| a.0.cmp(&b.0));
     }
 
-    // mirrors*（含裸 mirrors/mirrors_big/mirrors_small）全是旧格式残留：
-    // 镜像唯一真源是 settings.workerMirrors 注册表，一律停读。
+    // mirrors* 段全停读：镜像唯一真源是 settings.workerMirrors 注册表。
     for k in obj.keys() {
         if k.starts_with("mirrors") {
             say(format!("[串发] routes.json {k} 段已停读(旧格式), 镜像按注册表重建"));
@@ -193,7 +188,7 @@ static ROUTES_SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 /* ---------- memo 运行记忆（表外域名 → 候选 IP）---------- */
 
-/// memo 内存态：加载时从 routes.json memo 段播种（外加 settings.dnsMemo 一次性迁移）。
+/// memo 内存态：加载时从 routes.json memo 段播种。
 static MEMO: std::sync::OnceLock<Mutex<HashMap<String, Vec<String>>>> = std::sync::OnceLock::new();
 
 fn memo_lock() -> std::sync::MutexGuard<'static, HashMap<String, Vec<String>>> {
@@ -279,8 +274,7 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     let parsed = raw
         .as_deref()
         .and_then(|b| parse_routes_tolerant(b, log.as_ref()));
-    // 健康 = ips 非空即可：行由节点 hosts 派生，content 名单只是标注，缺了也能装表
-    // （全按会话域对待），不因名单缺失重建抹掉手调节点。
+    // 健康 = ips 非空即可：content 名单缺失也能装表，不因此重建抹掉手调节点。
     let healthy = parsed.as_ref().is_some_and(|(d, salvaged)| !*salvaged && !d.ips.is_empty());
 
     // memo 与表健康无关：先取出（无论表坏不坏，解析出的记忆照单全收）。
@@ -337,7 +331,6 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     let need_write = !healthy || dropped > 0;
     route::install(nodes, doc.content);
     crate::robot::hands::serial_install(&last_ip);
-    // memo 播种：routes.json memo 段。
     {
         let mut g = memo_lock();
         for (host, ips) in doc.memo {

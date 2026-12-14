@@ -283,7 +283,7 @@ fn resume_never_moves_cursor_backward() {
 fn insert_unowned_rejects_overlapping_range() {
     let mut l = Ledger::new(0, 10 * MB);
     check_coverage(&l, 0, 10 * MB);
-    // 起点不同但区间落在现有段内部 → 必须拒绝（这正是实测重叠分片的成因）。
+    // 起点不同但区间落在现有段内部 → 必须拒绝。
     assert!(!l.insert_unowned(3 * MB, 6 * MB), "重叠尾巴不得入账");
     assert!(!l.insert_unowned(8 * MB, 12 * MB), "尾部相交也不得入账");
     check_coverage(&l, 0, 10 * MB); // 账本没被破坏

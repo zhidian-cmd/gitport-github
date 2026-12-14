@@ -1,6 +1,4 @@
-//! 点名解析：ips() 要 IP（系统 DNS+三家 DoH 四路并发、去重滤内网、端口恒 443）；
-//! ech() 要 ECH 钥匙（阿里+DNSPod 先到先用、缓存半小时）；system() 单独系统 DNS。
-//! TLS 工具借自 hands。
+//! 点名解析：ips() 要 IP（系统 DNS+三家 DoH 并发、去重滤内网、端口恒 443），ech() 要 ECH 钥匙，system() 单独系统 DNS。
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use boring::base64::decode_block;
@@ -56,8 +54,7 @@ pub fn invalidate(name: &str) {
     lock_cache().remove(name);
 }
 
-/// 统一系统 DNS 解析入口：域名 → 过滤内网/保留地址后的 IP 列表；5s 超时。
-/// 所有按域名拨（查系统 DNS 来源）的地方共用这一道工序。
+/// 统一系统 DNS 解析入口：域名 → 滤内网/保留地址后的 IP 列表，5s 超时；按域名拨共用此入口。
 pub(crate) async fn system(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     let addr = format!("{host}:{port}");
     let lookup =
@@ -133,7 +130,7 @@ pub(crate) fn bogon_addr(ip: std::net::IpAddr) -> bool {
     }
 }
 
-// ---- DoH（JSON API）：系统 DNS + 三家 DoH 并发去重，serde_json 直解，零新依赖 ----
+// ---- DoH（JSON API，serde_json 直解）----
 
 /// (直连 IP, SNI/Host, 查询路径)——直连 IP 免 DNS；SNI 用各家真域名。
 const DOH_PROVIDERS: &[(&str, &str, &str)] = &[
@@ -145,8 +142,7 @@ const DOH_PROVIDERS: &[(&str, &str, &str)] = &[
 /// DoH 查询/收体预算。
 const DOH_BUDGET: Duration = Duration::from_millis(2500);
 
-/// DoH JSON 单源查询：GET {path}?name={name}&type={rr} → 应答正文。
-/// ips()（type 1 取 A 记录）与 ech()（type 65 取 ECH 公钥）共用同一传输。
+/// DoH JSON 单源查询：GET {path}?name={name}&type={rr} → 应答正文；A 记录与 ECH 钥匙共用。
 async fn doh_json_query(
     ip: &str,
     sni: &str,
@@ -173,7 +169,7 @@ async fn doh_json_query(
     let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS)
         .await
         .map_err(|e| format!("DoH {ip} TLS 握手: {e}"))?;
-    // ALPN 已声明 h2 且服务端选 h2：按 h2 拆信，跟全仓上游栈一致，不再硬按 h1 解析。
+    // ALPN 已声明 h2 且服务端选 h2：按 h2 拆信，与全仓上游栈一致。
     let (send, conn) = tokio::time::timeout(DOH_BUDGET, h2::client::Builder::new().handshake(tls))
         .await
         .map_err(|_| format!("DoH {ip} h2 握手超时"))?
@@ -219,8 +215,7 @@ async fn doh_json(
     parse_doh_json(&body)
 }
 
-/// DoH JSON 应答公共骨架：Status 非 0 报错；Answer[] 里挑出 rr 类型的 data 串。
-/// A 记录与 ECH 钥匙两个解析器共用同一纪律；ips() 侧的错误会被静默丢弃，仅钥匙路径对外可见。
+/// DoH JSON 应答公共骨架：Status 非 0 报错，Answer[] 挑 rr 类型；ips() 侧错误静默丢弃。
 fn doh_answer_datas(body: &str, rr: u16) -> Result<Vec<String>, String> {
     let v: Value =
         serde_json::from_str(body).map_err(|e| format!("JSON 不完整({e})"))?;
@@ -260,7 +255,7 @@ fn merge_addrs(sources: Vec<Vec<IpAddr>>) -> Vec<IpAddr> {
 
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// (IP, TLS 握手时报的 SNI, DoH JSON 接口路径)。都不在污染名单上。
+/// (IP, TLS 握手 SNI, DoH JSON 接口路径)，都不在污染名单上。
 const SERVERS: [(&str, &str, &str); 2] = [
     ("223.5.5.5", "dns.alidns.com", "/resolve"),
     ("120.53.53.53", "dopub.dnspod.cn", "/dns-query"),
@@ -283,7 +278,7 @@ fn cache_get(name: &str) -> Option<Vec<u8>> {
     })
 }
 
-/// 两家 DoH 并发取钥匙，先到先用；全灭汇总各家原因（原串行实现末家错误会盖掉前家）。
+/// 两家 DoH 并发取钥匙，先到先用；全灭汇总各家原因。
 async fn fetch(name: &str) -> std::io::Result<Vec<u8>> {
     use futures_util::future::select_all;
     let mut futs: Vec<_> = SERVERS
@@ -320,7 +315,7 @@ async fn doh_get(ip: &str, sni: &str, path: &str, name: &str) -> std::io::Result
     ech_from_json(&body).map_err(|e| std::io::Error::other(format!("DoH 解析失败: {e}")))
 }
 
-/// 纯解析：DoH JSON 正文 → ech 公钥字节。可测。
+/// 纯解析：DoH JSON 正文 → ech 公钥字节（无 IO，可测）。
 fn ech_from_json(body: &str) -> Result<Vec<u8>, String> {
     for data in doh_answer_datas(body, 65)? {
         if let Some(cfg) = ech_from_record(&data)? {
