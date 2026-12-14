@@ -81,23 +81,25 @@ fn ensure_dir(dir: &std::path::Path) -> bool {
 }
 
 /// 库存域分类（URL 表）：Assets 走分片器内部（Range 分片拉取），Content 由总机直答
-/// （从通道池取一条通道整包 GET，不分段——viewscreen 接受 Range 但分段不可靠），
-/// Home 是首页随请求行（路径限定恰好 / 且无查询串，由 take.rs 比对）。
+/// （从通道池取通道整包 GET），Whole 由存函数**自己**从通道池取通道、自己发不带 Range
+/// 的整包 GET、超时自己管（viewscreen 接受 Range 但分段不可靠，也不蹭 get_direct 的
+/// 2s 预算），Home 是首页随请求行（路径限定恰好 / 且无查询串，由 take.rs 比对）。
 pub(crate) enum Kind {
     Assets,
     Content,
+    Whole,
     Home,
 }
 
 pub(crate) fn kind(host: &str) -> Option<Kind> {
     match host {
         "github.githubassets.com" => Some(Kind::Assets),
+        "viewscreen.githubusercontent.com" => Some(Kind::Whole),
         "camo.githubusercontent.com"
         | "avatars.githubusercontent.com"
         | "user-images.githubusercontent.com"
         | "private-user-images.githubusercontent.com"
-        | "raw.githubusercontent.com"
-        | "viewscreen.githubusercontent.com" => Some(Kind::Content),
+        | "raw.githubusercontent.com" => Some(Kind::Content),
         "github.com" => Some(Kind::Home),
         _ => None,
     }
@@ -760,6 +762,60 @@ pub(in crate::server::mitm) async fn serve_assets(
                                     }
                                 }
                                 Err(e) => (lg)(&format!("[库存] {p} 入库失败({e})")),
+                            }
+                            Ok(Cached {
+                                status: st,
+                                hdrs,
+                                body,
+                            })
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(format!("要通道失败: {e}")),
+                };
+                finish(&u, res);
+            });
+            rx
+        }
+    };
+    let res = match wait(rx).await {
+        Some(res) => res,
+        None => Err("拉取任务消失".to_string()),
+    };
+    match res {
+        Ok(c) => Ok((
+            response_from_strings(c.status, &c.hdrs, c.body, None),
+            "store",
+        )),
+        Err(e) => {
+            (log)(&format!("[库存] {host}{path} 拉取放弃({e})"));
+            Err(plain_502())
+        }
+    }
+}
+
+// ---------- 整包直答（viewscreen）：存函数自己取通道、自己拉、超时自己管 ----------
+
+/// viewscreen 直答：begin 在途合并；未命中派独立任务——**从通道池取通道（get_or_build），
+/// 自己发一个不带 Range 的整包 GET（30s 停滞界自管，不蹭 get_direct 的预算与记账）**，
+/// 拉完入库。任务与浏览器解耦：浏览器断开无所谓，总会自己拉完。
+pub(in crate::server::mitm) async fn serve_whole(
+    log: &LogFn,
+    _req: &hyper::Request<Incoming>,
+    host: &str,
+    path: &str,
+) -> Result<(axum::response::Response<BoxBody>, &'static str), axum::response::Response<BoxBody>> {
+    let url = format!("https://{host}{path}");
+    let rx = match begin(&url) {
+        Begin::Joined(rx) => rx,
+        Begin::Started(rx) => {
+            let (u, h, lg) = (url.clone(), host.to_string(), log.clone());
+            tokio::spawn(async move {
+                let res = match crate::pool::get_or_build(&h, &lg).await {
+                    Ok((up, _)) => match super::fetch::pull_whole_plain(up, &u, &h, &lg).await {
+                        Ok((st, hdrs, body)) => {
+                            if let Err(e) = put(&u, &h, st, &hdrs, &body) {
+                                (lg)(&format!("[库存] {u} 入库失败({e})"));
                             }
                             Ok(Cached {
                                 status: st,

@@ -149,6 +149,7 @@ pub(super) async fn direct_full(
 const SESSION_REQUEST_BUDGET: Duration = Duration::from_millis(2500); // 会话域响应头预算
 
 /// 响应头预算按 host 分类：静态/其他 2s（REQUEST_BUDGET），会话域 2.5s。
+/// （viewscreen 的直答不再走 get_direct——存函数自取通道自管 30s 停滞界。）
 fn request_budget(host: &str) -> Duration {
     if crate::robot::host_class(host) == crate::robot::HostClass::Session {
         SESSION_REQUEST_BUDGET

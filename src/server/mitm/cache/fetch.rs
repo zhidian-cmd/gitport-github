@@ -67,6 +67,60 @@ pub(in crate::server::mitm) async fn fetch_whole(
     fetch_retried(&up, host, url, None, &[], log).await
 }
 
+/// 整包直答拉取（viewscreen 存用）：不带 Range 的普通 GET——该域接受 Range 但分段
+/// 不可靠，经你定调整包拉。停滞界（头 30s / 体 30s）在本函数自管：取了通道想怎么用
+/// 怎么用，超时是外部调用方的事，与通道池和 get_direct 无关。
+pub(in crate::server::mitm) async fn pull_whole_plain(
+    up: crate::pool::ledger::H2Upstream,
+    url: &str,
+    host: &str,
+    log: &LogFn,
+) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
+    let path = path_of_url(url);
+    let mut n = 0;
+    loop {
+        let req = whole_request(url)?;
+        // 外层超时当场报错；内层 Err 才是 h2 发送错误（含拒流，重试）。
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(HEAD_STALL_SECS),
+            upstream::h2_send(&up, &req, &None::<Bytes>),
+        )
+        .await
+        .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))?;
+        let resp = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                if e.contains("refused stream") && n < 3 {
+                    n += 1;
+                    (log)(&format!(
+                        "[库存] {host}{path} 上游拒流, 等 500ms 原通道重试({n}/3)"
+                    ));
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
+                }
+                return Err(e);
+            }
+        };
+        let (parts, body) = resp.into_parts();
+        let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
+            .await
+            .map_err(|e| format!("收体失败({e})"))?;
+        let hdrs: Vec<Vec<String>> = super::super::snapshot_headers(&parts.headers, &[]);
+        return Ok((parts.status.as_u16(), hdrs, collected));
+    }
+}
+
+/// 整包请求构造：不带 Range、固定协商 gzip（GitHub 对 br 只回明文，gzip 是它实际能给的最优档）。
+fn whole_request(url: &str) -> Result<hyper::Request<BoxBody>, String> {
+    hyper::Request::builder()
+        .uri(url)
+        .header("accept", "*/*")
+        .header("user-agent", upstream::BROWSER_UA)
+        .header("accept-encoding", "gzip")
+        .body(upstream::empty_body())
+        .map_err(|e| format!("请求构造失败({e})"))
+}
+
 fn path_of_url(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
 }
