@@ -1,8 +1,9 @@
-//! 管的钉子：图片夹层宽限清扫（保鲜期 + 7 天内不删、超了才删）。
-//! 目录覆盖是进程级单值，全局状态用例共用一把锁串行。
+//! 管的钉子：清扫节流（距上次超 10 分钟才触发、CAS 抢占只赢一个）、图片夹层宽限清扫、
+//! keep mtime 清扫、首页过期条目删除。目录覆盖是进程级单值，全局状态用例共用一把锁串行。
 
 use super::super::store;
 use super::super::tmpdir;
+use std::sync::atomic::Ordering;
 use std::sync::MutexGuard;
 
 fn own_dir(tag: &str) -> (std::path::PathBuf, MutexGuard<'static, ()>) {
@@ -24,7 +25,38 @@ fn put_avatar(dir: &std::path::Path, url: &str, stale_hours_ago: u64) {
     std::fs::write(&path, super::super::entry::encode(url, &hdrs, &body)).unwrap();
 }
 
-/// 宽限清扫：超保鲜期但在 7 天宽限内的条目保留（等管重拉覆盖），超宽限的删。
+// ---------- 清扫节流 ----------
+
+/// 节流判定钉子：从未清扫（0）视为到期；周期内不重复触发；满一个周期触发。
+#[test]
+fn sweep_due_throttles() {
+    use super::sweep_due;
+    assert!(sweep_due(0, 1000), "从未清扫必须触发");
+    assert!(!sweep_due(1000, 1000 + 599_999), "周期内不许重复触发");
+    assert!(sweep_due(1000, 1000 + 600_000), "满一个周期触发");
+}
+
+/// 抢占钉子：到期唤起会盖上时间戳；周期内再调不重复抢占（时间戳不变）。
+#[tokio::test]
+async fn sweep_if_due_claims_and_updates() {
+    let (dir, _g) = own_dir("sweepif");
+    super::LAST_SWEEP_MS.store(0, Ordering::Relaxed);
+    super::sweep_if_due(&log_sink());
+    let stamped = super::LAST_SWEEP_MS.load(Ordering::Relaxed);
+    assert_ne!(stamped, 0, "抢占后必须盖上时间戳");
+
+    // 周期内再调：时间戳保持不变（没被重复抢占）。
+    super::LAST_SWEEP_MS.store(crate::util::now_ms(), Ordering::Relaxed);
+    super::sweep_if_due(&log_sink());
+    let after = super::LAST_SWEEP_MS.load(Ordering::Relaxed);
+    assert!(
+        (after as i64 - crate::util::now_ms() as i64).abs() < 5000,
+        "周期内再调不许重新盖戳"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 宽限清扫：超保鲜期但在 7 天宽限内的条目保留（等续期覆盖），超宽限的删。
 #[test]
 fn sweep_images_grace_window() {
     let (dir, _g) = own_dir("grace");
@@ -62,7 +94,7 @@ fn sweep_images_skips_entries_without_stored_at() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ---------- 首页随请求行的过期处理：管直接删，不后台重拉 ----------
+// ---------- 首页过期条目：取唤起删除（不续期，见 take.rs） ----------
 
 fn put_home(dir: &std::path::Path, url: &str, born_ms: u64) -> std::path::PathBuf {
     let path = dir.join(crate::util::stable_hash16(url));
@@ -76,48 +108,15 @@ fn log_sink() -> crate::util::LogFn {
     std::sync::Arc::new(|_: &str| {})
 }
 
-/// 首页过期：管收到命中留痕直接删条目（不重拉），下一次请求未命中随请求存新。
+/// 首页过期条目删除：remove 直接删文件，下一次请求未命中随请求存新。
 #[test]
-fn home_expired_entry_is_removed_not_refetched() {
+fn remove_deletes_entry_file() {
     let (dir, _g) = own_dir("home-exp");
     let url = "https://github.com/";
     let now = crate::util::now_ms();
     let path = put_home(&dir, url, now - 8 * 24 * 3600 * 1000); // 8 天前出生：超 7 天保鲜期
-    super::handle(
-        super::Mail::Home {
-            url: url.to_string(),
-            stored_at_ms: now - 8 * 24 * 3600 * 1000,
-        },
-        &log_sink(),
-    );
-    assert!(!path.exists(), "过期的首页条目必须被管直接删除");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 首页新鲜：条目保留且 mtime 摸新（表示最近被取过）。
-#[test]
-fn home_fresh_entry_is_kept_and_touched() {
-    let (dir, _g) = own_dir("home-fresh");
-    let url = "https://github.com/";
-    let now = crate::util::now_ms();
-    let path = put_home(&dir, url, now - 1000); // 1 秒前出生：新鲜
-    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(past))
-        .unwrap();
-    super::handle(
-        super::Mail::Home {
-            url: url.to_string(),
-            stored_at_ms: now - 1000,
-        },
-        &log_sink(),
-    );
-    assert!(path.exists(), "新鲜的首页条目必须保留");
-    let after = std::fs::metadata(&path).unwrap().modified().unwrap();
-    assert!(after > past, "新鲜命中应把 mtime 摸新");
+    store::remove(url, "github.com");
+    assert!(!path.exists(), "过期的首页条目必须被删除");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

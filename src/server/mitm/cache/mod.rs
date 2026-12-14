@@ -1,6 +1,7 @@
-//! 缓存层封面：缓存实例（根目录 + 管的邮箱）、URL 表、内容资格表；声明子文件。
-//! 子文件：entry（条目格式）、take（取主流程）、store（库存夹层+首页随请求入库）、
-//! fetch（分片拉取器）、manage（管：过期判定 + 后台重拉/删除 + 定时清扫）。
+//! 缓存层封面：缓存实例（根目录）、URL 表、内容资格表、缓存门准入；声明子文件。
+//! 子文件：entry（条目格式）、take（取主流程）、store（库存夹层+首页随请求入库+续期）、
+//! fetch（分片拉取器+整包拉取）、manage（按需唤起的清扫包）。
+//! 管无常驻任务：取命中时顺手判过期（过期唤起续期/删除），清扫按节流唤起。
 //!
 //! 调用方向只有一条：总机 → 取(take) → 存(store) → 拉取器(fetch) → 通道池/上游；
 //! 取给管(manage)只投邮箱，管调存做后台重拉。
@@ -38,56 +39,32 @@ pub(in crate::server::mitm) fn gate_open(method: &http::Method, headers: &http::
             .unwrap_or(false)
 }
 
-// ---------- 缓存实例与管的邮箱 ----------
+// ---------- 缓存实例 ----------
 
-/// 取投给管的命中留痕；管判保鲜期决定摸新还是续期。
-#[derive(Debug)]
-pub(crate) enum Mail {
-    /// 资源行命中：(完整 URL, host, 条目出生时刻毫秒, 条目头里的续期凭证)。
-    /// 过期由管叫存续期（带凭证问一句），凭证就是条目头快照里的 etag/last-modified。
-    Resource {
-        url: String,
-        host: String,
-        stored_at_ms: u64,
-        etag: Option<String>,
-        last_modified: Option<String>,
-    },
-    /// 首页随请求行命中：(完整 URL, 条目出生时刻毫秒)。过期由管直接删——
-    /// 后台没有登录态，问出来的结果不对版，不能续期。
-    Home { url: String, stored_at_ms: u64 },
-}
-
-/// 缓存实例：持根目录与管的邮箱。启动时建实例（进程级一个），根目录由启动处给定。
+/// 缓存实例：持根目录。启动时建实例（进程级一个），根目录由启动处给定。
+/// 管无常驻任务——过期处理由取命中时按需唤起（见 take.rs），清扫按节流唤起（见 manage.rs）。
 pub(crate) struct Cache {
     root: std::path::PathBuf,
-    mail: tokio::sync::mpsc::UnboundedSender<Mail>,
 }
 
 impl Cache {
-    fn new(root: std::path::PathBuf, mail: tokio::sync::mpsc::UnboundedSender<Mail>) -> Self {
-        Self { root, mail }
+    fn new(root: std::path::PathBuf) -> Self {
+        Self { root }
     }
 
     /// 缓存根目录（.cache/）。
     pub(in crate::server::mitm) fn root(&self) -> &std::path::Path {
         &self.root
     }
-
-    /// 取给管投邮箱，不等回音；投递失败只影响下一轮清扫兜底。
-    pub(crate) fn notify(&self, mail: Mail) {
-        let _ = self.mail.send(mail);
-    }
 }
 
 static CACHE_CELL: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
 
-/// 启动时建缓存实例：根目录由启动处给，顺带起管（常驻收邮箱 + 定时清扫）。
-/// 管的任务用显式 runtime 派发——调用点在 main 里，隐式 runtime 上下文尚未建立。
-pub(crate) fn init(root: std::path::PathBuf, log: crate::util::LogFn, rt: &tokio::runtime::Runtime) {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    manage::start(rt, rx, log.clone());
-    let _ = CACHE_CELL.set(Cache::new(root, tx));
-    log("[缓存] 实例就绪, 管已启动");
+/// 启动时建缓存实例：根目录由启动处给。不 spawn 任何任务——
+/// 过期处理与清扫都在请求路径上按需唤起，启动期零异步依赖。
+pub(crate) fn init(root: std::path::PathBuf, log: crate::util::LogFn) {
+    let _ = CACHE_CELL.set(Cache::new(root));
+    log("[缓存] 实例就绪");
 }
 
 /// 缓存实例；必须先 init。取/存的运行时路径都经它。
