@@ -362,8 +362,8 @@ fn write_upstream(
     host: &str,
     path: &str,
 ) -> axum::response::Response<BoxBody> {
-    // 遥测是本地吞掉的 204 黑洞，零信息量却刷屏，不上日志。
-    if route != "telemetry" {
+    // 遥测是本地吞掉的 204 黑洞、store 是库存命中的常态成功响应；两者零信息量却刷屏，不上日志。
+    if route != "telemetry" && route != "store" {
         (log)(&format!("[请求] {host}{path} -> {} ({route})", resp.status()));
     }
     let (mut parts, body) = resp.into_parts();
