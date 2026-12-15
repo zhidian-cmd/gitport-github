@@ -1,4 +1,4 @@
-//! 总机钉子：缓存门的行限定（cache_row_open）——github.com 首页要恰好 `/`，viewscreen 要资产后缀，其余全域。
+//! 总机钉子：缓存门的行限定（cache_row_open）——github.com 首页要恰好 `/` 或 worker 资产前缀，viewscreen 要资产后缀，其余全域。
 
 use crate::server::mitm::switchboard::cache_row_open;
 
@@ -9,6 +9,22 @@ fn home_row_limit_is_literal() {
     assert!(!cache_row_open("github.com", "/?tab=repos"));
     assert!(!cache_row_open("github.com", "/features"));
     assert!(!cache_row_open("github.com", "/octocat/repo"));
+}
+
+/// github.com 主站 worker 资产行：/assets-cdn/worker/ 前缀进缓存（带 query/大小写路径照进），其余 assets-cdn 子路径不进。
+#[test]
+fn worker_row_limit_is_prefix() {
+    assert!(cache_row_open(
+        "github.com",
+        "/assets-cdn/worker/chunk-11852-7a9b1ab3dfff51fa.js"
+    ));
+    assert!(cache_row_open(
+        "github.com",
+        "/assets-cdn/worker/chunk.js?v=1"
+    ));
+    assert!(!cache_row_open("github.com", "/assets-cdn/worker"));
+    assert!(!cache_row_open("github.com", "/assets-cdn/other/x.js"));
+    assert!(!cache_row_open("github.com", "/assets-cdn/workerx/x.js"));
 }
 
 /// viewscreen 行：资产后缀进缓存（大小写不敏感、query 不碍事），端点路径不进。

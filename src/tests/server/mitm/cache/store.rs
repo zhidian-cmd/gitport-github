@@ -68,6 +68,38 @@ fn viewscreen_is_treated_as_assets() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 夹层分流：assets/ 大夹下三域名子夹，worker 路径从首页 keep 里拆出来，其余 github.com 路径仍是首页。
+#[test]
+fn shelf_split_by_host_and_path() {
+    assert_eq!(shelf_of("github.githubassets.com", "/assets/x.js"), "assets/githubassets");
+    assert_eq!(shelf_of("viewscreen.githubusercontent.com", "/static/a.js"), "assets/viewscreen");
+    assert_eq!(shelf_of("github.com", "/assets-cdn/worker/chunk.js"), "assets/github");
+    assert_eq!(shelf_of("github.com", "/assets-cdn/worker/chunk.js?v=1"), "assets/github");
+    assert_eq!(shelf_of("github.com", "/"), "keep");
+    assert_eq!(shelf_of("github.com", "/features"), "keep");
+    assert_eq!(shelf_of("avatars.githubusercontent.com", "/u/1"), "images");
+}
+
+/// 主站 worker 按资产待遇：js 过类型门入库可命中，text/html 被类型门拒收；非 worker 的 github.com 路径（首页）不过门。
+#[test]
+fn worker_is_treated_as_assets() {
+    let (dir, _g) = own_dir("worker");
+    let js = "https://github.com/assets-cdn/worker/chunk-11852-a1b2c3d4.js";
+    let _ = put(js, "github.com", 200, &js_hdrs(), b"worker-js");
+    let (hit, _) = take(js).expect("worker 的 js 应入库命中");
+    assert_eq!(hit.body, &b"worker-js"[..]);
+
+    let html = "https://github.com/assets-cdn/worker/page";
+    let _ = put(html, "github.com", 200, &html_hdrs(), b"<html/>");
+    assert!(take(html).is_none(), "worker 的 text/html 200 是错误页，类型门必须拒收");
+
+    let kind_assets = super::kind("github.com", "/assets-cdn/worker/chunk.js");
+    assert!(matches!(kind_assets, Some(super::Kind::Assets)), "worker 行必须走 Assets 分片拉法");
+    let kind_home = super::kind("github.com", "/");
+    assert!(matches!(kind_home, Some(super::Kind::Home)), "首页仍走 Home 随请求行");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 哈希碰撞自愈：文件在、键不符 = miss，坏文件当场删掉。
 #[test]
 fn collision_never_serves_wrong_url() {

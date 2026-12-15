@@ -28,7 +28,7 @@ pub(in crate::server::mitm) async fn get(
     // 清扫按需唤起：距上次超 10 分钟才真跑一轮（见 manage.rs）。
     super::manage::sweep_if_due(log);
     // URL 表：按 host 找行（行路径限定已在总机判过）；表在前、资格表在后，表内行优先于媒体后缀。
-    if let Some(kind) = store::kind(host) {
+    if let Some(kind) = store::kind(host, path) {
         let url = format!("https://{host}{path}");
         // 表内行统一先查库存：旧版先交回顶上（不管新旧），过期再唤起对应处理。
         if let Some((cached, ts)) = store::take(&url) {

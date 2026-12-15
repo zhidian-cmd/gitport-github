@@ -370,7 +370,7 @@ fn write_upstream(
     parts.headers.remove("connection");
     parts.headers.remove("transfer-encoding");
     // no-store 只对有库存承接的域开（浏览器缓存让位库存）；其余受管域上游缓存策略原样透传。
-    if cache::store::kind(host).is_some() {
+    if cache::store::kind(host, "").is_some() {
         parts
             .headers
             .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

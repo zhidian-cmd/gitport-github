@@ -14,9 +14,10 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use std::time::SystemTime;
 
-/// 资产夹层总量上限（各自独立记账淘汰，互不挤占）：githubassets 4MB，viewscreen 1.5MB。
+/// 资产夹层总量上限（各自独立记账淘汰，互不挤占）：githubassets 4MB，viewscreen 1.5MB，主站 worker 1MB。
 const GITHUB_ASSETS_CAP_BYTES: u64 = 4 * 1024 * 1024;
 const VIEWSCREEN_CAP_BYTES: u64 = 1536 * 1024;
+const GITHUB_WORKER_CAP_BYTES: u64 = 1024 * 1024;
 
 #[cfg(test)]
 pub(crate) static STORE_CAP_OVERRIDE: AtomicU64 = AtomicU64::new(0);
@@ -45,8 +46,34 @@ pub struct Cached {
 #[cfg(test)]
 pub(crate) static STORE_DIR_OVERRIDE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// 分文件夹：githubassets/viewscreen 各一个资产夹层（独立总量账互不挤占），图片一个夹层，首页用 keep。
-fn dir_for(host: &str) -> std::path::PathBuf {
+/// 主站 worker 资产行：github.com 域下 /assets-cdn/worker/ 前缀，按资产待遇（分片拉取、类型门、独立夹层）：
+/// 这些是带内容哈希的静态 js，与首页快照性质完全不同，单独成行不混进首页 keep。
+pub(in crate::server::mitm) fn is_worker_path(path: &str) -> bool {
+    path.split('?').next().unwrap_or("").starts_with("/assets-cdn/worker/")
+}
+
+/// 从完整 URL 取 path_and_query（含 query），供按路径分流用。
+fn path_of_url(url: &str) -> String {
+    url.parse::<http::Uri>()
+        .ok()
+        .and_then(|u| u.path_and_query().map(|p| p.as_str().to_string()))
+        .unwrap_or_default()
+}
+
+/// 夹层名：assets/ 大夹下按域名分 githubassets / viewscreen / github 三个子夹（各自独立总量账互不挤占）；
+/// github.com 再按 path 拆两行——worker 资产进 assets/github，首页进 keep；图片独立 images。
+fn shelf_of(host: &str, path: &str) -> &'static str {
+    match host {
+        "github.com" if is_worker_path(path) => "assets/github",
+        "github.com" => "keep",
+        "github.githubassets.com" => "assets/githubassets",
+        "viewscreen.githubusercontent.com" => "assets/viewscreen",
+        _ => "images",
+    }
+}
+
+/// 分文件夹：夹层名拼到缓存根目录下；测试用单目录覆盖忽略分流。
+fn dir_for(host: &str, path: &str) -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(d) = STORE_DIR_OVERRIDE
         .lock()
@@ -55,13 +82,7 @@ fn dir_for(host: &str) -> std::path::PathBuf {
     {
         return d;
     }
-    let shelf = match host {
-        "github.githubassets.com" => "assets",
-        "viewscreen.githubusercontent.com" => "viewscreen",
-        "github.com" => "keep",
-        _ => "images",
-    };
-    super::page_cache_dir().join(shelf)
+    super::page_cache_dir().join(shelf_of(host, path))
 }
 
 static ACL_DONE: LazyLock<Mutex<std::collections::HashSet<String>>> =
@@ -87,7 +108,8 @@ pub(crate) enum Kind {
     Home,
 }
 
-pub(crate) fn kind(host: &str) -> Option<Kind> {
+/// 按 host + path 分域：主站 github.com 拆两行——worker 前缀走 Assets（分片），其余走 Home（首页随请求）。
+pub(crate) fn kind(host: &str, path: &str) -> Option<Kind> {
     match host {
         "github.githubassets.com" => Some(Kind::Assets),
         "viewscreen.githubusercontent.com" => Some(Kind::Whole),
@@ -96,7 +118,11 @@ pub(crate) fn kind(host: &str) -> Option<Kind> {
         | "user-images.githubusercontent.com"
         | "private-user-images.githubusercontent.com"
         | "raw.githubusercontent.com" => Some(Kind::Content),
-        "github.com" => Some(Kind::Home),
+        "github.com" => Some(if is_worker_path(path) {
+            Kind::Assets
+        } else {
+            Kind::Home
+        }),
         _ => None,
     }
 }
@@ -196,7 +222,7 @@ pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
         .ok()
         .and_then(|u| u.host().map(str::to_ascii_lowercase))
         .unwrap_or_default();
-    let dir = dir_for(&host);
+    let dir = dir_for(&host, &path_of_url(url));
     let path = dir.join(crate::util::stable_hash16(url));
     let ts_ms = std::fs::metadata(&path)
         .ok()
@@ -231,7 +257,7 @@ pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
 
 /// 刷新时间戳为现在（管向 GitHub 确认"没失效"（304）之后调——全缓存唯一的刷新点）。
 pub(crate) fn touch(url: &str, host: &str) {
-    let dir = dir_for(host);
+    let dir = dir_for(host, &path_of_url(url));
     let path = dir.join(crate::util::stable_hash16(url));
     let _ = std::fs::OpenOptions::new()
         .write(true)
@@ -242,11 +268,23 @@ pub(crate) fn touch(url: &str, host: &str) {
 // ---------- 写：入库 + 越界淘汰 ----------
 
 /// 资产类域：走类型门（js/css/font），落 assets 夹层、参与总量淘汰。
-fn is_assets_host(host: &str) -> bool {
+/// 主站 worker（github.com + worker 前缀路径）按资产待遇，与 githubassets/viewscreen 同门。
+fn is_assets_line(host: &str, path: &str) -> bool {
     matches!(
         host,
         "github.githubassets.com" | "viewscreen.githubusercontent.com"
-    )
+    ) || (host == "github.com" && is_worker_path(path))
+}
+
+/// 资产行各自的总量上限：worker 1MB、viewscreen 1.5MB、githubassets 4MB。
+fn asset_cap(host: &str, path: &str) -> u64 {
+    if host == "github.com" && is_worker_path(path) {
+        GITHUB_WORKER_CAP_BYTES
+    } else if host == "viewscreen.githubusercontent.com" {
+        VIEWSCREEN_CAP_BYTES
+    } else {
+        GITHUB_ASSETS_CAP_BYTES
+    }
 }
 
 /// 入库；非 200、类型门不过不收（返回拒存/失败原因，调用方记日志）。单条无大小上限。
@@ -261,11 +299,12 @@ pub(crate) fn put(
     if status != 200 {
         return Err(format!("非 200({status})"));
     }
+    let url_path = path_of_url(url);
     // 资产类过类型门（js/css/font）；图片/首页照单全收。
-    if is_assets_host(host) && !storeable_hdrs(hdrs) {
+    if is_assets_line(host, &url_path) && !storeable_hdrs(hdrs) {
         return Err("资产类型门不过(非 js/css/font)".to_string());
     }
-    let dir = dir_for(host);
+    let dir = dir_for(host, &url_path);
     if !ensure_dir(&dir) {
         return Err("缓存目录创建失败".to_string());
     }
@@ -276,14 +315,10 @@ pub(crate) fn put(
     fsx::write_atomic(&path, &buf).map_err(|e| e.to_string())?;
     set_total(&dir, pre.saturating_sub(existed) + buf.len() as u64);
     // 资产夹层超量：当场唤起淘汰（事件驱动，不等工作轮）。
-    if is_assets_host(host) {
-        let cap = cap(if host == "viewscreen.githubusercontent.com" {
-            VIEWSCREEN_CAP_BYTES
-        } else {
-            GITHUB_ASSETS_CAP_BYTES
-        });
-        if total_of(&dir) > cap {
-            evict_if_over(&dir, cap);
+    if is_assets_line(host, &url_path) {
+        let limit = cap(asset_cap(host, &url_path));
+        if total_of(&dir) > limit {
+            evict_if_over(&dir, limit);
         }
     }
     Ok(())
@@ -291,7 +326,7 @@ pub(crate) fn put(
 
 /// 图库夹层清扫兜底（节流轮调）：只删 31 天无人访问的冷条目（不问 GitHub），过期条目归命中路径管。
 pub(in crate::server::mitm) fn sweep_images() {
-    sweep_dir_by_age(&dir_for("camo.githubusercontent.com"), 31 * 24 * 60 * 60 * 1000);
+    sweep_dir_by_age(&dir_for("camo.githubusercontent.com", ""), 31 * 24 * 60 * 60 * 1000);
 }
 
 /// mtime 超龄清扫：扫一目录，修改时间超 max_age_ms 的条目删。
@@ -727,12 +762,12 @@ pub(in crate::server::mitm) async fn store_home_response(
 
 /// 删条目（管的随请求行过期处理）：直接删，下一次请求未命中随请求存新。
 pub(crate) fn remove(url: &str, host: &str) {
-    let _ = std::fs::remove_file(dir_for(host).join(crate::util::stable_hash16(url)));
+    let _ = std::fs::remove_file(dir_for(host, &path_of_url(url)).join(crate::util::stable_hash16(url)));
 }
 
 /// keep 夹层定时清扫（定时轮调）：mtime 超 7 天的清掉。
 pub(in crate::server::mitm) fn sweep_keep() {
-    sweep_dir_by_age(&dir_for("github.com"), 7 * 24 * 60 * 60 * 1000);
+    sweep_dir_by_age(&dir_for("github.com", ""), 7 * 24 * 60 * 60 * 1000);
 }
 
 // ---------- 资产行叫存：在途合并 + 独立任务分片拉取入库 ----------

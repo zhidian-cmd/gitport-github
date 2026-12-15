@@ -40,7 +40,7 @@ fn dl_takes(host: &str, path: &str) -> bool {
 /// github.com 首页行要恰好 `/`，viewscreen 行要资产后缀，其余行全域。
 fn cache_row_open(host: &str, path: &str) -> bool {
     if host == "github.com" {
-        return path == "/" || path.is_empty();
+        return path == "/" || path.is_empty() || super::cache::store::is_worker_path(path);
     }
     if host == "viewscreen.githubusercontent.com" {
         const ASSET_SUFFIXES: &[&str] =
