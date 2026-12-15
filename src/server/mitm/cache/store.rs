@@ -14,8 +14,8 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use std::time::SystemTime;
 
-/// 资产夹层总量上限（各自独立记账淘汰，互不挤占）：githubassets 10MB，viewscreen 1.5MB，主站 worker 1MB。
-const GITHUB_ASSETS_CAP_BYTES: u64 = 10 * 1024 * 1024;
+/// 资产夹层总量上限（各自独立记账淘汰，互不挤占）：githubassets 15MB，viewscreen 1.5MB，主站 worker 1MB。
+const GITHUB_ASSETS_CAP_BYTES: u64 = 15 * 1024 * 1024;
 const VIEWSCREEN_CAP_BYTES: u64 = 1536 * 1024;
 const GITHUB_WORKER_CAP_BYTES: u64 = 1024 * 1024;
 
@@ -295,7 +295,7 @@ fn is_assets_line(host: &str, path: &str) -> bool {
     ) || (host == "github.com" && is_worker_path(path))
 }
 
-/// 资产行各自的总量上限：worker 1MB、viewscreen 1.5MB、githubassets 4MB。
+/// 资产行各自的总量上限：worker 1MB、viewscreen 1.5MB、githubassets 15MB。
 fn asset_cap(host: &str, path: &str) -> u64 {
     if host == "github.com" && is_worker_path(path) {
         GITHUB_WORKER_CAP_BYTES
