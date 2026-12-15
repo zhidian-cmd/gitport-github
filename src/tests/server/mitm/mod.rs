@@ -1,5 +1,24 @@
 use super::*;
 
+/// raw 引路 302 静音的边界：只认 github.com + 3xx + /raw/ 路径段；其余跳转/域/路径都要留日志。
+#[test]
+fn raw_redirect_log_suppression_boundaries() {
+    use http::StatusCode;
+    let raw = "/ziyuanhuishequ/release-downloader/raw/main/screenshots/routes.png";
+    assert!(is_raw_redirect("github.com", StatusCode::FOUND, raw));
+    assert!(is_raw_redirect("github.com", StatusCode::MOVED_PERMANENTLY, raw));
+    assert!(is_raw_redirect("github.com", StatusCode::FOUND, "/o/r/raw/main/x.png?v=1"));
+    // 非 3xx 不动。
+    assert!(!is_raw_redirect("github.com", StatusCode::OK, raw));
+    assert!(!is_raw_redirect("github.com", StatusCode::NOT_FOUND, raw));
+    // 非 github 域不动（raw.githubusercontent.com 的图片本体照常记日志）。
+    assert!(!is_raw_redirect("raw.githubusercontent.com", StatusCode::FOUND, raw));
+    // 非 raw 路径段不动（登录跳转、普通路径、含 raw 字样都不误伤）。
+    assert!(!is_raw_redirect("github.com", StatusCode::FOUND, "/login?return_to=/x"));
+    assert!(!is_raw_redirect("github.com", StatusCode::FOUND, "/o/r/blob/main/raw-data.png"));
+    assert!(!is_raw_redirect("github.com", StatusCode::FOUND, "/raw"));
+}
+
 #[test]
 fn telemetry_paths_intercepted_only() {
     use crate::server::mitm::switchboard::is_telemetry;

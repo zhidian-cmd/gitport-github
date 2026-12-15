@@ -354,6 +354,15 @@ fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// github.com 的 raw 图片端点回 302（带到 raw.githubusercontent.com 的 Location，且 no-cache），
+/// 代理原样交回、浏览器自己跟跳，真图片那一跳走图库缓存。这条引路 302 零信息量却每次刷屏，静音其日志。
+/// 只认 3xx + /raw/ 中间段 + github.com 域，避免误伤登录跳转/下载跳转/含 raw 字样的普通路径。
+fn is_raw_redirect(host: &str, status: StatusCode, path: &str) -> bool {
+    host == "github.com"
+        && status.is_redirection()
+        && path.split('?').next().unwrap_or("").contains("/raw/")
+}
+
 fn write_upstream(
     log: &LogFn,
     resp: hyper::Response<BoxBody>,
@@ -362,8 +371,11 @@ fn write_upstream(
     host: &str,
     path: &str,
 ) -> axum::response::Response<BoxBody> {
-    // 遥测是本地吞掉的 204 黑洞、store 是库存命中的常态成功响应；两者零信息量却刷屏，不上日志。
-    if route != "telemetry" && route != "store" {
+    // 遥测是本地吞掉的 204 黑洞、store 是库存命中的常态成功响应、raw 引路 302 是浏览器自己跟跳的噪音；零信息量不上日志。
+    if route != "telemetry"
+        && route != "store"
+        && !is_raw_redirect(host, resp.status(), path)
+    {
         (log)(&format!("[请求] {host}{path} -> {} ({route})", resp.status()));
     }
     let (mut parts, body) = resp.into_parts();
