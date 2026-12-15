@@ -519,9 +519,8 @@ fn revalidate_conds(
 }
 
 /// 304 续期：GitHub 确认"没失效"——把时间戳重置为现在（保鲜期重新起算），条目不动。
-fn touch_revalidate(url: &str, host: &str, log: &LogFn) {
+fn touch_revalidate(url: &str, host: &str) {
     touch(url, host);
-    (log)("[缓存] GitHub 确认没失效, 时间戳重置");
 }
 
 /// 回退：无条件 GET 整包重拉，200 才落盘覆盖（非 200 条目不动，旧版继续顶上）。
@@ -560,8 +559,7 @@ pub(crate) fn revalidate(
             Ok((up, _)) => match super::fetch::pull_whole_plain(up, &u, &h, &lg, &conds).await {
                 Ok((st, _hdrs, _body)) => match classify_probe(st) {
                     ProbeAction::Revalidate => {
-                        touch_revalidate(&u, &h, &lg);
-                        (lg)(&format!("[库存] {u} 续期成功(304), 保鲜期重新起算"));
+                        touch_revalidate(&u, &h);
                         Ok(Cached {
                             status: 304,
                             hdrs: Vec::new(),
