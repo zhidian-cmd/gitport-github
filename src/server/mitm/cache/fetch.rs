@@ -172,7 +172,6 @@ async fn fetch_bytes(
     referer: Option<&str>,
     conds: &[(String, String)],
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    let name = url.rsplit('/').next().unwrap_or(url);
     // 初片请求：br + Range 首段；防盗链域（如 pximg）带上 Referer。
     let req2 = probe_request(url, referer, conds)?;
     let resp = tokio::time::timeout(
@@ -205,15 +204,11 @@ async fn fetch_bytes(
                 ));
             }
             let hdrs = replay_headers(&parts.headers, first.len());
-            (log)(&format!("[分片] {name} 初片即全部 ({}B)", first.len()));
             return Ok((StatusCode::OK.as_u16(), hdrs, first));
         }
         // 大文件：头一到就开段并发，初片流继续收着当 1 号分片，两拨同跑省一段串行等待。
         let remaining = total - SEGMENT_BYTES;
         let strands = strand_count(remaining);
-        (log)(&format!(
-            "[分片] {name} 总 {total}B, 头到即开 {strands} 段并发"
-        ));
         let enc = parts
             .headers
             .get("content-encoding")
@@ -257,10 +252,6 @@ async fn fetch_bytes(
             }
         }
         let full = assemble(segs, total)?;
-        (log)(&format!(
-            "[分片] {name} 合并完成 ({}B)",
-            full.len()
-        ));
         let hdrs = replay_headers(&parts.headers, full.len());
         return Ok((StatusCode::OK.as_u16(), hdrs, Bytes::from(full)));
     }
@@ -269,9 +260,6 @@ async fn fetch_bytes(
         .await
         .map_err(|e| format!("收体失败({e})"))?;
     let hdrs: Vec<Vec<String>> = super::super::snapshot_headers(&parts.headers, &[]);
-    if parts.status == StatusCode::OK {
-        (log)(&format!("[分片] {name} 整包 {}B (200)", collected.len()));
-    }
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
