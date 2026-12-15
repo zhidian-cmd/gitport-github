@@ -21,7 +21,9 @@
 
 # ---- 页面磁盘缓存（exe 同目录自动生成）----
 /.cache/
+/.cache.bak*/
 /dist/.cache/
+/dist/.cache.bak*/
 
 # ---- 验证/诊断日志（防误提交）----
 *.log
