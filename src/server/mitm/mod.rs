@@ -108,6 +108,9 @@ pub(super) type UpstreamInfo = Arc<Mutex<String>>;
 
 #[derive(Clone)]
 pub(super) struct PeekRaw(pub Vec<Bytes>);
+/// 库存承接标记：总机缓存门判定此响应有库存兜底时打上，出口据此决定 no-store（浏览器缓存让位库存）。
+#[derive(Clone)]
+pub(super) struct InventoryBacked;
 /// 代理主体：TLS 拆封后的收发——受管域检查、请求整形、读体缓冲、流式直通；分诊全在 switchboard 总机，这里不含任何"归谁"判断。
 async fn proxy_http(
     log: LogFn,
@@ -381,8 +384,9 @@ fn write_upstream(
     let (mut parts, body) = resp.into_parts();
     parts.headers.remove("connection");
     parts.headers.remove("transfer-encoding");
-    // no-store 只对有库存承接的域开（浏览器缓存让位库存）；其余受管域上游缓存策略原样透传。
-    if cache::store::kind(host, "").is_some() {
+    // no-store 只给打了库存承接标记的响应（浏览器缓存让位库存）；标记由总机缓存门在控制流上盖，
+    // 而非此处按 host/path 重算——判据与缓存门是同一个事实，杜绝规则漂移（新加缓存行不必改这里）。
+    if parts.extensions.remove::<InventoryBacked>().is_some() {
         parts
             .headers
             .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

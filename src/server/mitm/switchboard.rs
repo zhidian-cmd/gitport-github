@@ -101,7 +101,12 @@ pub(super) async fn dispatch(
     // 上游形态随请求交给 cache::take：首页未命中时它借这条直连腿自取，直连腿不重复走。
     if cache::gate_open(req.method(), req.headers()) && cache_row_open(host, path) {
         match cache::take::get(log, req, out_body, host, path, info, replay).await {
-            Some(Ok((resp, route))) => return Ok((resp, route)),
+            Some(Ok((mut resp, route))) => {
+                // 走到这里就是总机判到缓存（命中/随请求存/拉完入库都在此列），就地盖库存承接标记。
+                // 标记绑在控制流上而非 route 字符串：将来改 route 名或新增缓存分支，出口判据不受影响。
+                resp.extensions_mut().insert(super::InventoryBacked);
+                return Ok((resp, route));
+            }
             Some(Err(bail)) => return Err(bail),
             None => {}
         }

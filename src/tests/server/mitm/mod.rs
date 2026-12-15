@@ -1,5 +1,25 @@
 use super::*;
 
+/// 库存承接标记能穿透响应组装到出口：缓存门盖了章的响应读得到标记，直连腿响应读不到。
+/// 出口 no-store 只认这个标记，判据绑在控制流上，将来改 route 名或加缓存行都不会漂移。
+#[test]
+fn inventory_mark_survives_into_no_store_decision() {
+    let mut resp = crate::server::mitm::cache::store::response_from_strings(
+        200,
+        &[],
+        bytes::Bytes::new(),
+        None,
+    );
+    resp.extensions_mut().insert(InventoryBacked);
+    let (parts, _) = resp.into_parts();
+    assert!(parts.extensions.get::<InventoryBacked>().is_some());
+
+    let plain =
+        crate::server::mitm::cache::store::response_from_strings(200, &[], bytes::Bytes::new(), None);
+    let (parts, _) = plain.into_parts();
+    assert!(parts.extensions.get::<InventoryBacked>().is_none());
+}
+
 /// raw 引路 302 静音的边界：只认 github.com + 3xx + /raw/ 路径段；其余跳转/域/路径都要留日志。
 #[test]
 fn raw_redirect_log_suppression_boundaries() {
@@ -171,9 +191,9 @@ fn reuse_failure_text_keeps_timeout_and_broken_conn_apart() {
     );
 }
 
-/// no-store 只对库存域开（浏览器缓存让位库存），无库存受管域透传上游缓存策略。
+/// no-store 只认库存承接标记（浏览器缓存让位库存），与 host 无关：无标记一律透传上游缓存策略。
 #[test]
-fn write_upstream_forces_no_store() {
+fn write_upstream_no_store_follows_inventory_mark() {
     let log: LogFn = std::sync::Arc::new(|_| {});
     let info = UpstreamInfo::default();
     let mk = |cc: &str| {
@@ -183,32 +203,27 @@ fn write_upstream_forces_no_store() {
             .body(upstream::full_body(Bytes::from_static(b"js")))
             .unwrap()
     };
-    // 库存域（githubassets）：覆写 no-store。
+    // 有库存承接标记：覆写 no-store，哪怕 host 根本不在库存表里——判据只看标记。
+    let mut marked = mk("public, max-age=31536000, immutable");
+    marked.extensions_mut().insert(InventoryBacked);
+    let resp = write_upstream(&log, marked, "store", &info, "www.pixiv.net", "/a.js");
+    assert_eq!(
+        resp.headers().get("cache-control").unwrap(),
+        "no-store",
+        "有库存承接标记必须覆写为 no-store"
+    );
+    // 无标记：上游缓存头原样透传，哪怕 host 是库存域——不再按域一刀切。
     let resp = write_upstream(
         &log,
-        mk("public, max-age=31536000, immutable"),
-        "shard",
+        mk("public, max-age=31536000"),
+        "direct",
         &info,
         "github.githubassets.com",
         "/assets/a.js",
     );
     assert_eq!(
         resp.headers().get("cache-control").unwrap(),
-        "no-store",
-        "库存域必须覆写为 no-store"
-    );
-    // 无库存受管域（pixiv）：上游缓存头原样透传。
-    let resp = write_upstream(
-        &log,
-        mk("public, max-age=31536000"),
-        "direct",
-        &info,
-        "www.pixiv.net",
-        "/a.png",
-    );
-    assert_eq!(
-        resp.headers().get("cache-control").unwrap(),
         "public, max-age=31536000",
-        "无库存域不写 no-store"
+        "无库存承接标记不写 no-store"
     );
 }
