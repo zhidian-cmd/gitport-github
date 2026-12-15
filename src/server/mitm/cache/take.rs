@@ -55,6 +55,10 @@ pub(in crate::server::mitm) async fn get(
                         );
                     }
                 }
+                store::Kind::Media => {
+                    // githubassets 的 immutable 图片：命中即刷新时间戳（保鲜期重新起算），永不问 GitHub、永不删。
+                    store::touch(&url, host);
+                }
                 // 资产（Assets/Whole）：纯交回——不过期不核对，时间戳归入库与超量淘汰。
                 _ => {}
             }
@@ -86,6 +90,7 @@ pub(in crate::server::mitm) async fn get(
                 ))
             }
             store::Kind::Content => store::serve_content(log, req, host, path).await,
+            store::Kind::Media => store::serve_content(log, req, host, path).await,
             store::Kind::Whole => store::serve_whole(log, req, host, path).await,
             store::Kind::Assets => store::serve_assets(log, req, host, path).await,
         });

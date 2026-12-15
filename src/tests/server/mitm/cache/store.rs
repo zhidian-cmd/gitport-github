@@ -78,6 +78,28 @@ fn shelf_split_by_host_and_path() {
     assert_eq!(shelf_of("github.com", "/"), "keep");
     assert_eq!(shelf_of("github.com", "/features"), "keep");
     assert_eq!(shelf_of("avatars.githubusercontent.com", "/u/1"), "images");
+    // githubassets 的媒体后缀落 images（图库待遇），js 仍落 assets/githubassets。
+    assert_eq!(shelf_of("github.githubassets.com", "/assets/mona.gif"), "images");
+    assert_eq!(shelf_of("github.githubassets.com", "/assets/logo.svg?v=1"), "images");
+    assert_eq!(shelf_of("github.githubassets.com", "/assets/app.js"), "assets/githubassets");
+}
+
+/// githubassets 的图片按 Media 行：过类型门入库（gif 不再被拒）、命中即刷新时间戳、永不核对。
+#[test]
+fn githubassets_media_is_immutable_in_gallery() {
+    let (dir, _g) = own_dir("gmedia");
+    let gif = "https://github.githubassets.com/assets/mona-loading-default-c3c7aad1282f.gif";
+    let gif_hdrs = vec![vec!["content-type".to_string(), "image/gif".to_string()]];
+    // 图片过门入库（旧的资产类型门会拒收 image/gif）。
+    let _ = put(gif, "github.githubassets.com", 200, &gif_hdrs, b"gif-body");
+    let (hit, _) = take(gif).expect("githubassets 的 gif 应入库命中");
+    assert_eq!(hit.body, &b"gif-body"[..]);
+
+    let kind_media = super::kind("github.githubassets.com", "/assets/mona.gif");
+    assert!(matches!(kind_media, Some(super::Kind::Media)), "图片必须走 Media 行（图库待遇、永不失效）");
+    let kind_js = super::kind("github.githubassets.com", "/assets/app.js");
+    assert!(matches!(kind_js, Some(super::Kind::Assets)), "js 仍走 Assets 分片行");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 主站 worker 按资产待遇：js 过类型门入库可命中，text/html 被类型门拒收；非 worker 的 github.com 路径（首页）不过门。

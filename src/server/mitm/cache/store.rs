@@ -14,8 +14,8 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use std::time::SystemTime;
 
-/// 资产夹层总量上限（各自独立记账淘汰，互不挤占）：githubassets 4MB，viewscreen 1.5MB，主站 worker 1MB。
-const GITHUB_ASSETS_CAP_BYTES: u64 = 4 * 1024 * 1024;
+/// 资产夹层总量上限（各自独立记账淘汰，互不挤占）：githubassets 10MB，viewscreen 1.5MB，主站 worker 1MB。
+const GITHUB_ASSETS_CAP_BYTES: u64 = 10 * 1024 * 1024;
 const VIEWSCREEN_CAP_BYTES: u64 = 1536 * 1024;
 const GITHUB_WORKER_CAP_BYTES: u64 = 1024 * 1024;
 
@@ -60,9 +60,19 @@ fn path_of_url(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// githubassets 域下的媒体后缀资源（gif/svg/png/webp 等）：带内容哈希、immutable，
+/// 按图库待遇落 images/ 夹、命中即刷新时间戳永不核对，与 js/css/font 资产行分开。
+fn is_media_asset(host: &str, path: &str) -> bool {
+    host == "github.githubassets.com" && super::takes(path)
+}
+
 /// 夹层名：assets/ 大夹下按域名分 githubassets / viewscreen / github 三个子夹（各自独立总量账互不挤占）；
-/// github.com 再按 path 拆两行——worker 资产进 assets/github，首页进 keep；图片独立 images。
+/// github.com 再按 path 拆两行——worker 资产进 assets/github，首页进 keep；
+/// githubassets 的媒体后缀落 images（图库待遇）；图片/其余独立 images。
 fn shelf_of(host: &str, path: &str) -> &'static str {
+    if is_media_asset(host, path) {
+        return "images";
+    }
     match host {
         "github.com" if is_worker_path(path) => "assets/github",
         "github.com" => "keep",
@@ -100,16 +110,22 @@ fn ensure_dir(dir: &std::path::Path) -> bool {
 }
 
 /// 库存域分类（URL 表）：Assets 走分片器、Content 走总机直答（get_direct）、
-/// Whole 存函数自管整包 GET（viewscreen 接受 Range 但分段不可靠，不蹭 get_direct 预算）、Home 首页随请求行。
+/// Whole 存函数自管整包 GET（viewscreen 接受 Range 但分段不可靠，不蹭 get_direct 预算）、Home 首页随请求行、
+/// Media 是 githubassets 的媒体后缀（immutable）——复用图库整包拉法，落 images/，命中即刷新、永不核对。
 pub(crate) enum Kind {
     Assets,
     Content,
     Whole,
     Home,
+    Media,
 }
 
-/// 按 host + path 分域：主站 github.com 拆两行——worker 前缀走 Assets（分片），其余走 Home（首页随请求）。
+/// 按 host + path 分域：githubassets 的媒体后缀走 Media（图库待遇、永不失效）；
+/// 主站 github.com 拆两行——worker 前缀走 Assets（分片），其余走 Home（首页随请求）。
 pub(crate) fn kind(host: &str, path: &str) -> Option<Kind> {
+    if is_media_asset(host, path) {
+        return Some(Kind::Media);
+    }
     match host {
         "github.githubassets.com" => Some(Kind::Assets),
         "viewscreen.githubusercontent.com" => Some(Kind::Whole),
@@ -270,6 +286,9 @@ pub(crate) fn touch(url: &str, host: &str) {
 /// 资产类域：走类型门（js/css/font），落 assets 夹层、参与总量淘汰。
 /// 主站 worker（github.com + worker 前缀路径）按资产待遇，与 githubassets/viewscreen 同门。
 fn is_assets_line(host: &str, path: &str) -> bool {
+    if is_media_asset(host, path) {
+        return false; // 图片归图库待遇，不走资产类型门
+    }
     matches!(
         host,
         "github.githubassets.com" | "viewscreen.githubusercontent.com"
