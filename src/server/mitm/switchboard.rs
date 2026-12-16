@@ -52,6 +52,33 @@ fn cache_row_open(host: &str, path: &str) -> bool {
     true
 }
 
+/// 分诊去向：查一次硬编码路由表即定，命中哪支由哪支负责到底。
+enum Route {
+    Telemetry,
+    DlHandoff,
+    Cache,
+    Direct,
+}
+
+/// 硬编码路由表：按 host/path/请求形态一次定去向，替代挨个试的顺序 if。
+/// 下载转交资格含"已配置下载目录"：没配就不命中，落回正常缓存/直连。
+fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str) -> Route {
+    if is_telemetry(host, path) {
+        return Route::Telemetry;
+    }
+    if req.method() == Method::GET
+        && !req.headers().contains_key("range")
+        && dl_takes(host, path)
+        && !crate::settings::download_path().is_empty()
+    {
+        return Route::DlHandoff;
+    }
+    if cache::gate_open(req.method(), req.headers()) && cache_row_open(host, path) {
+        return Route::Cache;
+    }
+    Route::Direct
+}
+
 /// 全路由分诊：Ok = (响应, 真路由名)，包装交调用方；Err = 最终应答。
 pub(super) async fn dispatch(
     log: &LogFn,
@@ -65,55 +92,65 @@ pub(super) async fn dispatch(
     (axum::response::Response<BoxBody>, &'static str),
     axum::response::Response<BoxBody>,
 > {
-    // 近路零：前端遥测吞掉，直接 204（体已被缓冲读干，无需排干）。
-    if is_telemetry(host, path) {
-        let resp = hyper::Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .body(empty_body())
-            .unwrap();
-        return Ok((resp, "telemetry"));
-    }
-    // 转交下载器：GET 且无 Range 的发布资产/仓库压缩包；转交不成落回下面的直连。
-    if req.method() == Method::GET && !req.headers().contains_key("range") && dl_takes(host, path) {
-        let url = format!(
-            "https://{}{}",
-            host,
-            req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or(path)
-        );
-        let save_dir = crate::settings::download_path();
-        if !save_dir.is_empty()
-            && crate::server::mitm::download::start(url.clone(), save_dir, log.clone(), true)
-                .is_ok()
-        {
-            (log)(&format!("[下载器] 浏览器下载转交: {url}"));
-            if crate::settings::download_popup() {
-                // 弹窗=唤起托盘里的 GitPort 窗口并切到下载页；浏览器侧保持静默(204)。
-                crate::desktop::show_download_via_proxy();
-            }
+    match route_of(req, host, path) {
+        // 近路零：前端遥测吞掉，直接 204（体已被缓冲读干，无需排干）。
+        Route::Telemetry => {
             let resp = hyper::Response::builder()
                 .status(StatusCode::NO_CONTENT)
                 .body(empty_body())
                 .unwrap();
-            return Ok((resp, "dlhandoff"));
+            Ok((resp, "telemetry"))
         }
-    }
-    // 缓存门：GET、无 Range、无 no-cache（强刷绕过），且过各行的路径限定。
-    // 上游形态随请求交给 cache::take：首页未命中时它借这条直连腿自取，直连腿不重复走。
-    if cache::gate_open(req.method(), req.headers()) && cache_row_open(host, path) {
-        match cache::take::get(log, req, out_body, host, path, info, replay).await {
-            Some(Ok((mut resp, route))) => {
-                // 走到这里就是总机判到缓存（命中/随请求存/拉完入库都在此列），就地盖库存承接标记。
-                // 标记绑在控制流上而非 route 字符串：将来改 route 名或新增缓存分支，出口判据不受影响。
-                resp.extensions_mut().insert(super::InventoryBacked);
-                return Ok((resp, route));
+        // 命中下载机构即由它负责到底：转交失败不落回缓存/直连。
+        Route::DlHandoff => {
+            let url = format!(
+                "https://{}{}",
+                host,
+                req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or(path)
+            );
+            let save_dir = crate::settings::download_path();
+            match crate::server::mitm::download::start(url.clone(), save_dir, log.clone(), true) {
+                Ok(()) => {
+                    (log)(&format!("[下载器] 浏览器下载转交: {url}"));
+                    if crate::settings::download_popup() {
+                        // 弹窗=唤起托盘里的 GitPort 窗口并切到下载页；浏览器侧保持静默(204)。
+                        crate::desktop::show_download_via_proxy();
+                    }
+                    let resp = hyper::Response::builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .body(empty_body())
+                        .unwrap();
+                    Ok((resp, "dlhandoff"))
+                }
+                Err(e) => {
+                    (log)(&format!("[下载器] 转交失败({e}): {url}"));
+                    Err(mitm_unavailable(req, host, "下载器转交失败, 请重试。"))
+                }
             }
-            Some(Err(bail)) => return Err(bail),
-            None => {}
+        }
+        // 缓存机构：命中即由它负责；未命中走直连——两者共用通道池，同一条腿，不属跨机构串联。
+        Route::Cache => {
+            match cache::take::get(log, req, out_body, host, path, info, replay).await {
+                Some(Ok((mut resp, route))) => {
+                    // 走到这里就是总机判到缓存（命中/随请求存/拉完入库都在此列），就地盖库存承接标记。
+                    // 标记绑在控制流上而非 route 字符串：将来改 route 名或新增缓存分支，出口判据不受影响。
+                    resp.extensions_mut().insert(super::InventoryBacked);
+                    Ok((resp, route))
+                }
+                Some(Err(bail)) => Err(bail),
+                // 缓存未命中：借直连腿自取（cache::take 无随请求行时），直连腿不重复走。
+                None => {
+                    let resp = direct_full(log, req, out_body, host, path, info, replay).await;
+                    resp.map(|r| (r, "direct"))
+                }
+            }
+        }
+        // 表未命中：总机直连（get_direct + 风控页重试 + 兜底页）。
+        Route::Direct => {
+            let resp = direct_full(log, req, out_body, host, path, info, replay).await;
+            resp.map(|r| (r, "direct"))
         }
     }
-    // 直连腿：与随请求行同一条腿（get_direct + 风控页重试 + 兜底页）。
-    let resp = direct_full(log, req, out_body, host, path, info, replay).await;
-    resp.map(|r| (r, "direct"))
 }
 
 /// 直连腿全套：get_direct + 风控页 gh_defuse 重试 + 兜底页；与缓存门随请求行共用同一条腿。
