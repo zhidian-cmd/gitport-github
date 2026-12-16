@@ -21,6 +21,7 @@ async fn mk_up(ip: &str) -> H2Upstream {
     H2Upstream {
         ip: ip.to_string(),
         id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        hosts: Vec::new(),
         inflight: Arc::new(AtomicU32::new(0)),
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send,
@@ -57,6 +58,7 @@ async fn live_conn(ip: &str) -> H2Upstream {
     H2Upstream {
         ip: ip.to_string(),
         id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        hosts: Vec::new(),
         inflight: Arc::new(AtomicU32::new(0)),
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send,
@@ -445,6 +447,7 @@ async fn conn_end_removes_itself_from_pool() {
     let up = H2Upstream {
         ip: ip.to_string(),
         id,
+        hosts: Vec::new(),
         inflight: Arc::new(AtomicU32::new(0)),
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send: send.clone(),

@@ -330,6 +330,7 @@ pub async fn h2_from_dialed(
     Ok(H2Upstream {
         ip: ip.to_string(),
         id,
+        hosts: Vec::new(),
         inflight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         close,
         send,

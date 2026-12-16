@@ -13,6 +13,8 @@ pub struct H2Upstream {
     pub ip: String,
     /// 进程内唯一 ID：驱动结束时按它自摘出池。
     pub id: u64,
+    /// 使用说明：这条通道可服务的 host 名单，取通道时按它匹配。
+    pub hosts: Vec<String>,
     /// 在途流数：发请求 +1、流收尾 -1；闲置焚毁据此判断有无在途请求。
     pub inflight: Arc<AtomicU32>,
     /// 主动关闭信号：竞速落败腿靠它立刻断开。
