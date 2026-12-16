@@ -26,7 +26,7 @@ pub fn set_webui_port(p: u16) {
 }
 
 pub const HEAD_TIMEOUT_SECS: u64 = 30;
-/// 拨号上限：TCP 1.15s、TLS 1.35s（合计 2.5s）；合计须 > crate::robot::DIAL_SLOW_MS(1500)，编译期断言在 robot/mod.rs。
+/// 拨号上限：TCP 1.15s、TLS 1.35s（合计 2.5s）。
 pub const TCP_CONNECT_TIMEOUT_MS: u64 = 1150;
 pub const TLS_HANDSHAKE_TIMEOUT_MS: u64 = 1350;
 /// h2 SETTINGS 握手限时：防对端装死永久持有 per-host 拨号锁。

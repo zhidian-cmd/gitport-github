@@ -6,7 +6,6 @@ pub mod resolve;
 pub mod route;
 pub mod route_store;
 
-use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use crate::pool::BUILD_WAIT_SECS;
 use crate::pool::ledger::{self as ledger, H2Upstream};
 use crate::settings;
@@ -18,15 +17,6 @@ use std::time::{Duration, Instant};
 
 /// 候选全被其他 host 认领：调用方稍候重查池；真拨失败不走此码。
 pub const ERR_ALL_CLAIMED: &str = "建连候选全被其他 host 认领";
-
-/// 拨号耗时超过此值 = GFW 抖动：记实测延迟，游标挪窝别黏慢 IP。
-const DIAL_SLOW_MS: u64 = 1500;
-
-/// 编译期断言：TCP+TLS 拨号合计 > DIAL_SLOW_MS，否则慢成功检测失效。
-const _: () = assert!(
-    TCP_CONNECT_TIMEOUT_MS + TLS_HANDSHAKE_TIMEOUT_MS > DIAL_SLOW_MS,
-    "TCP+TLS 拨号合计必须 > DIAL_SLOW_MS(1500), 否则慢成功检测窗失效"
-);
 
 /// 下载域硬编码清单：这些 host 与内容域同归竞速类。
 const DOWNLOAD_HOSTS: [&str; 6] = [
@@ -227,10 +217,6 @@ pub async fn serial_dial_skip(
             }
             Err(e) => {
                 last_err = Some(e.to_string());
-                // 候选失败同样作废：清空游标 + 该 IP 延迟清 0 沉底（本轮顺序已定，下轮生效）。
-                if track {
-                    cursor_note(host, &p.ip, false);
-                }
                 continue;
             }
         }
@@ -349,7 +335,6 @@ pub async fn h2_from_dialed(
 
 /// 单通道拨号：串发选 IP → boring 握手（SNI 骗墙）→ h2。
 pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    use hands::cursor_note;
     let t_dial = std::time::Instant::now();
     let (conn_io, ip) = serial_dial_skip(
         DialSkip {
@@ -362,10 +347,6 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, Strin
     .await
     .map_err(|e| e.to_string())?;
     let dial_ms = t_dial.elapsed().as_millis();
-    // 拨号慢的 IP 游标挪窝（排序基线由设置页 IP 测速刷新）。
-    if dial_ms as u64 >= DIAL_SLOW_MS {
-        cursor_note(host, &ip, false);
-    }
     let up = h2_from_dialed(host, conn_io, &ip, log).await?;
     // 先入库再交付：一条通道一个坑，按 id 收录。
     let up = ledger::store_h2(up);
