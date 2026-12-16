@@ -96,3 +96,35 @@ fn target_path_never_overwrites_existing_file() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn target_path_prefers_server_name_over_url_uuid() {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("gitport_tpn_{uniq}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("建临时目录");
+    // release-assets 签名 URL：末段是无后缀的 UUID。
+    let url = "https://release-assets.githubusercontent.com/asset/70f95274-a300-4c52-918e-6f2ae0a5fac9?sp=r&sig=xyz";
+
+    // 服务器给了 filename：必须用它，落出带 .exe 的正确名字。
+    let p = target_path_named_or_url(dir.to_str().expect("utf8 路径"), url, Some("gitport-github.exe"))
+        .expect("取保存路径");
+    assert_eq!(
+        p.file_name().and_then(|s| s.to_str()),
+        Some("gitport-github.exe"),
+        "服务器给了文件名就必须用，不能退回 URL 末段的 UUID"
+    );
+
+    // 服务器没给：才退回 URL 末段。
+    let p2 = target_path_named_or_url(dir.to_str().expect("utf8 路径"), url, None)
+        .expect("取保存路径");
+    assert_eq!(
+        p2.file_name().and_then(|s| s.to_str()),
+        Some("70f95274-a300-4c52-918e-6f2ae0a5fac9"),
+        "没给文件名才退回 URL 末段"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

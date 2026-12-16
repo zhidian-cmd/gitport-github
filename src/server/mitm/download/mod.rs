@@ -314,6 +314,19 @@ fn target_path(dir: &str, url: &str) -> Result<std::path::PathBuf, String> {
     target_path_named(dir, &file_name_of(url))
 }
 
+/// 落盘文件名：服务器给了名字（Content-Disposition）就优先用，没有才退回 URL 末段。
+/// release-assets 这类签名 URL 末段是 UUID，必须靠服务器名才能落出带后缀的正确文件名。
+fn target_path_named_or_url(
+    dir: &str,
+    url: &str,
+    name: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    match name {
+        Some(n) => target_path_named(dir, n),
+        None => target_path(dir, url),
+    }
+}
+
 /// 从 Content-Disposition 的 filename 取名字（无则 None）；只留最后一段，防镜像塞路径。
 pub(crate) fn disposition_name(headers: &hyper::HeaderMap) -> Option<String> {
     let cd = headers
@@ -472,10 +485,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     }
     let total = probe_out.total;
     let head = probe_out.head;
+    let name = probe_out.name;
     let first_src = probe_out.first_src as usize;
 
-    // ② 目标 + 缓存 + 首片 + 账本。
-    let full_path = target_path(path, url)?;
+    // ② 目标 + 缓存 + 首片 + 账本。文件名优先用服务器给的，取不到才退回 URL 末段。
+    let full_path = target_path_named_or_url(path, url, name.as_deref())?;
     cache::reset()?;
     (log)(&format!("[下载器] 落盘: {}", full_path.display()));
     std::fs::write(cache::part_path(0), &head).map_err(|e| format!("写首片失败: {e}"))?;

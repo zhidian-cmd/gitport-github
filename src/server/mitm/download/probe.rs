@@ -14,12 +14,13 @@ pub const PROBE_LEN: u64 = 128 * 1024;
 /// 首帧等待预算（首帧迟迟不来的兜底）。
 const BODY_BUDGET: Duration = Duration::from_secs(30);
 
-/// 探测产出：总大小、首响应来源下标、首字节毫秒、实际首片。
+/// 探测产出：总大小、首响应来源下标、首字节毫秒、实际首片、服务器给的文件名。
 pub struct ProbeOut {
     pub total: u64,
     pub first_src: u32,
     pub ttfb_ms: u64,
     pub head: Vec<u8>,
+    pub name: Option<String>,
 }
 
 /// 给一个来源拿通道：统一走池子（表内竞速/串发，表外 memo+by-name）。
@@ -40,7 +41,8 @@ pub async fn first_head(
         return Err("探路没有可用连接".to_string());
     }
     let n = chans.len();
-    let (tx, mut rx) = mpsc::channel::<(u32, u64, u64, Vec<u8>)>(n);
+    // 上报五元组：来源、首字节毫秒、总大小、首片、服务器给的文件名。
+    let (tx, mut rx) = mpsc::channel::<(u32, u64, u64, Vec<u8>, Option<String>)>(n);
     let mut handles: Vec<(u32, tokio::task::JoinHandle<()>)> = Vec::new();
 
     for (idx, up, url) in chans {
@@ -62,6 +64,8 @@ pub async fn first_head(
             if total == 0 {
                 return;
             }
+            // 文件名在响应头里，交出 body 前先取走（content-disposition）。
+            let name = super::disposition_name(resp.headers());
             let mut buf: Vec<u8> = Vec::new();
             let mut ttfb = 0u64;
             // 只等首帧：总大小在响应头里早已到手，大部队只差首帧的长度就能切段起步。
@@ -72,17 +76,17 @@ pub async fn first_head(
                 ttfb = t0.elapsed().as_millis() as u64;
                 buf.extend_from_slice(&d);
             }
-            // 一次上报：(来源, 首字节毫秒, 总大小, 首片)；空首片 = 该源没等到帧。
-            let _ = tx.send((idx, ttfb, total, buf)).await;
+            // 一次上报：(来源, 首字节毫秒, 总大小, 首片, 服务器文件名)；空首片 = 该源没等到帧。
+            let _ = tx.send((idx, ttfb, total, buf, name)).await;
         });
         handles.push((idx, h));
     }
     drop(tx);
 
-    // 首个拿到首帧的源供总大小与首片；其余探测流就地掐（连接不受影响）。
-    let (first_src, ttfb_ms, total, head) = loop {
+    // 首个拿到首帧的源供总大小、首片与文件名；其余探测流就地掐（连接不受影响）。
+    let (first_src, ttfb_ms, total, head, name) = loop {
         match rx.recv().await {
-            Some((idx, t, tot, head)) if !head.is_empty() => {
+            Some((idx, t, tot, head, name)) if !head.is_empty() => {
                 for (i, h) in &handles {
                     if *i != idx {
                         h.abort();
@@ -92,11 +96,11 @@ pub async fn first_head(
                     "[探路] 首响应源 {idx} (首字节 {t}ms, 首片 {}B, 总 {tot}B)",
                     head.len()
                 ));
-                break (idx, t, tot, head);
+                break (idx, t, tot, head, name);
             }
             Some(_) => continue, // 没等到首帧的源
             None => return Err("所有来源都没拿到首帧".to_string()),
         }
     };
-    Ok(ProbeOut { total, first_src, ttfb_ms, head })
+    Ok(ProbeOut { total, first_src, ttfb_ms, head, name })
 }
