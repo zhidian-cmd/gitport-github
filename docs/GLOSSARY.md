@@ -8,7 +8,7 @@
 
 | 名词 | 大白话 |
 | --- | --- |
-| 二部图 | routes.json 的组织形式：左边 88 个 IP 节点、右边 39 个路由键（现值由远程种子源维护），边 = "这个 IP 服务这些域名"。没有边就不能服务，这是数据约束 |
+| 二部图 | routes.json 的组织形式：左边 88 个 IP 节点、右边 39 个路由键（现值随发布包维护），边 = "这个 IP 服务这些域名"。没有边就不能服务，这是数据约束 |
 | 路由键 | `github.com` / `*.github.com` / `objects.githubusercontent.com` 这类条目。精确键覆盖自身+子域，`*.` 通配键只覆盖子域，最长键胜 |
 | host 分类 | 内容域（routes.json content 名单）与 6 个下载域（codeload/objects/release-assets/user-images/private-user-images/media，硬编码）同归**竞速**；其余**串发** |
 | 通道 | 一条 IP 上的 h2 连接。**每 IP 恒 1 条**，多域名靠 h2 `:authority` 多路复用；流级与连接级窗口顶格 2^31−1 |

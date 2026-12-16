@@ -87,20 +87,6 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
     )
 }
 
-/// 远程种子重建后的自动测速：走同一套守卫，跑完写报告。
-/// 在 tokio runtime 内 spawn；返回是否真正获得执行权。
-pub fn auto_probe_after_rebuild(log: LogFn) -> bool {
-    if !probe_begin() {
-        return false;
-    }
-    tokio::spawn(async move {
-        let _done = ProbeGuard;
-        let report = probe_serial_domains(&log).await;
-        set_probe_report(Some(report));
-    });
-    true
-}
-
 /// 测速结果落盘：latency 回流 routes.json，游标全清（内存 + settings.json）。
 fn save_results() {
     clear_cursors(); // 先清内存表，否则下次拨号又写回磁盘

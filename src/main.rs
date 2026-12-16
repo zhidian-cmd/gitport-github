@@ -125,12 +125,6 @@ fn run() {
     }
     let t_proxy = t0.elapsed();
 
-    // 远程种子重建（磁盘表缺失/坏损且拉取成功）→ 后台自动跑一次 IP 测速，
-    // 把 fresh 拓扑配上本机实测延迟；已有磁盘表则完全不动。
-    if crate::robot::route_store::REMOTE_SEED_REBUILT.load(std::sync::atomic::Ordering::SeqCst) {
-        crate::robot::probe::auto_probe_after_rebuild(log_fn.clone());
-    }
-
     // 启动打点：区分卡在路由表/CA/系统代理。
     log_fn(&format!(
         "[启动] 核心 {}ms（配置 {} / 路由表 {} / CA {} / 代理 {}）",
