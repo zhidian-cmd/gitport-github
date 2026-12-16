@@ -123,7 +123,7 @@ pub(super) async fn gh_defuse(
             return Ok(resp);
         }
         let ip = info.lock().unwrap().clone();
-        if !pool::route::is_managed(host) {
+        if !crate::robot::route::is_managed(host) {
             return Ok(resp); // 非受管域名：无表可换，透传
         }
         if ip.is_empty() {

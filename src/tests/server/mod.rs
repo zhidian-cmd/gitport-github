@@ -37,7 +37,7 @@ async fn plain_http_post_body_forwarded_intact() {
         r#"{"ips":[{"ip":"127.0.0.1","hosts":["github.com"]}], "routes":[{"key":"github.com","kind":"session"}]}"#,
     )
     .unwrap();
-    crate::pool::serial_load(&dir, Vec::new(), None);
+    crate::robot::route_store::serial_load(&dir, Vec::new(), None);
     // 假上游：读满 头 + Content-Length 体，校验体原样、头无混入，然后回 200。
     let up_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up_port = up_ln.local_addr().unwrap().port();

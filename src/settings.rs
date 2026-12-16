@@ -522,7 +522,7 @@ struct LastIpTable(Vec<(String, String)>);
 impl LastIpTable {
     /// 按规范键序成表；路由表未装载时原样保留，表外旧键（_vice/~2）丢弃。
     fn from_marks(marks: impl IntoIterator<Item = (String, String)>) -> Self {
-        let keys = crate::pool::route::cursor_keys();
+        let keys = crate::robot::route::cursor_keys();
         if keys.is_empty() {
             return LastIpTable(marks.into_iter().collect());
         }

@@ -26,7 +26,7 @@ pub fn mitm_scope(authority: Option<&Arc<Authority>>, host: &str) -> bool {
     if authority.is_none() || !crate::settings::mitm() {
         return false;
     }
-    crate::pool::route::is_managed(host)
+    crate::robot::route::is_managed(host)
 }
 pub async fn handle_connect_mitm<S>(
     srv: &crate::server::ProxyServer,
@@ -130,7 +130,7 @@ async fn proxy_http(
         }
     };
     // 隧道内 host 自报：不复核可换 Host 探内网/泄露会话头。
-    if !crate::pool::route::is_managed(&host) {
+    if !crate::robot::route::is_managed(&host) {
         (log)(&format!("[拒绝] {host} 非受管域名, 不做开放转发(仅加速 GitHub 系)"));
         return plain_502();
     }

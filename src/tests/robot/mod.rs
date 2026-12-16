@@ -11,7 +11,7 @@ fn host_classes_split_race_and_session() {
     let dir = std::env::temp_dir().join("gitport_host_class_seed");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    crate::pool::serial_load(&dir, Vec::new(), None);
+    crate::robot::route_store::serial_load(&dir, Vec::new(), None);
 
     assert_eq!(host_class("github.com"), HostClass::Session);
     assert_eq!(
@@ -67,7 +67,7 @@ fn dial_order_is_pure_latency_asc() {
     let _guard = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let mk = |ip: &str, latency: u64| crate::pool::route::NodeIp {
+    let mk = |ip: &str, latency: u64| crate::robot::route::NodeIp {
         ip: ip.into(),
         latency,
         ech: None,

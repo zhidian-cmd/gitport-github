@@ -325,7 +325,7 @@ pub async fn dial_host_h1(host: &str) -> std::io::Result<BoringTls> {
 
 // ---------- 公共拨号簿记：游标 / 拨号认领 / 候选表（h2 机器人与 h1.1 通道架共用） ----------
 
-use crate::pool::route;
+use crate::robot::route;
 use crate::util::lock;
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};

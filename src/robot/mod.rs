@@ -3,9 +3,11 @@
 pub mod hands;
 pub mod probe;
 pub mod resolve;
+pub mod route;
+pub mod route_store;
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
-use crate::pool::{route, BUILD_WAIT_SECS};
+use crate::pool::BUILD_WAIT_SECS;
 use crate::pool::ledger::{self as ledger, H2Upstream};
 use crate::settings;
 use crate::util::{lock, LogFn};

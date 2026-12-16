@@ -77,7 +77,7 @@ fn key_covers_self_and_subdomains() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     assert!(route_for("github.com").is_some(), "裸域");
     assert!(route_for("www.github.com").is_some(), "一级子域");
     assert!(route_for("a.b.github.com").is_some(), "多级子域");
@@ -99,7 +99,7 @@ fn detail_key_beats_parent_wildcard() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     assert!(
         !is_content("objects-origin.githubusercontent.com"),
         "资产域明细行压过内容通配"
@@ -119,7 +119,7 @@ fn host_and_key_case_insensitive() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     assert!(route_for("api.GITHUB.com").is_some());
     assert!(route_for("GitHub.COM").is_some());
 }
@@ -130,7 +130,7 @@ fn classification_is_hardcoded() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     assert!(is_content("a.githubusercontent.com"));
     assert!(is_content("githubassets.com"));
     assert!(!is_content("docs.github.com"), "docs 家族压过 session 通配");
@@ -143,7 +143,7 @@ fn pac_lists_proxy_only() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     let proxy = pac_lists();
     assert!(
         proxy.contains(&"githubusercontent.com".to_string()),
@@ -158,7 +158,7 @@ fn cursor_keys_follow_routes() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     let keys = cursor_keys();
     assert!(
         keys.contains(&"codeload.github.com".to_string()),
@@ -259,7 +259,7 @@ fn render_family_dials_k8s_edge_not_fastly() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     const FAMILY: [&str; 6] = [
         "notebooks.githubusercontent.com",
         "render.githubusercontent.com",

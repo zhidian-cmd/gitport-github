@@ -2,7 +2,7 @@
 use crate::certgen::Authority;
 use crate::config;
 use crate::logger::Logger;
-use crate::{pool, robot, settings};
+use crate::settings;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -218,7 +218,7 @@ async fn guide_img(Path(file): Path<String>) -> Response {
 const PAC_BLOCKED: &[&str] = &["google-analytics.com", "analytics.google.com"];
 
 fn pac_script() -> String {
-    let proxy_hosts = crate::pool::route::pac_lists();
+    let proxy_hosts = crate::robot::route::pac_lists();
     let domains = if settings::github_pac() {
         proxy_hosts
     } else {
@@ -284,8 +284,8 @@ struct StatusResp {
 }
 
 async fn api_status(State(st): State<Arc<App>>) -> Response {
-    let domain_count = pool::route::route_count();
-    let pool_total: usize = pool::route::ip_count();
+    let domain_count = crate::robot::route::route_count();
+    let pool_total: usize = crate::robot::route::ip_count();
     write_json(&StatusResp {
         version: st.version.to_string(),
         running: crate::server::running(),
@@ -298,14 +298,14 @@ async fn api_status(State(st): State<Arc<App>>) -> Response {
 
 async fn api_probe_status() -> Response {
     write_json(&serde_json::json!({
-        "running": robot::probe::PROBE_RUNNING.load(std::sync::atomic::Ordering::SeqCst),
-        "report": robot::probe::probe_report(),
+        "running": crate::robot::probe::PROBE_RUNNING.load(std::sync::atomic::Ordering::SeqCst),
+        "report": crate::robot::probe::probe_report(),
     }))
 }
 
 async fn api_probe(State(st): State<Arc<App>>) -> Response {
     let log = st.log_fn();
-    if !robot::probe::probe_begin() {
+    if !crate::robot::probe::probe_begin() {
         return (
             [
                 ("content-type", "text/plain; charset=utf-8"),
@@ -317,9 +317,9 @@ async fn api_probe(State(st): State<Arc<App>>) -> Response {
     }
     tokio::spawn(async move {
         // 护栏：panic/提前返回也复位"进行中"标志。
-        let _done = robot::probe::ProbeGuard;
-        let report = robot::probe::probe_serial_domains(&log).await;
-        robot::probe::set_probe_report(Some(report));
+        let _done = crate::robot::probe::ProbeGuard;
+        let report = crate::robot::probe::probe_serial_domains(&log).await;
+        crate::robot::probe::set_probe_report(Some(report));
     });
     (
         [

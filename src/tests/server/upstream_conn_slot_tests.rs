@@ -491,9 +491,9 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    crate::pool::install_seed_routes();
+    crate::robot::route_store::install_seed_routes();
     // IP 须在路由表候选里，pick 才看得见。
-    let ip = crate::pool::route::dial_targets("github.com")
+    let ip = crate::robot::route::dial_targets("github.com")
         .expect("种子表必有 github.com 行")[0]
         .ip
         .clone();
@@ -520,18 +520,18 @@ async fn report_failure_clears_cursor_and_sinks_ip() {
     let dir = std::env::temp_dir().join("gitport_cursor_order_seed");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
-    crate::pool::serial_load(&dir, Vec::new(), None);
-    crate::pool::install_seed_routes();
-    let targets = crate::pool::route::dial_targets("github.com").expect("种子表必有 github.com");
+    crate::robot::route_store::serial_load(&dir, Vec::new(), None);
+    crate::robot::route_store::install_seed_routes();
+    let targets = crate::robot::route::dial_targets("github.com").expect("种子表必有 github.com");
     assert!(targets.len() >= 2, "前提：github.com 至少两个候选");
     let head = targets[0].ip.clone();
-    let key = crate::pool::route::route_for("github.com")
+    let key = crate::robot::route::route_for("github.com")
         .expect("路由行存在")
         .key
         .clone();
     // 前提：先驻留 head 且给它非零延迟，才能验证失败后是被清空而非填下一个。
     crate::pool::cursor_note("github.com", &head, true);
-    crate::pool::route::set_latency(&head, 500);
+    crate::robot::route::set_latency(&head, 500);
     let up = mk_up(&head).await;
     // fresh=false（复用失败）也必须作废——这是本次改动的核心。
     crate::pool::report_failure(&up, "github.com", false);
@@ -540,7 +540,7 @@ async fn report_failure_clears_cursor_and_sinks_ip() {
         Some(""),
         "失败后游标应清空（空串），下次按延迟重选"
     );
-    let latency = crate::pool::route::dial_targets("github.com")
+    let latency = crate::robot::route::dial_targets("github.com")
         .unwrap()
         .into_iter()
         .find(|n| n.ip == head)

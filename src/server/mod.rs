@@ -155,7 +155,7 @@ impl ProxyServer {
         let mut client = tokio::io::join(Cursor::new(body_prefix).chain(rd), wr);
         let (host, port) = split_target(target, 443);
         // 开放代理闸：非受管域名仅放 443 透明隧道，非 443 一律 502。
-        if !pool::route::is_managed(&host) && port != 443 {
+        if !crate::robot::route::is_managed(&host) && port != 443 {
             (self.log)(&format!(
                 "[拒绝] {host}:{port} 非受管域名且非 443, 不做开放转发(仅加速 GitHub 系与 https 镜像隧道)"
             ));
@@ -202,7 +202,7 @@ impl ProxyServer {
             (self.log)(&format!("[隧道] {host} via {ip}: ↑{sent} ↓{recv}B"));
         }
 
-        if pool::route::is_managed(&host) && ip != "system-dns" && sent > 0 {
+        if crate::robot::route::is_managed(&host) && ip != "system-dns" && sent > 0 {
             pool::cursor_note(&host, &ip, recv > 0);
             if recv == 0 {
                 // 透传看不见状态码，不猜风控响应。
@@ -240,7 +240,7 @@ impl ProxyServer {
             return;
         }
         // 开放代理闸：非受管目标一律 502。
-        if !pool::route::is_managed(&host) {
+        if !crate::robot::route::is_managed(&host) {
             (self.log)(&format!(
                 "[拒绝] {host} 非受管域名, 不做开放转发(仅加速 GitHub 系)"
             ));
@@ -296,7 +296,7 @@ impl ProxyServer {
         } else {
             0
         };
-        if pool::route::is_managed(&host) && ip != "system-dns" {
+        if crate::robot::route::is_managed(&host) && ip != "system-dns" {
             pool::cursor_note(&host, &ip, recv > 0);
         }
     }
@@ -392,7 +392,7 @@ pub fn split_target(target: &str, def: u16) -> (String, u16) {
 /// 上游唯一入口：受管域走池，表内全灭直接失败（系统 DNS 解不出新信息）；表外/非 443 走系统 DNS。
 pub async fn connect_upstream(host: &str, port: u16) -> Result<(Dialed, String), String> {
     // 非 443 不走 IP 表（串发恒拨 443）。
-    if port == 443 && pool::route::is_managed(host) {
+    if port == 443 && crate::robot::route::is_managed(host) {
         // 按类分流：竞速域 TCP 竞速，会话域串发+游标。
         return if crate::robot::host_class(host) == crate::robot::HostClass::Race {
             crate::robot::tcp_race_connect(host).await

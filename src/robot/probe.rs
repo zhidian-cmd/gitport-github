@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use super::hands::{self as dial, clear_cursors};
-use crate::pool::route;
+use crate::robot::route;
 use crate::util::{lock, LogFn};
 
 pub static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -90,7 +90,7 @@ pub async fn probe_serial_domains(log: &LogFn) -> String {
 /// 测速结果落盘：latency 回流 routes.json，游标全清（内存 + settings.json）。
 fn save_results() {
     clear_cursors(); // 先清内存表，否则下次拨号又写回磁盘
-    crate::pool::save_routes_now();
+    crate::robot::route_store::save_routes_now();
     crate::settings::set_last_ips(Vec::new());
 }
 

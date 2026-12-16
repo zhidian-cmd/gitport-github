@@ -89,7 +89,7 @@ fn run() {
         let l = logs.clone();
         Arc::new(move |msg: &str| l.log(msg))
     };
-    pool::serial_load(&exe_dir, settings::last_ips(), Some(log_fn.clone()));
+    crate::robot::route_store::serial_load(&exe_dir, settings::last_ips(), Some(log_fn.clone()));
     let t_routes = t0.elapsed();
     let ca = match certgen::load_or_generate(&exe_dir) {
         Ok(c) => Some(c),
@@ -166,7 +166,7 @@ fn run() {
 
     let on_quit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         // 路由表平时只在内存，退出时立即落盘。
-        pool::save_routes_now();
+        crate::robot::route_store::save_routes_now();
         // 系统代理还原失败必须留痕（PAC 死端口会整机断网）。
         let note = settings::remove_system_proxy();
         if note.contains("失败") {
