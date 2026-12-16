@@ -136,7 +136,7 @@ pub async fn h2_open_stream(
     // 每次开流刷新连接空闲期。
     {
         let mut g = lock(conn_pool());
-        if let Some(c) = g.get_mut(&up.ip).filter(|c| c.up.id == up.id) {
+        if let Some(c) = g.get_mut(&up.id) {
             c.last_used = now_secs();
         }
     }

@@ -367,8 +367,8 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, Strin
         cursor_note(host, &ip, false);
     }
     let up = h2_from_dialed(host, conn_io, &ip, log).await?;
-    // 先入库再交付：调用方拿到池里那条；别人已建好则丢弃自己拨的。
-    let up = ledger::store_h2(&ip, up);
+    // 先入库再交付：一条通道一个坑，按 id 收录。
+    let up = ledger::store_h2(up);
     // ECH 腿按候选实况打标，不冒充无SNI。
     let via_ech = route::dial_targets(host)
         .and_then(|ts| ts.iter().find(|p| p.ip == ip).and_then(|p| p.ech.clone()))
@@ -474,21 +474,14 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
                 leg.dial_ms,
                 started.len()
             ));
-            Ok(ledger::store_h2(&leg.ip, leg.up))
+            Ok(ledger::store_h2(leg.up))
         }
         None => {
             if attempted == 0 {
                 // 一条都没轮到拨 = 候选全被认领：哨兵让调用方稍候重查池。
                 return Err(ERR_ALL_CLAIMED.to_string());
             }
-            // 全灭兜底：池内现成通道骑走（他人刚建好的）。
-            for ip in &started {
-                if let Some(up) = ledger::pooled(ip) {
-                    (log)(&format!("[建连] {host} 竞速全败, 骑池内现成 {ip}"));
-                    return Ok(up);
-                }
-            }
-            // 真失败：照旧报错，冷却表已记账。
+            // 全败如实报错，交上层兜底（与串发一致，不骑现成）。
             Err(last.unwrap_or_else(|| format!("{host} 竞速全败")))
         }
     }
@@ -587,7 +580,7 @@ async fn dial_name_race(
         match res {
             Ok((won_ip, up)) => {
                 (log)(&format!("[建连] {host} by-name 首胜 {won_ip}, 入池"));
-                let up = ledger::store_h2(&won_ip, up);
+                let up = ledger::store_h2(up);
                 return Ok((up, failed));
             }
             Err((ip, e)) => {

@@ -119,7 +119,7 @@ pub async fn get_or_build(
 /// fresh 仅保留给调用方语义，不再区分惩罚与否——复用失败同样说明该 IP 此刻不可用。
 pub fn report_failure(up: &crate::pool::ledger::H2Upstream, host: &str, _fresh: bool) {
     use crate::pool::ledger;
-    ledger::drop_h2_id(&up.ip, up.id);
+    ledger::drop_h2_id(up.id);
     cursor_note(host, &up.ip, false);
 }
 

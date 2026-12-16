@@ -32,8 +32,9 @@ pub(crate) struct ConnSlot {
     pub(crate) last_used: u64,
 }
 
-static CONN_POOL: std::sync::OnceLock<Mutex<HashMap<String, ConnSlot>>> = std::sync::OnceLock::new();
-pub(crate) fn conn_pool() -> &'static Mutex<HashMap<String, ConnSlot>> {
+/// 池按通道 id 记账：一条连接一个坑，全程不认 IP。
+static CONN_POOL: std::sync::OnceLock<Mutex<HashMap<u64, ConnSlot>>> = std::sync::OnceLock::new();
+pub(crate) fn conn_pool() -> &'static Mutex<HashMap<u64, ConnSlot>> {
     CONN_POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -56,22 +57,11 @@ pub fn cached_for_host(host: &str) -> Option<H2Upstream> {
     None
 }
 
-/// 该 IP 池内现成通道（竞速全败兜底骑走）。
-pub(crate) fn pooled(ip: &str) -> Option<H2Upstream> {
-    let g = lock(conn_pool());
-    g.get(ip).map(|c| c.up.clone())
-}
-
-/// 新连接入库唯一入口：同 IP 只留一条，后到作废返现成的。
-pub fn store_h2(ip: &str, up: H2Upstream) -> H2Upstream {
+/// 新连接入库唯一入口：一条通道一个坑，按 id 直存不去重。
+pub fn store_h2(up: H2Upstream) -> H2Upstream {
     let mut g = lock(conn_pool());
-    if let Some(c) = g.get(ip) {
-        // 满员落选连接当场关闭，调用方拿池里现成那条；Notify 许可必达。
-        up.close.notify_one();
-        return c.up.clone();
-    }
     let keep = up.clone();
-    g.insert(ip.to_string(), ConnSlot {
+    g.insert(up.id, ConnSlot {
         up,
         last_used: now_secs(),
     });
@@ -79,35 +69,20 @@ pub fn store_h2(ip: &str, up: H2Upstream) -> H2Upstream {
 }
 
 /// 按连接 id 精确摘除，摘后必须 notify 驱动自退出（重复 notify 无害）。
-pub fn drop_h2_id(ip: &str, id: u64) {
+pub fn drop_h2_id(id: u64) {
     let close = {
         let mut g = lock(conn_pool());
-        let found = g.get(ip).filter(|c| c.up.id == id).map(|c| c.up.close.clone());
-        if found.is_some() {
-            g.remove(ip);
-        }
-        found
+        g.remove(&id).map(|c| c.up.close)
     };
     if let Some(c) = close {
         c.notify_one();
     }
 }
 
-/// 只有 IP 无句柄时用：查到 id 交 drop_h2_id 摘除。
-pub fn drop_h2(ip: &str) {
-    let id = {
-        let g = lock(conn_pool());
-        g.get(ip).map(|c| c.up.id)
-    };
-    if let Some(id) = id {
-        drop_h2_id(ip, id);
-    }
-}
-
 /// 驱动清扫用：(闲置秒数, 在途流数)；不在池里 = (0,0)。
-fn conn_probe_state(ip: &str, id: u64) -> (u64, u32) {
+fn conn_probe_state(id: u64) -> (u64, u32) {
     let g = lock(conn_pool());
-    match g.get(ip).filter(|c| c.up.id == id) {
+    match g.get(&id) {
         Some(c) => (
             now_secs().saturating_sub(c.last_used),
             c.up.inflight.load(std::sync::atomic::Ordering::Relaxed),
@@ -159,7 +134,7 @@ where
                 Step::Close => break 'keep "主动关闭",
                 Step::Sweep => {
                     // 闲置 20s 即焚（在途非零不算闲置）。
-                    let (idle, inflight) = conn_probe_state(&ip, id);
+                    let (idle, inflight) = conn_probe_state(id);
                     if inflight == 0 && idle >= crate::config::CONN_IDLE_RETIRE_SECS {
                         break 'keep "闲置用毕丢弃";
                     }
@@ -167,7 +142,7 @@ where
             }
         };
         // 唯一出口：按 id 自摘（已被摘过则 no-op）。
-        drop_h2_id(&ip, id);
+        drop_h2_id(id);
         if session {
             log(&format!("[会话通道] {ip}#{id} 断开出池({why})"));
         }

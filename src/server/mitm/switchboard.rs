@@ -253,7 +253,7 @@ pub(super) async fn get_direct(
                 let ip = up.ip.clone();
                 // 421：该 IP 不服务此域名，拆通道 + 作废游标 + 延迟沉底，换下一条。
                 if resp.status() == StatusCode::MISDIRECTED_REQUEST {
-                    crate::pool::ledger::drop_h2_id(&ip, id);
+                    crate::pool::ledger::drop_h2_id(id);
                     pool::cursor_note(host, &ip, false);
                     (log)(&format!("[MITM] {host} <- {ip} 被拒(421), 作废换下一条"));
                     if retried {
@@ -263,7 +263,7 @@ pub(super) async fn get_direct(
                     (up, fresh) = pool::get_or_build(host, log).await?;
                     continue;
                 }
-                *info.lock().unwrap() = ip.clone();
+                *info.lock().unwrap() = (ip.clone(), id);
                 // 成功只清短冷却，洗不掉风控冷却。
                 pool::cursor_note(host, &ip, true);
                 if fresh {

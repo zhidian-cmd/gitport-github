@@ -122,7 +122,7 @@ pub(super) async fn gh_defuse(
         if !is_gh_block_page(&mut resp).await {
             return Ok(resp);
         }
-        let ip = info.lock().unwrap().clone();
+        let (ip, id) = info.lock().unwrap().clone();
         if !crate::robot::route::is_managed(host) {
             return Ok(resp); // 非受管域名：无表可换，透传
         }
@@ -138,7 +138,7 @@ pub(super) async fn gh_defuse(
             continue;
         }
         pool::cursor_note(host, &ip, false); // 数据层失败：作废游标 + 该 IP 延迟沉底，重选跳过
-        crate::pool::ledger::drop_h2(&ip);
+        crate::pool::ledger::drop_h2_id(id); // 按编号精确摘掉命中风控页的那条通道
         tried += 1;
         seen.push(ip.to_string());
         if !defuse_retry(false, empty_ip_retries, tried) {

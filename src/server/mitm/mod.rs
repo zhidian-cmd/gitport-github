@@ -103,8 +103,9 @@ fn client_gone_text(msg: &str) -> bool {
         || msg.contains("connection reset")
         || msg.contains("connection closed")
 }
-/// 实际命中的上游 IP（回填 X-GitPort-Upstream）；单写者，收尾读一次。
-pub(super) type UpstreamInfo = Arc<Mutex<String>>;
+/// 实际命中的上游（IP 回填 X-GitPort-Upstream，编号供风控重试精确摘通道）；单写者，收尾读一次。
+/// (ip, id)：ip 空 = 无效；id 为该通道在池中的唯一编号。
+pub(super) type UpstreamInfo = Arc<Mutex<(String, u64)>>;
 
 #[derive(Clone)]
 pub(super) struct PeekRaw(pub Vec<Bytes>);
@@ -282,7 +283,7 @@ async fn stream_passthrough(
             match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    crate::pool::ledger::drop_h2_id(&up.ip, up.id);
+                    crate::pool::ledger::drop_h2_id(up.id);
                     (log)(&format!("[流式] {host}{path} 缓存连接失效({e}), 新拨重试"));
                 }
             }
@@ -292,7 +293,7 @@ async fn stream_passthrough(
             Ok(up) => match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    crate::pool::ledger::drop_h2_id(&up.ip, up.id);
+                    crate::pool::ledger::drop_h2_id(up.id);
                     (log)(&format!("[流式] {host}{path} 新拨连接握手即死({e})"));
                 }
             },
@@ -311,7 +312,7 @@ async fn stream_passthrough(
     .await;
     match timed {
         Ok(Ok(resp)) => {
-            *info.lock().unwrap() = up.ip.clone();
+            *info.lock().unwrap() = (up.ip.clone(), up.id);
             pool::cursor_note(host, &up.ip, true);
             (log)(&format!(
                 "[流式] {host}{path} 直通({reason}), 响应头 {}ms",
@@ -390,7 +391,7 @@ fn write_upstream(
     parts
         .headers
         .insert("x-gitport-route", HeaderValue::from_str(route).unwrap());
-    let ip = info.lock().unwrap().clone();
+    let ip = info.lock().unwrap().0.clone();
     if !ip.is_empty() {
         parts
             .headers
