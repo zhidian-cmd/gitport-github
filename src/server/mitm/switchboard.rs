@@ -14,12 +14,14 @@ fn is_simple(method: &Method) -> bool {
     matches!(method, &Method::GET | &Method::HEAD)
 }
 
-/// 遥测名单：查表命中"拦截"键即为遥测，本地直接 204。
+/// 遥测名单：查表命中"拦截"键即为遥测，本地直接 204。仅测试钉子用；生产分诊直接查表。
+#[cfg(test)]
 pub(in crate::server::mitm) fn is_telemetry(host: &str, path: &str) -> bool {
     crate::intent::intent_of(host, path) == Some(crate::intent::Intent::Intercept)
 }
 
-/// 缓存门的行限定：查表命中"缓存"键即归缓存机构。
+/// 缓存门的行限定：查表命中"缓存"键即归缓存机构。仅测试钉子用；生产分诊直接查表。
+#[cfg(test)]
 fn cache_row_open(host: &str, path: &str) -> bool {
     crate::intent::intent_of(host, path) == Some(crate::intent::Intent::Cache)
 }
