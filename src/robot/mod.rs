@@ -315,6 +315,12 @@ pub async fn h2_from_dialed(
     })?
     .map_err(|e| format!("h2 握手失败: {e}"))?;
     let session = host_class(host) == HostClass::Session;
+    // 使用说明：表内域名取该 IP 节点声明的全部 host，表外只有本次拨号的 host。
+    let hosts = if route::route_for(host).is_some() {
+        route::hosts_of_ip(ip).unwrap_or_else(|| vec![host.to_string()])
+    } else {
+        vec![host.to_string()]
+    };
     // id 建连时定下，驱动据此精确自摘。
     let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let close = Arc::new(tokio::sync::Notify::new());
@@ -330,7 +336,7 @@ pub async fn h2_from_dialed(
     Ok(H2Upstream {
         ip: ip.to_string(),
         id,
-        hosts: Vec::new(),
+        hosts,
         inflight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         close,
         send,

@@ -254,6 +254,13 @@ pub fn dial_targets(host: &str) -> Option<Vec<NodeIp>> {
     Some(out)
 }
 
+/// 按 IP 反查节点声明的全部路由键（通道使用说明）；不在表内返回 None。
+pub fn hosts_of_ip(ip: &str) -> Option<Vec<String>> {
+    let topo = lock(&TABLE).as_ref()?.clone();
+    let node = topo.nodes.iter().find(|n| n.ip == ip)?;
+    Some(node.hosts.clone())
+}
+
 /// 测速直写：latency 覆盖为实测毫秒（0 = 未测，排序垫底保表序）。
 pub fn set_latency(ip: &str, ms: u64) {
     let topo = match lock(&TABLE).as_ref() {
