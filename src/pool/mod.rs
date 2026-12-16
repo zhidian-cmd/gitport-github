@@ -440,10 +440,9 @@ pub async fn get_or_build(
     if targets.is_empty() {
         return Err(format!("{host} 候选 IP 全部在边冷却中"));
     }
-    let ips: Vec<String> = targets.iter().map(|t| t.ip.clone()).collect();
 
-    // 池里有通道就复用（含满载，h2 会在服务端配额上排队）。
-    if let Some(up) = ledger::cached_h2_in(&ips) {
+    // 池里按 host 使用说明找到通道就复用（含满载，h2 会在服务端配额上排队）。
+    if let Some(up) = ledger::cached_for_host(host) {
         return Ok((up, false));
     }
 
@@ -451,12 +450,12 @@ pub async fn get_or_build(
     let gate = build_lock(host);
     let deadline = Instant::now() + Duration::from_secs(BUILD_WAIT_SECS);
     loop {
-        if let Some(up) = ledger::cached_h2_in(&ips) {
+        if let Some(up) = ledger::cached_for_host(host) {
             return Ok((up, false)); // 排队期间被喂饱了
         }
         let _guard = wait_turn(host, &gate, deadline, ", 走兜底").await?;
         // 双检：轮到我时前一位可能刚建成。
-        if let Some(up) = ledger::cached_h2_in(&ips) {
+        if let Some(up) = ledger::cached_for_host(host) {
             return Ok((up, false));
         }
         // 建造（内容域竞速/其余串发）也受同一硬窗；串发超窗只影响本请求。
@@ -507,17 +506,16 @@ pub async fn get_or_build_by_name(
     host: &str,
     log: &LogFn,
 ) -> Result<crate::pool::ledger::H2Upstream, String> {
-    let mut ips = memo_ips(host);
-    if let Some(up) = ledger::cached_h2_in(&ips) {
+    if let Some(up) = ledger::cached_for_host(host) {
         return Ok(up);
     }
     // 建造锁去重：同 host 并发申请只放一个进拨号，等锁者骑现成的。
     let gate = build_lock(host);
     let deadline = Instant::now() + Duration::from_secs(BUILD_WAIT_SECS);
     let _guard = wait_turn(host, &gate, deadline, "").await?;
-    ips = memo_ips(host);
+    let ips = memo_ips(host);
     // 双检：轮到我时前一位可能刚建成。
-    if let Some(up) = ledger::cached_h2_in(&ips) {
+    if let Some(up) = ledger::cached_for_host(host) {
         return Ok(up);
     }
     // 让 robot 建（memo 候选先拨，全灭 DoH 现取）；成败簿记回 memo。

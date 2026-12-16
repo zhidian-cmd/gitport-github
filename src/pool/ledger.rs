@@ -41,11 +41,15 @@ pub(crate) fn now_secs() -> u64 {
     now_ms() / 1000
 }
 
-/// 门房：在给定 IP 集合里取活连接，找到第一条即返回（每 IP 恒一条）。
-pub fn cached_h2_in(ips: &[String]) -> Option<H2Upstream> {
+/// 门房：给一个 host，遍历池内通道，使用说明命中即返回；不看 IP。
+/// 表内域名先归一到路由键（通道说明存的是节点声明的键），表外就是 host 本身。
+pub fn cached_for_host(host: &str) -> Option<H2Upstream> {
+    let key = crate::pool::route::route_for(host)
+        .map(|r| r.key.clone())
+        .unwrap_or_else(|| host.to_string());
     let g = lock(conn_pool());
-    for ip in ips {
-        if let Some(c) = g.get(ip) {
+    for c in g.values() {
+        if c.up.hosts.iter().any(|h| h == &key) {
             return Some(c.up.clone());
         }
     }

@@ -276,13 +276,8 @@ async fn stream_passthrough(
     let path = path_of(out.uri());
     let t0 = Instant::now();
     let mut body = Some(body);
-    let ips = pool::route::dial_targets(host)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|t| t.ip)
-        .collect::<Vec<_>>();
     let (fut, send, guard, up) = 'conn: {
-        let cached = crate::pool::ledger::cached_h2_in(&ips);
+        let cached = crate::pool::ledger::cached_for_host(host);
         if let Some(up) = cached {
             match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
