@@ -21,15 +21,10 @@ fn route_table_rows_all_valid() {
     assert_eq!(
         keys,
         [
-            "*.githubusercontent.com",
+            "*.githubusercontent.com(camo,cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)",
             "githubassets.com",
             "*.pximg.net",
-            "codeload.github.com",
-            "objects.githubusercontent.com",
-            "release-assets.githubusercontent.com",
-            "user-images.githubusercontent.com",
-            "private-user-images.githubusercontent.com",
-            "media.githubusercontent.com"
+            "codeload.github.com"
         ]
     );
 }
@@ -121,6 +116,30 @@ fn detail_key_beats_parent_wildcard() {
     assert!(is_content("avatars.githubusercontent.com"), "其余仍内容域");
     assert!(is_managed("objects-origin.githubusercontent.com"));
     assert!(is_managed("avatars.githubusercontent.com"));
+}
+
+/// 括号排除：通配覆盖子域，但括号里点名的子域不算内容域、也不被该通配拨号兜住。
+#[test]
+fn wildcard_exclusion_keeps_detail_rows_session() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_nodes(&[
+        r#"{"ip":"9.9.9.9","hosts":["*.githubusercontent.com(viewscreen,copilot-*)"]}"#,
+        r#"{"ip":"1.1.1.1","hosts":["viewscreen.githubusercontent.com"]}"#,
+    ]);
+    // 通配本身仍是内容域，未点名的子域被它覆盖。
+    assert!(is_content("avatars.githubusercontent.com"));
+    // 点名排除的子域：通配不认，落到自己的显式行（会话域）。
+    assert!(!is_content("viewscreen.githubusercontent.com"));
+    assert_eq!(
+        dial_targets("viewscreen.githubusercontent.com").expect("应有显式行")[0].ip,
+        "1.1.1.1"
+    );
+    // `copilot-*` 后缀通配：copilot-proxy 命中排除，落到通配自己的 IP（此处无显式行）。
+    assert!(!is_content("copilot-proxy.githubusercontent.com"));
+    // 未被排除的兄弟子域照旧内容域。
+    assert!(is_content("objects.githubusercontent.com"));
 }
 
 /// 域名与 key 大小写不敏感。

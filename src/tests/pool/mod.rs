@@ -255,8 +255,10 @@ fn encode_routes_roundtrip() {
         .and_then(|v| v.as_array())
         .expect("content 名单应是域名数组");
     assert!(
-        content.iter().any(|x| x == "*.githubusercontent.com"),
-        "content 名单应含内容通配: {routes:?}"
+        content
+            .iter()
+            .any(|x| x.as_str().is_some_and(|s| s.starts_with("*.githubusercontent.com"))),
+        "content 名单应原样保留内容通配规则(含括号排除): {routes:?}"
     );
     assert!(
         !b.contains("\"key\""),
