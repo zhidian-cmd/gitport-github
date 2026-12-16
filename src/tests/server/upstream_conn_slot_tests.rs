@@ -515,7 +515,7 @@ async fn report_failure_clears_cursor_and_sinks_ip() {
     crate::robot::route::set_latency(&head, 500);
     let up = mk_up(&head).await;
     // fresh=false（复用失败）也必须作废——这是本次改动的核心。
-    crate::pool::report_failure(&up, "github.com", false);
+    crate::pool::report_failure(&up, "github.com", false).await;
     assert_eq!(
         crate::robot::hands::cursor_of(&key).as_deref(),
         Some(""),

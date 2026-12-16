@@ -137,8 +137,7 @@ pub(super) async fn gh_defuse(
             };
             continue;
         }
-        pool::cursor_note(host, &ip, false); // 数据层失败：作废游标 + 该 IP 延迟沉底，重选跳过
-        crate::pool::ledger::drop_h2_id(id); // 按编号精确摘掉命中风控页的那条通道
+        pool::note_failure(host, &ip, Some(id)).await; // 三清：摘命中风控页的通道 + 清游标 + 延迟沉底
         tried += 1;
         seen.push(ip.to_string());
         if !defuse_retry(false, empty_ip_retries, tried) {

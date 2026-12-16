@@ -253,8 +253,7 @@ pub(super) async fn get_direct(
                 let ip = up.ip.clone();
                 // 421：该 IP 不服务此域名，拆通道 + 作废游标 + 延迟沉底，换下一条。
                 if resp.status() == StatusCode::MISDIRECTED_REQUEST {
-                    crate::pool::ledger::drop_h2_id(id);
-                    pool::cursor_note(host, &ip, false);
+                    pool::note_failure(host, &ip, Some(id)).await;
                     (log)(&format!("[MITM] {host} <- {ip} 被拒(421), 作废换下一条"));
                     if retried {
                         return Err("421 边缘连续拒绝".to_string());
@@ -274,8 +273,8 @@ pub(super) async fn get_direct(
                 return Ok(meter_body(log, host, &ip, resp));
             }
             Err(e) => {
-                // 通道失败：摘通道 + 作废游标 + 该 IP 延迟沉底（复用/新拨一致）。
-                pool::report_failure(&up, host, fresh);
+                // 通道失败：统一三清（摘通道 + 清游标 + 延迟沉底），复用/新拨一致。
+                pool::report_failure(&up, host, fresh).await;
                 if fresh {
                     (log)(&format!(
                         "[MITM] {host} 新连接 {} 失败({e}), 换一条重试",

@@ -112,7 +112,8 @@ pub async fn serial_dial_skip(
     req: DialSkip<'_>,
     log: Option<&LogFn>,
 ) -> Result<(Dialed, String), String> {
-    use hands::{claim_dial, cursor_commit, cursor_for, cursor_note, dial_one,
+    use crate::pool::note_failure;
+    use hands::{claim_dial, cursor_commit, cursor_for, dial_one,
         dial_one_ech, dial_one_h1, release_dial};
     let DialSkip {
         host,
@@ -154,8 +155,8 @@ pub async fn serial_dial_skip(
                                 ));
                             }
                         }
-                        // 游标失败 = 作废游标 + 该 IP 延迟清 0 沉底；随后转入第二段重选。
-                        cursor_note(host, &cursor_ip, false);
+                        // 游标失败无通道对象：只清游标 + 延迟沉底（摘通道自动跳过），随后转第二段重选。
+                        note_failure(host, &cursor_ip, None).await;
                     }
                 }
             }

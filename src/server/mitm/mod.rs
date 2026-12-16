@@ -283,7 +283,7 @@ async fn stream_passthrough(
             match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    crate::pool::ledger::drop_h2_id(up.id);
+                    pool::note_failure(host, &up.ip, Some(up.id)).await;
                     (log)(&format!("[流式] {host}{path} 缓存连接失效({e}), 新拨重试"));
                 }
             }
@@ -293,7 +293,7 @@ async fn stream_passthrough(
             Ok(up) => match upstream::h2_open_stream(&up, out, false).await {
                 Ok((fut, send, guard)) => break 'conn (fut, send, guard, up),
                 Err(e) => {
-                    crate::pool::ledger::drop_h2_id(up.id);
+                    pool::note_failure(host, &up.ip, Some(up.id)).await;
                     (log)(&format!("[流式] {host}{path} 新拨连接握手即死({e})"));
                 }
             },

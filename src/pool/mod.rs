@@ -115,12 +115,24 @@ pub async fn get_or_build(
     }
 }
 
-/// 失败上报：无论新拨还是复用，一律摘通道 + 作废游标(清空) + 该 IP 延迟清 0 沉底。
-/// fresh 仅保留给调用方语义，不再区分惩罚与否——复用失败同样说明该 IP 此刻不可用。
-pub fn report_failure(up: &crate::pool::ledger::H2Upstream, host: &str, _fresh: bool) {
-    use crate::pool::ledger;
-    ledger::drop_h2_id(up.id);
-    cursor_note(host, &up.ip, false);
+/// 统一失败记账：三清并发执行、各自独立——摘通道（有 id 才摘）+ 清游标 + 该 IP 延迟清 0 沉底。
+/// 握手失败没有通道对象传 id=None，摘通道那清自动跳过，另外两清照常；任一清缺对象都不牵连其余。
+/// 三清都是瞬时同步写，并发只为表达并列独立、无性能含义。
+pub async fn note_failure(host: &str, ip: &str, id: Option<u64>) {
+    tokio::join!(
+        async {
+            if let Some(id) = id {
+                ledger::drop_h2_id(id);
+            }
+        },
+        async { crate::robot::hands::cursor_clear(host) },
+        async { route::set_latency(ip, 0) }
+    );
+}
+
+/// 请求层失败上报：统一走三清（摘通道 + 清游标 + 延迟沉底）。fresh 仅保留调用签名。
+pub async fn report_failure(up: &crate::pool::ledger::H2Upstream, host: &str, _fresh: bool) {
+    note_failure(host, &up.ip, Some(up.id)).await;
 }
 
 /// 通道获取总入口：路由表内走表内建连（竞速/串发），表外（镜像站）走 by-name。

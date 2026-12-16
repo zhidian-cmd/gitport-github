@@ -348,29 +348,39 @@ pub(crate) fn serial_install(last_ip: &[(String, String)]) {
     *lock(&SERIAL) = Some(tab);
 }
 
-/// 结果回写游标：成功驻留；失败作废（清空游标 + 该 IP 延迟清 0 沉底），零写盘；内容域不记游标但延迟照沉。
+/// 结果回写游标：成功驻留；失败作废（清游标 + 延迟沉底），零写盘；内容域不记游标但延迟照沉。
 pub fn cursor_note(host: &str, ip: &str, ok: bool) {
+    if ok {
+        let Some(row) = route::route_for(host) else {
+            return;
+        };
+        if row.content {
+            return;
+        }
+        let key = row.key.clone();
+        if let Some(t) = lock(&SERIAL).as_mut() {
+            t.insert(key, ip.to_string());
+        }
+        return;
+    }
+    // 失败：与统一三清同一套语义（清游标 + 延迟沉底）。
+    cursor_clear(host);
+    route::set_latency(ip, 0);
+}
+
+/// 三清的"清游标"分支：会话域游标写空（作废重选），内容域不记；不碰延迟。
+/// 先放 SERIAL 锁再取 TABLE 锁：别处是 TABLE→SERIAL（serial_install），这里避免锁序反转。
+pub fn cursor_clear(host: &str) {
     let Some(row) = route::route_for(host) else {
         return;
     };
     let key = row.key.clone();
-    let track = !row.content;
-    if ok {
-        if track {
-            if let Some(t) = lock(&SERIAL).as_mut() {
-                t.insert(key, ip.to_string());
-            }
-        }
+    if row.content {
         return;
     }
-    // 失败：会话域游标直接清空（作废重选，不填下一个）；随后该 IP 延迟清 0 沉底。
-    // 先放 SERIAL 锁再取 TABLE 锁：别处是 TABLE→SERIAL（serial_install），这里避免锁序反转。
-    if track {
-        if let Some(t) = lock(&SERIAL).as_mut() {
-            t.insert(key, String::new());
-        }
+    if let Some(t) = lock(&SERIAL).as_mut() {
+        t.insert(key, String::new());
     }
-    route::set_latency(ip, 0);
 }
 
 /// 读游标（机器人起步用）。

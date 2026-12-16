@@ -203,7 +203,11 @@ impl ProxyServer {
         }
 
         if crate::robot::route::is_managed(&host) && ip != "system-dns" && sent > 0 {
-            pool::cursor_note(&host, &ip, recv > 0);
+            if recv > 0 {
+                pool::cursor_note(&host, &ip, true);
+            } else {
+                pool::note_failure(&host, &ip, None).await;
+            }
             if recv == 0 {
                 // 透传看不见状态码，不猜风控响应。
                 (self.log)(&format!(
@@ -297,7 +301,11 @@ impl ProxyServer {
             0
         };
         if crate::robot::route::is_managed(&host) && ip != "system-dns" {
-            pool::cursor_note(&host, &ip, recv > 0);
+            if recv > 0 {
+                pool::cursor_note(&host, &ip, true);
+            } else {
+                pool::note_failure(&host, &ip, None).await;
+            }
         }
     }
 }
