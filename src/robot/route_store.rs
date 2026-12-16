@@ -16,7 +16,7 @@ const ROUTES_FILE: &str = "routes.json";
 const SEEDS_JSON: &str = include_str!("seeds.json");
 
 /// 种子用途：全新安装引导、routes.json 坏损时整表重建。
-fn seed_db() -> TopoDoc {
+pub(crate) fn seed_db() -> TopoDoc {
     let Some((doc, _)) = parse_routes_tolerant(SEEDS_JSON, None) else {
         return TopoDoc::default();
     };
@@ -28,15 +28,15 @@ static SERIAL_LOG: Mutex<Option<LogFn>> = Mutex::new(None);
 
 /// 路由表文档：ips 实测数据 + content 名单 + memo 运行记忆（路由行由节点 hosts 并集自动派生）。
 #[derive(Default)]
-struct TopoDoc {
-    ips: Vec<route::IpSpec>,
-    content: Vec<String>,
+pub(crate) struct TopoDoc {
+    pub(crate) ips: Vec<route::IpSpec>,
+    pub(crate) content: Vec<String>,
     /// 运行记忆：表外域名 → 候选 IP（DoH 解析结果落盘，拨号直用）。
-    memo: Vec<(String, Vec<String>)>,
+    pub(crate) memo: Vec<(String, Vec<String>)>,
 }
 
 /// 容错解析：坏段只丢该段；salvaged = 有段被丢弃，调用方备份原文件。
-fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, bool)> {
+pub(crate) fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, bool)> {
     let root: serde_json::Value = serde_json::from_str(raw).ok()?;
     let obj = root.as_object()?;
     let mut doc = TopoDoc::default();
@@ -125,7 +125,7 @@ fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(TopoDoc, boo
 }
 
 /// 落盘：ips 实测数据 + content 名单（路由行由节点 hosts 自动派生，不落盘）。
-fn encode_routes() -> String {
+pub(crate) fn encode_routes() -> String {
     let mut parts: Vec<String> = Vec::new();
 
     // 测速值跟节点走：单 IP 一标量，未测(0)不写。
@@ -338,7 +338,7 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
 }
 
 /// IpSpec → 运行时节点：单 IP 节点，latency 跟节点走。
-fn build_node(spec: route::IpSpec) -> Result<route::IpNode, String> {
+pub(crate) fn build_node(spec: route::IpSpec) -> Result<route::IpNode, String> {
     let ip = spec.ip.trim().to_string();
     // 点分 IPv4 校验交给 std（Ipv4Addr::from_str，对前导零更严——路由表机器生成可接受）。
     if ip.parse::<std::net::Ipv4Addr>().is_err() {

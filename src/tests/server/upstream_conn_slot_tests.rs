@@ -1,6 +1,6 @@
 ﻿use super::*;
 use crate::pool::ledger::{
-    cached_h2_in, conn_pool, drop_h2_id, spawn_conn_driver, store_h2, ConnDriver, H2Upstream,
+    cached_for_host, conn_pool, drop_h2_id, spawn_conn_driver, store_h2, ConnDriver, H2Upstream,
     NEXT_ID,
 };
 use crate::server::upstream::empty_body;
@@ -21,7 +21,7 @@ async fn mk_up(ip: &str) -> H2Upstream {
     H2Upstream {
         ip: ip.to_string(),
         id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        hosts: Vec::new(),
+        hosts: vec![ip.to_string()],
         inflight: Arc::new(AtomicU32::new(0)),
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send,
@@ -58,7 +58,7 @@ async fn live_conn(ip: &str) -> H2Upstream {
     H2Upstream {
         ip: ip.to_string(),
         id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        hosts: Vec::new(),
+        hosts: vec![ip.to_string()],
         inflight: Arc::new(AtomicU32::new(0)),
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send,
@@ -88,12 +88,12 @@ async fn one_ip_one_channel() {
     }
 
     for _ in 0..4 {
-        let up = cached_h2_in(&[ip.to_string()]).expect("通道应在池");
+        let up = cached_for_host(ip).expect("通道应在池");
         assert_eq!(up.id, first_id, "重复取应始终是池里那条,轮转计数不动");
     }
     drop_h2_id(ip, first_id);
     assert!(
-        cached_h2_in(&[ip.to_string()]).is_none(),
+        cached_for_host(ip).is_none(),
         "通道被摘后应回 None 走重建, 同 IP 不该还留着第二条"
     );
     let _ = lock(conn_pool()).remove(ip);
@@ -161,7 +161,7 @@ async fn shared_conn_keeps_target_authority_across_hosts() {
             .uri(format!("https://{target}/u/1?s=40"))
             .body(empty_body())
             .unwrap();
-        let resp = h2_send(&cached_h2_in(&[ip.to_string()]).unwrap(), &out, &None)
+        let resp = h2_send(&cached_for_host(ip).unwrap(), &out, &None)
             .await
             .expect("共享连接请求应成功");
         assert_eq!(resp.status(), 200);
@@ -447,7 +447,7 @@ async fn conn_end_removes_itself_from_pool() {
     let up = H2Upstream {
         ip: ip.to_string(),
         id,
-        hosts: Vec::new(),
+        hosts: vec![ip.to_string()],
         inflight: Arc::new(AtomicU32::new(0)),
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send: send.clone(),
@@ -477,7 +477,7 @@ async fn conn_end_removes_itself_from_pool() {
     }
     assert!(gone, "连接结束后应把自己从池里摘除，该 IP 才能重新拨号");
     assert!(
-        cached_h2_in(&[ip.to_string()]).is_none(),
+        cached_for_host(ip).is_none(),
         "死连接不该还留在池里被复用"
     );
     assert!(lock(conn_pool()).get(ip).is_none(), "池里不该留这条僵尸");
@@ -497,7 +497,8 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
         .expect("种子表必有 github.com 行")[0]
         .ip
         .clone();
-    let up = mk_up(&ip).await;
+    let mut up = mk_up(&ip).await;
+    up.hosts = vec!["github.com".to_string()];
     let id = up.id;
     store_h2(&ip, up);
     let log: LogFn = Arc::new(|_| {});

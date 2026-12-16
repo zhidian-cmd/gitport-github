@@ -6,16 +6,16 @@ fn install_nodes(jsons: &[&str]) {
         .iter()
         .map(|j| {
             let spec: IpSpec = serde_json::from_str(j).expect("节点应可解析");
-            super::super::build_node(spec).expect("节点应可编译")
+            crate::robot::route_store::build_node(spec).expect("节点应可编译")
         })
         .collect();
-    install(nodes, super::super::seed_db().content);
+    install(nodes, crate::robot::route_store::seed_db().content);
 }
 
 /// 种子 content 名单必须能通过键校验（防手滑写坏种子静默丢行）。
 #[test]
 fn route_table_rows_all_valid() {
-    let keys = super::super::seed_db().content;
+    let keys = crate::robot::route_store::seed_db().content;
     let rows: Vec<RouteRow> = keys.iter().filter_map(|k| RouteRow::new(k, true).ok()).collect();
     assert_eq!(rows.len(), keys.len(), "种子 content 名单有写坏的");
     assert_eq!(
@@ -199,7 +199,7 @@ fn latency_note_and_sink_semantics() {
         )
         .unwrap(),
     )
-    .unwrap()], super::super::seed_db().content);
+    .unwrap()], crate::robot::route_store::seed_db().content);
     set_latency("9.9.9.9", 800);
     set_latency("9.9.9.9", 200);
     let lat = |ip: &str| {
@@ -340,7 +340,7 @@ fn ech_flag_flows_to_targets_and_survives_save() {
         "缺 ech 键归 None"
     );
     // 回写：ech 键保留（空值节点不写键）。
-    let saved = super::super::encode_routes();
+    let saved = crate::robot::route_store::encode_routes();
     assert!(saved.contains("\"ech\": \"cloudflare-ech.com\""), "回写应带 ech 键: {saved}");
     assert!(!saved.contains("\"ech\": \"\""), "空 ech 不应写盘: {saved}");
 }

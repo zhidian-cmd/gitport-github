@@ -14,6 +14,12 @@ pub use crate::robot::hands::cursor_note;
 #[cfg(test)]
 pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+/// 装载落盘已搬进机器人，测试仍从本模块按旧名字取用，保持用例不改路径。
+#[cfg(test)]
+pub(crate) use crate::robot::route_store::{
+    build_node, encode_routes, install_seed_routes, parse_routes_tolerant, seed_db, serial_load,
+};
+
 
 /* ---------- 通道池统一入口 ---------- */
 
