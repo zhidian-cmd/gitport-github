@@ -315,8 +315,6 @@ pub async fn h2_from_dialed(
     })?
     .map_err(|e| format!("h2 握手失败: {e}"))?;
     let session = host_class(host) == HostClass::Session;
-    // 流上限用 SETTINGS 下发值，钳到 100（防 h2 回 u32::MAX 使评分失真）。
-    let max_streams = conn.max_concurrent_send_streams().max(1).min(100) as u32;
     // id 建连时定下，驱动据此精确自摘。
     let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let close = Arc::new(tokio::sync::Notify::new());
@@ -332,7 +330,6 @@ pub async fn h2_from_dialed(
     Ok(H2Upstream {
         ip: ip.to_string(),
         id,
-        max_streams,
         inflight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         close,
         send,

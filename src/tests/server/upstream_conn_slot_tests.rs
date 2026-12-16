@@ -21,7 +21,6 @@ async fn mk_up(ip: &str) -> H2Upstream {
     H2Upstream {
         ip: ip.to_string(),
         id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        max_streams: 100,
         inflight: Arc::new(AtomicU32::new(0)),
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send,
@@ -58,7 +57,6 @@ async fn live_conn(ip: &str) -> H2Upstream {
     H2Upstream {
         ip: ip.to_string(),
         id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        max_streams: 100,
         inflight: Arc::new(AtomicU32::new(0)),
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send,
@@ -121,34 +119,6 @@ async fn content_ip_keeps_single_channel() {
         assert!(g.get(ip).is_some(), "同 IP 应有一条");
     }
     let _ = lock(conn_pool()).remove(ip);
-}
-
-/// 选路看空闲：一条顶到并发上限，请求该落到另一条闲着的，哪怕它慢一点。
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn pool_prefers_idle_channel_over_full_one() {
-    let _g = crate::pool::TEST_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-
-    let full_ip = "9.9.4.1";
-    let idle_ip = "9.9.4.2";
-    let mut full = mk_up(full_ip).await;
-    full.max_streams = 4;
-    full.inflight
-        .store(4, std::sync::atomic::Ordering::Relaxed);
-    let _full_id = full.id;
-    store_h2(full_ip, full);
-    let mut idle = mk_up(idle_ip).await;
-    idle.max_streams = 4;
-    let idle_id = idle.id;
-    store_h2(idle_ip, idle);
-    let ips = vec![full_ip.to_string(), idle_ip.to_string()];
-    let up = cached_h2_in(&ips).expect("应有一条可用");
-    assert_eq!(up.id, idle_id, "满了的通道不该再接新流");
-    let _ = lock(conn_pool()).remove(full_ip);
-    let _ = lock(conn_pool()).remove(idle_ip);
-
 }
 
 /// 在途计数跟着响应体走：body 没消费完算占用，丢弃后必须归还，不能留幽灵占位。
@@ -475,7 +445,6 @@ async fn conn_end_removes_itself_from_pool() {
     let up = H2Upstream {
         ip: ip.to_string(),
         id,
-        max_streams: 100,
         inflight: Arc::new(AtomicU32::new(0)),
         close: std::sync::Arc::new(tokio::sync::Notify::new()),
         send: send.clone(),

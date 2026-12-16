@@ -180,7 +180,6 @@ async fn doh_json_query(
     let up = H2Upstream {
         ip: ip.to_string(),
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-        max_streams: 100,
         inflight: Arc::new(AtomicU32::new(0)),
         close: Arc::new(tokio::sync::Notify::new()),
         send,

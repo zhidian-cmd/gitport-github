@@ -1,4 +1,4 @@
-//! h2 通道账本：池按 IP 记账、门房挑最闲、新连接收录合并、看护任务闲置焚毁；只管存货与分配。
+//! h2 通道账本：池按 IP 记账、取通道按使用说明匹配、新连接收录合并、看护任务闲置焚毁；只管存货与分配。
 
 use crate::util::{lock, now_ms, LogFn};
 use bytes::Bytes;
@@ -13,9 +13,7 @@ pub struct H2Upstream {
     pub ip: String,
     /// 进程内唯一 ID：驱动结束时按它自摘出池。
     pub id: u64,
-    /// 服务端在 SETTINGS 里下发的并发上限（`MAX_CONCURRENT_STREAMS`）。
-    pub max_streams: u32,
-    /// 在途流数：发请求 +1、流收尾 -1；选路按占用率挑最闲的。
+    /// 在途流数：发请求 +1、流收尾 -1；闲置焚毁据此判断有无在途请求。
     pub inflight: Arc<AtomicU32>,
     /// 主动关闭信号：竞速落败腿靠它立刻断开。
     pub close: Arc<tokio::sync::Notify>,
@@ -41,30 +39,15 @@ pub(crate) fn now_secs() -> u64 {
     now_ms() / 1000
 }
 
-/// 门房：在给定 IP 集合里取活连接，按占用率挑最闲的（每 IP 恒一条）。
+/// 门房：在给定 IP 集合里取活连接，找到第一条即返回（每 IP 恒一条）。
 pub fn cached_h2_in(ips: &[String]) -> Option<H2Upstream> {
     let g = lock(conn_pool());
-    // (分数, 是否顶到并发上限, 连接)
-    let mut cands: Vec<(f64, bool, H2Upstream)> = Vec::new();
     for ip in ips {
-        let Some(c) = g.get(ip) else { continue };
-        let inflight = c.up.inflight.load(std::sync::atomic::Ordering::Relaxed);
-        let cap = c.up.max_streams.max(1);
-        let score = (inflight as f64 + 1.0) / cap as f64;
-        cands.push((score, inflight >= cap, c.up.clone()));
+        if let Some(c) = g.get(ip) {
+            return Some(c.up.clone());
+        }
     }
-    if cands.is_empty() {
-        return None;
-    }
-    // 优先未顶上限者；全满时按分数取队首（h2 会在服务端配额上排队）。
-    let any_free = cands.iter().any(|c| !c.1);
-    let pick = cands
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| !any_free || !c.1)
-        .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
-        .map_or(0, |(i, _)| i);
-    Some(cands.remove(pick).2)
+    None
 }
 
 /// 该 IP 池内现成通道（竞速全败兜底骑走）。
