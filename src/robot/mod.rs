@@ -18,16 +18,17 @@ use std::time::{Duration, Instant};
 /// 候选全被其他 host 认领：调用方稍候重查池；真拨失败不走此码。
 pub const ERR_ALL_CLAIMED: &str = "建连候选全被其他 host 认领";
 
-/// 下载域拨号行为对齐内容域（两者恒同待遇，合并为一类）。
+/// 建通道分类：内容域竞速、会话域串发，只有两类。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HostClass {
     Race,
     Session,
 }
 
-/// 类别判定：content 走路由表、下载域走硬编码清单，两者同归竞速；其余 session 单通道串发。
+/// 建通道只认内容域：内容域走竞速，其余会话域单通道串发。
+/// 总机的拦截/下载/缓存分诊与此处无关，不查那张表。
 pub(crate) fn host_class(host: &str) -> HostClass {
-    if route::is_content(host) || crate::intent::is_download_host(host) {
+    if route::is_content(host) {
         HostClass::Race
     } else {
         HostClass::Session

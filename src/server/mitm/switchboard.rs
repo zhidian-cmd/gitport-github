@@ -37,17 +37,9 @@ enum Route {
 /// 查表定去向：域名+路径查静态表得类别，再叠加请求形态（方法/请求头/下载目录）。
 /// 下载转交还要求 GET、无 Range、已配置下载目录；缓存还要求过缓存门。任一不满足落直连。
 fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str) -> Route {
-    use crate::intent::{intent_of, is_media_cdn, Intent};
+    use crate::intent::{intent_of, Intent};
     match intent_of(host, path) {
         Some(Intent::Intercept) => Route::Telemetry,
-        // 下载键里的图片 CDN 是内容域，按缓存处理，不当下载端点转交。
-        Some(Intent::Download) if is_media_cdn(host) => {
-            if cache::gate_open(req.method(), req.headers()) {
-                Route::Cache
-            } else {
-                Route::Direct
-            }
-        }
         Some(Intent::Download)
             if req.method() == Method::GET
                 && !req.headers().contains_key("range")

@@ -28,7 +28,7 @@ fn host_classes_split_race_and_session() {
     assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Race);
     assert_eq!(host_class("avatars.githubusercontent.com"), HostClass::Race);
 
-    // 下载域：下载门截走，总机回退按竞速域对待。
+    // codeload 已加进内容域名单，走竞速。
     assert_eq!(host_class("codeload.github.com"), HostClass::Race);
     assert_eq!(host_class("objects.githubusercontent.com"), HostClass::Race);
     assert_eq!(
@@ -38,7 +38,7 @@ fn host_classes_split_race_and_session() {
     assert_eq!(
         host_class("user-images.githubusercontent.com"),
         HostClass::Race,
-        "媒体 CDN 明细键压过 content 通配"
+        "图片 CDN 靠 content 通配走竞速"
     );
     assert_eq!(host_class("media.githubusercontent.com"), HostClass::Race);
     // 只去 Fastly 边缘的子域（清单见 docs/CONFIG.md）。

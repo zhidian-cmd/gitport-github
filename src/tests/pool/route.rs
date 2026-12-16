@@ -20,7 +20,17 @@ fn route_table_rows_all_valid() {
     assert_eq!(rows.len(), keys.len(), "种子 content 名单有写坏的");
     assert_eq!(
         keys,
-        ["*.githubusercontent.com", "githubassets.com", "*.pximg.net"]
+        [
+            "*.githubusercontent.com",
+            "githubassets.com",
+            "*.pximg.net",
+            "codeload.github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "user-images.githubusercontent.com",
+            "private-user-images.githubusercontent.com",
+            "media.githubusercontent.com"
+        ]
     );
 }
 
@@ -161,8 +171,8 @@ fn cursor_keys_follow_routes() {
     crate::robot::route_store::install_seed_routes();
     let keys = cursor_keys();
     assert!(
-        keys.contains(&"codeload.github.com".to_string()),
-        "下载域已并入 session，占游标键（下载门点名 h1.1 与浏览同游标）: {keys:?}"
+        !keys.contains(&"codeload.github.com".to_string()),
+        "codeload 已归入内容域，竞速选路不占游标键: {keys:?}"
     );
     assert!(
         keys.contains(&"docs.github.com".to_string()),

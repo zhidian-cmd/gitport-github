@@ -301,15 +301,14 @@ fn legacy_routes_array_still_readable() {
 }
 
 #[test]
-fn grouped_routes_format_readable_and_download_classed() {
-    // 新分组格式 {"session": [...]} 照读；download 分组落成下载域。
+fn grouped_routes_format_readable_and_content_classed() {
+    // content 名单标注内容域走竞速；未标注的会话域走串发。
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     let raw = r#"{
-  "ips": [{"ip": "9.9.9.9", "hosts": ["github.com"]}],
+  "ips": [{"ip": "9.9.9.9", "hosts": ["github.com", "codeload.github.com"]}],
   "routes": {
-    "session": ["github.com"],
-    "download": ["codeload.github.com"]
+    "content": ["codeload.github.com"]
   }
 }"#;
     std::fs::write(dir.join("routes.json"), raw).unwrap();
@@ -322,12 +321,12 @@ fn grouped_routes_format_readable_and_download_classed() {
     assert_eq!(
         crate::robot::host_class("codeload.github.com"),
         crate::robot::HostClass::Race,
-        "download 分组应落成竞速域"
+        "content 名单应落成竞速域"
     );
     assert_eq!(
         crate::robot::host_class("api.github.com"),
         crate::robot::HostClass::Session,
-        "session 分组落成会话域"
+        "未标注的落成会话域"
     );
 }
 

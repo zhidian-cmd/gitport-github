@@ -1,6 +1,6 @@
 //! 分诊表钉子：三键命中、后缀字典展开、剥查询串、通配、不中直连、键值方向。
 
-use super::{intent_of, is_download_host, is_media_suffix, Intent};
+use super::{intent_of, is_media_suffix, Intent};
 
 #[test]
 fn intercept_hits() {
@@ -25,16 +25,15 @@ fn download_hits() {
         intent_of("objects.githubusercontent.com", "/x"),
         Some(Intent::Download)
     );
-    // 下载键供建通道竞速分类。
-    assert!(is_download_host("codeload.github.com"));
-    assert!(!is_download_host("github.com"));
-    // 图片 CDN 在下载键里供竞速，但总机分诊时按缓存处理（is_media_cdn 例外）。
     assert_eq!(
-        intent_of("user-images.githubusercontent.com", "/x.png"),
+        intent_of("release-assets.githubusercontent.com", "/x"),
         Some(Intent::Download)
     );
-    assert!(super::is_media_cdn("user-images.githubusercontent.com"));
-    assert!(!super::is_media_cdn("release-assets.githubusercontent.com"));
+    // 图片 CDN 归缓存键，不是下载端点。
+    assert_eq!(
+        intent_of("user-images.githubusercontent.com", "/x.png"),
+        Some(Intent::Cache)
+    );
 }
 
 #[test]

@@ -45,20 +45,17 @@ const TABLE: &[(Intent, &[&str])] = &[
             "api.github.com/_private/browser/*",
         ],
     ),
-    // 下载键：发布资产 / 对象存储 / 压缩包 / 图片 CDN——全部走竞速拨号。
-    // 其中图片 CDN 是内容域，总机分诊时归缓存处理（见 is_media_cdn），不当下载端点转交。
+    // 下载键：真正的下载端点——压缩包 / 对象存储 / 发布资产，转交下载器。
     (
         Intent::Download,
         &[
             "codeload.github.com",
             "objects.githubusercontent.com",
             "release-assets.githubusercontent.com",
-            "user-images.githubusercontent.com",
-            "private-user-images.githubusercontent.com",
-            "media.githubusercontent.com",
         ],
     ),
     // 缓存：首页、worker 资产、图库全域、媒体/资产后缀。
+    // 图片 CDN 归这里（它们是内容域，走缓存不走下载转交）。
     (
         Intent::Cache,
         &[
@@ -68,6 +65,9 @@ const TABLE: &[(Intent, &[&str])] = &[
             "github.githubassets.com",
             "camo.githubusercontent.com",
             "avatars.githubusercontent.com",
+            "user-images.githubusercontent.com",
+            "private-user-images.githubusercontent.com",
+            "media.githubusercontent.com",
             "raw.githubusercontent.com",
             "*.{media}",
         ],
@@ -152,24 +152,6 @@ pub(crate) fn intent_of(host: &str, path: &str) -> Option<Intent> {
         }
     }
     None
-}
-
-/// 建通道分类用：该域是否在下载键里（下载域归竞速类）。
-pub(crate) fn is_download_host(host: &str) -> bool {
-    intent_of(host, "/") == Some(Intent::Download)
-}
-
-/// 图片 CDN：下载键里的内容域，总机分诊时按缓存处理、不当下载端点转交。
-const MEDIA_CDN: &[&str] = &[
-    "user-images.githubusercontent.com",
-    "private-user-images.githubusercontent.com",
-    "media.githubusercontent.com",
-];
-
-/// 该域是否为图片 CDN（下载键中的例外，走缓存而非下载转交）。
-pub(crate) fn is_media_cdn(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    MEDIA_CDN.iter().any(|c| h == *c)
 }
 
 /// 内容资格用：路径（剥掉查询串）是否以媒体后缀字典里的后缀结尾。
