@@ -481,14 +481,11 @@ pub async fn get_or_build(
     }
 }
 
-/// 失败上报：摘通道+记账；新拨游标前移+罚边冷却，骑来的旧通道只摘不罚。
-pub fn report_failure(up: &crate::pool::ledger::H2Upstream, host: &str, fresh: bool) {
+/// 失败上报：无论新拨还是复用，一律摘通道 + 作废游标(清空) + 该 IP 延迟清 0 沉底。
+/// fresh 仅保留给调用方语义，不再区分惩罚与否——复用失败同样说明该 IP 此刻不可用。
+pub fn report_failure(up: &crate::pool::ledger::H2Upstream, host: &str, _fresh: bool) {
     use crate::pool::ledger;
     ledger::drop_h2_id(&up.ip, up.id);
-    if !fresh {
-        return;
-    }
-    // 先挪游标再拉黑。
     cursor_note(host, &up.ip, false);
 }
 

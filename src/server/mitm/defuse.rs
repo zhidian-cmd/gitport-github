@@ -137,7 +137,7 @@ pub(super) async fn gh_defuse(
             };
             continue;
         }
-        pool::cursor_note(host, &ip, false); // 数据层失败：前移游标，重试跳过该 IP
+        pool::cursor_note(host, &ip, false); // 数据层失败：作废游标 + 该 IP 延迟沉底，重选跳过
         crate::pool::ledger::drop_h2(&ip);
         tried += 1;
         seen.push(ip.to_string());

@@ -348,34 +348,29 @@ pub(crate) fn serial_install(last_ip: &[(String, String)]) {
     *lock(&SERIAL) = Some(tab);
 }
 
-/// 结果回写游标：成功驻留、失败前移、零写盘；内容域不记。
+/// 结果回写游标：成功驻留；失败作废（清空游标 + 该 IP 延迟清 0 沉底），零写盘；内容域不记游标但延迟照沉。
 pub fn cursor_note(host: &str, ip: &str, ok: bool) {
     let Some(row) = route::route_for(host) else {
         return;
     };
     let key = row.key.clone();
     let track = !row.content;
-    let Some(circle) = route::dial_targets(host) else {
-        return;
-    };
-    if circle.is_empty() {
-        return;
-    }
-    let mut g = lock(&SERIAL);
-    let Some(t) = g.as_mut() else { return };
     if ok {
         if track {
-            t.insert(key, ip.to_string());
+            if let Some(t) = lock(&SERIAL).as_mut() {
+                t.insert(key, ip.to_string());
+            }
         }
         return;
     }
-    // 失败：前移到下一候选（整圈后复测）；内容域不挪游标。
+    // 失败：会话域游标直接清空（作废重选，不填下一个）；随后该 IP 延迟清 0 沉底。
+    // 先放 SERIAL 锁再取 TABLE 锁：别处是 TABLE→SERIAL（serial_install），这里避免锁序反转。
     if track {
-        if let Some(pos) = circle.iter().position(|p| p.ip == ip) {
-            let next = &circle[(pos + 1) % circle.len()];
-            t.insert(key, next.ip.clone());
+        if let Some(t) = lock(&SERIAL).as_mut() {
+            t.insert(key, String::new());
         }
     }
+    route::set_latency(ip, 0);
 }
 
 /// 读游标（机器人起步用）。
@@ -393,14 +388,6 @@ pub(crate) fn cursor_commit(route_key: &str, ip: &str) -> Vec<(String, String)> 
     let Some(t) = g.as_mut() else { return Vec::new() };
     t.insert(route_key.to_string(), ip.to_string());
     t.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-}
-
-/// 失败前移游标到指定下一候选（物理顺序不动、零写盘）。
-pub(crate) fn cursor_advance(route_key: &str, next_ip: &str) {
-    let mut g = lock(&SERIAL);
-    if let Some(t) = g.as_mut() {
-        t.insert(route_key.to_string(), next_ip.to_string());
-    }
 }
 
 /// 测试专用：读游标驻留（内存态、零写盘）。

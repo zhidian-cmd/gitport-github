@@ -59,21 +59,14 @@ pub(crate) fn host_class(host: &str) -> HostClass {
 
 /* ---------- 串发制度（圈式：游标起步逐个试） ---------- */
 
-/// 尝试顺序：游标 IP 优先，其余按延迟升序、未测垫底保持表序；内容域竞速不看。
-fn dial_order(circle: &[route::NodeIp], start_ip: Option<&str>) -> Vec<usize> {
+/// 尝试顺序：纯按实测延迟升序，未测(0)垫底保持表序。
+/// 游标不在这里插队——有游标走 serial_dial_skip 的第一段单独拨，候选表只在无游标时才加载。
+fn dial_order(circle: &[route::NodeIp]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..circle.len()).collect();
     order.sort_by_key(|&i| {
         let l = circle[i].latency;
         (if l == 0 { u64::MAX } else { l }, i)
     });
-    if let Some(ip) = start_ip {
-        if let Some(pos) = circle.iter().position(|p| p.ip == ip) {
-            if let Some(at) = order.iter().position(|&j| j == pos) {
-                order.remove(at);
-                order.insert(0, pos);
-            }
-        }
-    }
     order
 }
 
@@ -121,12 +114,13 @@ fn brief_err(msg: &str) -> String {
     }
 }
 
-/// 圈式串发：游标起步逐个试，成功驻留/失败前移；候选试完全败才报错。
+/// 两段式建通道：有游标只拨游标那一个 IP（不加载候选表）；失败作废游标后，
+/// 才加载候选按延迟从低到高串发。成功驻留游标，候选全试完仍败才报错。
 pub async fn serial_dial_skip(
     req: DialSkip<'_>,
     log: Option<&LogFn>,
 ) -> Result<(Dialed, String), String> {
-    use hands::{claim_dial, cursor_advance, cursor_commit, cursor_for, dial_one,
+    use hands::{claim_dial, cursor_commit, cursor_for, cursor_note, dial_one,
         dial_one_ech, dial_one_h1, release_dial};
     let DialSkip {
         host,
@@ -139,16 +133,53 @@ pub async fn serial_dial_skip(
     let key = row.key.clone();
     // 与 cursor_note 同闸：内容域不记游标，退回串发也不写孤儿游标。
     let track = !row.content;
+
+    // —— 第一段：会话域有游标 → 只拨游标那一个 IP，根本不解析候选表 ——
+    // 游标只存 IP，不带该 IP 的 ech 配置：游标腿走普通拨号，失败作废后第二段会带完整信息重试。
+    if track && proto != DialProto::H1 {
+        if let Some(cursor_ip) = cursor_for(&key) {
+            let claim = tls_handshake && proto == DialProto::H2;
+            if !claim || claim_dial(&cursor_ip) {
+                let t0 = Instant::now();
+                let result = match (proto, tls_handshake) {
+                    (DialProto::H1, true) => dial_one_h1(&cursor_ip).await,
+                    _ => dial_one(&cursor_ip, tls_handshake).await,
+                };
+                if claim {
+                    release_dial(&cursor_ip);
+                }
+                match result {
+                    Ok(conn) => {
+                        return Ok((conn, cursor_ip)); // 成功：保留游标，直接交付
+                    }
+                    Err(e) => {
+                        if let Some(log) = log {
+                            if serial_try_allowed(host) {
+                                log(&format!(
+                                    "[串发] {host} 游标 {cursor_ip} 失败({}) {}ms, 作废转候选串发",
+                                    brief_err(&e.to_string()),
+                                    t0.elapsed().as_millis()
+                                ));
+                            }
+                        }
+                        // 游标失败 = 作废游标 + 该 IP 延迟清 0 沉底；随后转入第二段重选。
+                        cursor_note(host, &cursor_ip, false);
+                    }
+                }
+            }
+        }
+    }
+
+    // —— 第二段：无游标(含刚作废) → 加载候选表，按延迟从低到高串发 ——
     let circle = route::dial_targets(host).unwrap_or_default();
     if circle.is_empty() {
         return Err(format!("路由 [{key}] 没有可用候选 IP({host})"));
     }
-    let start_ip = cursor_for(&key);
-    let order = dial_order(&circle, start_ip.as_deref());
+    let order = dial_order(&circle);
 
     let mut last_err: Option<String> = None;
     let mut tried = 0usize;
-    for (oi, &ci) in order.iter().enumerate() {
+    for &ci in order.iter() {
         let p = &circle[ci];
         // H1 腿不吃 ech 候选（dial_one_ech 的 ALPN 写死 h2 优先）。
         if proto == DialProto::H1 && p.ech.is_some() {
@@ -194,11 +225,9 @@ pub async fn serial_dial_skip(
             }
             Err(e) => {
                 last_err = Some(e.to_string());
-                // 失败前移；物理顺序不动、零写盘。
+                // 候选失败同样作废：清空游标 + 该 IP 延迟清 0 沉底（本轮顺序已定，下轮生效）。
                 if track {
-                    let n = order.len();
-                    let next = &circle[order[(oi + 1) % n]];
-                    cursor_advance(&key, &next.ip);
+                    cursor_note(host, &p.ip, false);
                 }
                 continue;
             }

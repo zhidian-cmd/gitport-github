@@ -361,7 +361,7 @@ fn cursor_park_is_memory_only_and_freezes_order() {
 }
 
 #[test]
-fn cursor_advance_on_failure_then_park_on_success() {
+fn cursor_cleared_on_failure_then_park_on_success() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tmpdir();
     crate::settings::save_worker_mirrors(Vec::new());
@@ -373,13 +373,29 @@ fn cursor_advance_on_failure_then_park_on_success() {
     let head = base[0].clone();
     let next = base[1].clone();
 
-    // 失败:记号前移到圈中下一候选
+    // 先驻留 head、并给它一条非零延迟，才能看出失败时是否被清 0。
+    cursor_note("github.com", &head, true);
+    route::set_latency(&head, 500);
+    assert_eq!(
+        crate::robot::hands::cursor_of(&key).as_deref(),
+        Some(head.as_str()),
+        "前提: 游标驻留 head"
+    );
+
+    // 失败:游标清空(空串)+该 IP 延迟清 0 沉底，而不是填下一个候选。
     cursor_note("github.com", &head, false);
     assert_eq!(
         crate::robot::hands::cursor_of(&key).as_deref(),
-        Some(next.as_str()),
-        "失败后记号应前移到下一候选"
+        Some(""),
+        "失败后游标应清空(空串), 下次按延迟重选"
     );
+    let latency = route::dial_targets("github.com")
+        .unwrap()
+        .into_iter()
+        .find(|n| n.ip == head)
+        .unwrap()
+        .latency;
+    assert_eq!(latency, 0, "失败 IP 延迟应清 0 沉底");
 
     // 成功:记号驻留;表序全程未变
     cursor_note("github.com", &next, true);

@@ -537,10 +537,10 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
     let _ = lock(conn_pool()).remove(&ip);
 }
 
-/// 失败记账：report_failure 必须先挪游标再拉黑。
+/// 失败记账：report_failure 一律清空游标 + 该 IP 延迟沉底（复用/新拨同等待遇）。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn report_failure_moves_cursor_to_next_candidate() {
+async fn report_failure_clears_cursor_and_sinks_ip() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -553,18 +553,28 @@ async fn report_failure_moves_cursor_to_next_candidate() {
     let targets = crate::pool::route::dial_targets("github.com").expect("种子表必有 github.com");
     assert!(targets.len() >= 2, "前提：github.com 至少两个候选");
     let head = targets[0].ip.clone();
-    let next = targets[1].ip.clone();
     let key = crate::pool::route::route_for("github.com")
         .expect("路由行存在")
         .key
         .clone();
+    // 前提：先驻留 head 且给它非零延迟，才能验证失败后是被清空而非填下一个。
+    crate::pool::cursor_note("github.com", &head, true);
+    crate::pool::route::set_latency(&head, 500);
     let up = mk_up(&head).await;
-    crate::pool::report_failure(&up, "github.com", true);
+    // fresh=false（复用失败）也必须作废——这是本次改动的核心。
+    crate::pool::report_failure(&up, "github.com", false);
     assert_eq!(
         crate::robot::hands::cursor_of(&key).as_deref(),
-        Some(next.as_str()),
-        "失败后游标应挪到下一候选（顺序反了会停在原候选）"
+        Some(""),
+        "失败后游标应清空（空串），下次按延迟重选"
     );
+    let latency = crate::pool::route::dial_targets("github.com")
+        .unwrap()
+        .into_iter()
+        .find(|n| n.ip == head)
+        .unwrap()
+        .latency;
+    assert_eq!(latency, 0, "失败 IP 延迟应清 0 沉底");
     let _ = lock(conn_pool()).remove(&head);
 }
 

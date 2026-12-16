@@ -61,9 +61,9 @@ fn host_classes_split_race_and_session() {
     assert_eq!(host_class("raw.githubusercontent.com"), HostClass::Race);
 }
 
-/// 拨号顺序：游标 IP 优先；其余按实测延迟升序；未测的垫底并保持表序。
+/// 拨号顺序：纯按实测延迟升序；未测(0)的垫底并保持表序；游标不在此插队。
 #[test]
-fn dial_order_cursor_first_then_latency_asc() {
+fn dial_order_is_pure_latency_asc() {
     let _guard = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -78,7 +78,5 @@ fn dial_order_cursor_first_then_latency_asc() {
         mk("3.3.3.3", 200),
         mk("4.4.4.4", 100),
     ];
-    assert_eq!(dial_order(&circle, Some("1.1.1.1")), vec![0, 3, 2, 1]);
-    assert_eq!(dial_order(&circle, None), vec![3, 2, 1, 0]);
-    assert_eq!(dial_order(&circle, Some("3.3.3.3")), vec![2, 3, 1, 0]);
+    assert_eq!(dial_order(&circle), vec![3, 2, 1, 0]);
 }
