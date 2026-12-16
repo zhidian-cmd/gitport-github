@@ -48,18 +48,10 @@ fn dial_order(circle: &[route::NodeIp]) -> Vec<usize> {
     order
 }
 
-/// 拨号协议：H2 进池复用（默认）；H1 一连接一请求，用完即弃不进池。
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum DialProto {
-    H2,
-    H1,
-}
-
-/// 串发请求描述：拨哪个 host、怎么拨、什么协议。
+/// 串发请求描述：拨哪个 host、怎么拨。
 pub struct DialSkip<'a> {
     pub host: &'a str,
     pub tls_handshake: bool,
-    pub proto: DialProto,
 }
 
 /// 串发日志限速：每 host 每 60s 最多 12 行。
@@ -100,11 +92,10 @@ pub async fn serial_dial_skip(
 ) -> Result<(Dialed, String), String> {
     use crate::pool::note_failure;
     use hands::{claim_dial, cursor_commit, cursor_for, dial_one,
-        dial_one_ech, dial_one_h1, release_dial};
+        dial_one_ech, release_dial};
     let DialSkip {
         host,
         tls_handshake,
-        proto,
     } = req;
     let Some(row) = route::route_for(host) else {
         return Err(format!("域名不在路由表({host})"));
@@ -115,15 +106,12 @@ pub async fn serial_dial_skip(
 
     // —— 第一段：会话域有游标 → 只拨游标那一个 IP，根本不解析候选表 ——
     // 游标只存 IP，不带该 IP 的 ech 配置：游标腿走普通拨号，失败作废后第二段会带完整信息重试。
-    if track && proto != DialProto::H1 {
+    if track {
         if let Some(cursor_ip) = cursor_for(&key) {
-            let claim = tls_handshake && proto == DialProto::H2;
+            let claim = tls_handshake;
             if !claim || claim_dial(&cursor_ip) {
                 let t0 = Instant::now();
-                let result = match (proto, tls_handshake) {
-                    (DialProto::H1, true) => dial_one_h1(&cursor_ip).await,
-                    _ => dial_one(&cursor_ip, tls_handshake).await,
-                };
+                let result = dial_one(&cursor_ip, tls_handshake).await;
                 if claim {
                     release_dial(&cursor_ip);
                 }
@@ -160,21 +148,16 @@ pub async fn serial_dial_skip(
     let mut tried = 0usize;
     for &ci in order.iter() {
         let p = &circle[ci];
-        // H1 腿不吃 ech 候选（dial_one_ech 的 ALPN 写死 h2 优先）。
-        if proto == DialProto::H1 && p.ech.is_some() {
-            continue;
-        }
-        // 认领只服务 h2 池去重；h1 不进池也不读认领表，TCP 隧道腿同理。
-        let claim = tls_handshake && proto == DialProto::H2;
+        // 认领只服务 h2 池去重；TCP 隧道腿不进池也不读认领表。
+        let claim = tls_handshake;
         if claim && !claim_dial(&p.ip) {
             continue;
         }
         tried += 1;
         let t0 = Instant::now();
         // ech 行走双信封拨号（真名锁内层）；仅 TLS 腿触发。
-        let result = match (proto, tls_handshake, &p.ech) {
-            (DialProto::H1, true, _) => dial_one_h1(&p.ip).await,
-            (DialProto::H2, true, Some(ech_name)) => dial_one_ech(&p.ip, host, ech_name).await,
+        let result = match (tls_handshake, &p.ech) {
+            (true, Some(ech_name)) => dial_one_ech(&p.ip, host, ech_name).await,
             _ => dial_one(&p.ip, tls_handshake).await,
         };
         if claim {
@@ -327,7 +310,6 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, Strin
         DialSkip {
             host,
             tls_handshake: true,
-            proto: DialProto::H2,
         },
         Some(log),
     )

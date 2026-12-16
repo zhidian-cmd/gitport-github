@@ -152,7 +152,7 @@ impl Registry {
     }
 }
 
-/// 新建流记录（无子任务）：连接不随流存，pump_span 把 host 交给池子 channel_for 现取。
+/// 新建流记录（无子任务）：连接不随流存，pump_span 把 host 交给 probe::open_source 现取。
 pub(crate) fn spawn_chan(reg: &mut Registry, src: usize) -> u32 {
     let (label, dial_host, url) = {
         let s = &reg.sources[src];

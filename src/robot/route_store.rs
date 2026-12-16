@@ -13,14 +13,125 @@ use crate::robot::route;
 /// 路由表文件名：ips 节点实测数据，手改入口。
 const ROUTES_FILE: &str = "routes.json";
 
-const SEEDS_JSON: &str = include_str!("seeds.json");
+/// 本次启动是否由远程种子重建（磁盘表读不到/坏损且拉取成功）。
+/// serial_load 发生在 tokio runtime 之前，用标志传给启动后触发 IP 测速。
+pub static REMOTE_SEED_REBUILT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// 种子用途：全新安装引导、routes.json 坏损时整表重建。
-pub(crate) fn seed_db() -> TopoDoc {
-    let Some((doc, _)) = parse_routes_tolerant(SEEDS_JSON, None) else {
+/// 远程种子源：磁盘 routes.json 读不到/坏损时才拉，平时零联网。
+#[cfg(not(test))]
+const SEED_URL: &str = "https://save.187920.xyz/json/routes.json";
+
+/// 同步拉取远程种子（WinINET 直连；发生在 tokio runtime 建立之前，不能 async）。
+/// 返回原始 JSON 文本；失败一律 None，由调用方决定降级。
+#[cfg(not(test))]
+fn fetch_remote_seed(log: Option<&LogFn>) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Networking::WinInet::{
+        InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile, InternetSetOptionW,
+        INTERNET_FLAG_NO_CACHE_WRITE, INTERNET_FLAG_RELOAD, INTERNET_OPTION_CONNECT_TIMEOUT,
+        INTERNET_OPTION_RECEIVE_TIMEOUT, INTERNET_OPEN_TYPE_DIRECT,
+    };
+
+    let url: Vec<u16> = SEED_URL.encode_utf16().chain(std::iter::once(0)).collect();
+    let agent: Vec<u16> = "gitport-seed\0".encode_utf16().collect();
+    unsafe {
+        // DIRECT：不读系统 PAC（上一轮可能把 PAC 指向本代理），避免自循环。
+        let root = InternetOpenW(
+            PCWSTR(agent.as_ptr()),
+            INTERNET_OPEN_TYPE_DIRECT.0,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if root.is_null() {
+            return None;
+        }
+        let timeout = 8000u32;
+        let _ = InternetSetOptionW(
+            Some(root as *const _),
+            INTERNET_OPTION_CONNECT_TIMEOUT,
+            Some(&timeout as *const _ as *const std::ffi::c_void),
+            4,
+        );
+        let _ = InternetSetOptionW(
+            Some(root as *const _),
+            INTERNET_OPTION_RECEIVE_TIMEOUT,
+            Some(&timeout as *const _ as *const std::ffi::c_void),
+            4,
+        );
+        let handle = InternetOpenUrlW(
+            root,
+            PCWSTR(url.as_ptr()),
+            None,
+            INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE,
+            None,
+        );
+        if handle.is_null() {
+            let _ = InternetCloseHandle(root);
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut got = 0u32;
+        loop {
+            if InternetReadFile(
+                handle,
+                buf.as_mut_ptr() as *mut _,
+                buf.len() as u32,
+                &mut got,
+            )
+            .is_err()
+            {
+                break;
+            }
+            if got == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..got as usize]);
+            if out.len() > 2 * 1024 * 1024 {
+                break; // 异常超大响应止步，不当种子
+            }
+        }
+        let _ = InternetCloseHandle(handle);
+        let _ = InternetCloseHandle(root);
+        match String::from_utf8(out) {
+            Ok(s) if !s.trim().is_empty() => Some(s),
+            _ => {
+                if let Some(l) = log {
+                    l("[串发] 远程种子响应为空或非 UTF-8");
+                }
+                None
+            }
+        }
+    }
+}
+
+/// 种子来源：生产拉远程，测试读离线夹具（不联网、可重复）。
+#[cfg(not(test))]
+fn rebuild_seed(log: Option<&LogFn>) -> TopoDoc {
+    let Some(raw) = fetch_remote_seed(log) else {
         return TopoDoc::default();
     };
-    doc
+    parse_routes_tolerant(&raw, log)
+        .map(|(d, _)| d)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+const TEST_SEED: &str = include_str!("../tests/fixtures/routes_seed.json");
+
+#[cfg(test)]
+fn rebuild_seed(_log: Option<&LogFn>) -> TopoDoc {
+    parse_routes_tolerant(TEST_SEED, None)
+        .map(|(d, _)| d)
+        .unwrap_or_default()
+}
+
+/// 测试专用：用离线夹具种子装基线表。
+#[cfg(test)]
+pub(crate) fn seed_db() -> TopoDoc {
+    rebuild_seed(None)
 }
 
 static SERIAL_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -273,6 +384,8 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
 
     // memo 与表健康无关：先取出（无论表坏不坏，解析出的记忆照单全收）。
     let parsed_memo = parsed.as_ref().map(|(d, _)| d.memo.clone()).unwrap_or_default();
+    // 远程种子拉取失败时只装空表，不写盘——绝不把磁盘上未损坏的旧表抹成空表。
+    let mut seed_failed = false;
     let mut doc = if healthy {
         parsed.expect("healthy 已确认有解析结果").0
     } else {
@@ -284,18 +397,29 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
             (Some(_), Some(_)) => "无 ips 节点",
         };
         if let Some(l) = log.as_ref() {
-            l(&format!("[串发] routes.json {why}, 按内置种子重建并写盘"));
+            l(&format!("[串发] routes.json {why}, 拉远程种子重建并写盘"));
         }
         if raw.is_some() && std::fs::copy(&path, path.with_extension("json.bak")).is_ok() {
             if let Some(l) = log.as_ref() {
                 l("[串发] 原文件已备份为 routes.json.bak");
             }
         }
-        let seeds = seed_db();
-        TopoDoc {
-            ips: seeds.ips,
-            content: seeds.content,
-            memo: Vec::new(),
+        let seeds = rebuild_seed(log.as_ref());
+        if seeds.ips.is_empty() {
+            // 拉不到远程种子：保留空表不写盘，别把磁盘上的旧表抹成空的。
+            seed_failed = true;
+            if let Some(l) = log.as_ref() {
+                l("[串发] 远程种子拉取失败, 本次以空表启动, 磁盘文件不动");
+            }
+            TopoDoc::default()
+        } else {
+            // 远程种子重建成功：标记本次启动需要跑一次 IP 测速（runtime 起来后触发）。
+            REMOTE_SEED_REBUILT.store(true, std::sync::atomic::Ordering::SeqCst);
+            TopoDoc {
+                ips: seeds.ips,
+                content: seeds.content,
+                memo: Vec::new(),
+            }
         }
     };
     doc.memo = parsed_memo;
@@ -322,7 +446,7 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
             }
         }
     }
-    let need_write = !healthy || dropped > 0;
+    let need_write = (!healthy || dropped > 0) && !seed_failed;
     route::install(nodes, doc.content);
     crate::robot::hands::serial_install(&last_ip);
     {

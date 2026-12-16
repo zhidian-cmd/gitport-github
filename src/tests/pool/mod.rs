@@ -460,7 +460,6 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         crate::robot::DialSkip {
             host: "github.com",
             tls_handshake: false,
-            proto: crate::robot::DialProto::H2,
         },
         None,
     )
@@ -479,7 +478,6 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         crate::robot::DialSkip {
             host: "github.com",
             tls_handshake: false,
-            proto: crate::robot::DialProto::H2,
         },
         None,
     )
@@ -487,76 +485,6 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
     .expect("驻留后应直接命中");
     drop(conn);
     assert_eq!(ip, "127.0.0.2");
-    crate::robot::hands::set_dial_port(0); // 复位，别影响别的测试
-}
-
-/// h1 串发拨号不进池：H1 腿走完整串发路径（死端口必败），池条目数必须纹丝不动。
-#[tokio::test]
-async fn h1_dial_never_touches_pool() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    crate::robot::hands::set_dial_port(9); // discard 端口，本机连接必拒
-    let dir = tmpdir();
-    std::fs::write(
-        dir.join("routes.json"),
-        r#"{
-  "ips": [{"ip": "127.0.0.1", "hosts": ["github.com"]}],
-  "routes": [{"key": "github.com", "kind": "session"}]
-}"#,
-    )
-    .unwrap();
-    serial_load(&dir, Vec::new(), None);
-
-    let pool_count = || {
-        crate::pool::ledger::conn_pool()
-            .lock()
-            .unwrap()
-            .len()
-    };
-    let before = pool_count();
-    let r = crate::robot::serial_dial_skip(
-        crate::robot::DialSkip {
-            host: "github.com",
-            tls_handshake: true,
-            proto: crate::robot::DialProto::H1,
-        },
-        None,
-    )
-    .await;
-    assert!(r.is_err(), "死端口必败");
-    assert_eq!(pool_count(), before, "h1 拨号不许在池里留痕");
-    crate::robot::hands::set_dial_port(0); // 复位，别影响别的测试
-}
-
-/// h1 不读认领表：IP 被认领也照常真拨（哨兵 ERR_ALL_CLAIMED 只服务 h2 池去重）。
-#[tokio::test]
-async fn h1_dial_ignores_dial_claims() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    crate::robot::hands::set_dial_port(9); // discard 端口，本机连接必拒
-    let dir = tmpdir();
-    std::fs::write(
-        dir.join("routes.json"),
-        r#"{
-  "ips": [{"ip": "127.0.0.1", "hosts": ["github.com"]}],
-  "routes": [{"key": "github.com", "kind": "session"}]
-}"#,
-    )
-    .unwrap();
-    serial_load(&dir, Vec::new(), None);
-
-    assert!(crate::robot::hands::claim_dial("127.0.0.1"), "先占住唯一候选");
-    let r = crate::robot::serial_dial_skip(
-        crate::robot::DialSkip {
-            host: "github.com",
-            tls_handshake: true,
-            proto: crate::robot::DialProto::H1,
-        },
-        None,
-    )
-    .await;
-    crate::robot::hands::release_dial("127.0.0.1"); // 清理，别漏给别的测试
-    let e = r.err().expect("死端口必败");
-    assert!(!e.contains("认领"), "h1 不读认领表，不许拿到哨兵: {e}");
-    assert!(e.contains("全灭"), "应是真拨号错误: {e}");
     crate::robot::hands::set_dial_port(0); // 复位，别影响别的测试
 }
 

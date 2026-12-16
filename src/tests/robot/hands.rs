@@ -45,11 +45,6 @@ pub(crate) fn official_material() -> Option<(String, String)> {
 }
 
 fn acceptor_for(chain_pem: &str, key_pem: &str) -> SslAcceptor {
-    acceptor_selecting(chain_pem, key_pem, b"h2")
-}
-
-/// 同上，但服务端 ALPN 选择可指定（h1 专路契约测试用）。
-fn acceptor_selecting(chain_pem: &str, key_pem: &str, alpn: &'static [u8]) -> SslAcceptor {
     let dir = std::env::temp_dir();
     let chain_path = dir.join(format!(
         "gitport_test_chain_{}_{}.pem",
@@ -61,7 +56,7 @@ fn acceptor_selecting(chain_pem: &str, key_pem: &str, alpn: &'static [u8]) -> Ss
     b.set_certificate_chain_file(&chain_path).unwrap();
     b.set_private_key(&PKey::private_key_from_pem(key_pem.as_bytes()).unwrap())
         .unwrap();
-    b.set_alpn_select_callback(move |_, _| Ok(alpn));
+    b.set_alpn_select_callback(|_, _| Ok(b"h2"));
     b.build()
 }
 
@@ -206,56 +201,5 @@ async fn session_resumed_on_second_dial() {
         "第二次拨号注入 ticket 后应走 PSK 恢复"
     );
     assert_eq!(server.await.unwrap(), [false, true], "服务端视角同判定");
-}
-
-/// h1 专路契约：ALPN 只报 http/1.1，服务端选 h2 或无视 ALPN 都必须被拒。
-#[tokio::test]
-async fn dial_one_h1_alpn_contract() {
-    let Some((chain_pem, key_pem)) = official_material() else {
-        eprintln!("跳过: 未找到 boring 测试证书目录(编译过 boring 后重试, 或设 BORING_TEST_DIR)");
-        return;
-    };
-    for (server_alpn, expect_ok) in [(&b"http/1.1"[..], true), (&b"h2"[..], false)] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let acceptor = acceptor_selecting(&chain_pem, &key_pem, server_alpn);
-        let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            match tokio_boring::accept(&acceptor, tcp).await {
-                Ok(s) => s.ssl().selected_alpn_protocol().map(|p| p.to_vec()),
-                Err(_) => None,
-            }
-        });
-        set_dial_port(port);
-        let client = dial_one_h1("127.0.0.1").await;
-        if expect_ok {
-            match client.expect("h1 服务端应拨通") {
-                Dialed::Tls(t) => assert_eq!(
-                    t.ssl().selected_alpn_protocol(),
-                    Some(&b"http/1.1"[..]),
-                    "客户端协商结果必须是 http/1.1"
-                ),
-                Dialed::Plain(_) => panic!("h1 拨号必须 TLS"),
-            }
-        } else {
-            let e = client.err().expect("服务端选 h2 必须拒接");
-            let msg = e.to_string();
-            assert!(
-                msg.contains("ALPN") || e.kind() == std::io::ErrorKind::Unsupported,
-                "必须因协议不符被拒(握手层 ALPN 校验或我方核对): {e}"
-            );
-        }
-        if expect_ok {
-            let seen = server.await.unwrap();
-            assert_eq!(
-                seen.as_deref(),
-                Some(&b"http/1.1"[..]),
-                "服务端视角应选出 http/1.1"
-            );
-        } else {
-            let _ = server.await;
-        }
-    }
-    set_dial_port(0); // 复位，别影响别的测试
 }
 

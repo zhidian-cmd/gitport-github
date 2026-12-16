@@ -291,7 +291,7 @@ pub(super) async fn get_direct(
             }
             Err(e) => {
                 // 通道失败：统一三清（摘通道 + 清游标 + 延迟沉底），复用/新拨一致。
-                pool::report_failure(&up, host, fresh).await;
+                pool::note_failure(host, &up.ip, Some(up.id)).await;
                 if fresh {
                     (log)(&format!(
                         "[MITM] {host} 新连接 {} 失败({e}), 换一条重试",

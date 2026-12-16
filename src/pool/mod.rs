@@ -130,24 +130,6 @@ pub async fn note_failure(host: &str, ip: &str, id: Option<u64>) {
     );
 }
 
-/// 请求层失败上报：统一走三清（摘通道 + 清游标 + 延迟沉底）。fresh 仅保留调用签名。
-pub async fn report_failure(up: &crate::pool::ledger::H2Upstream, host: &str, _fresh: bool) {
-    note_failure(host, &up.ip, Some(up.id)).await;
-}
-
-/// 通道获取总入口：路由表内走表内建连（竞速/串发），表外（镜像站）走 by-name。
-/// 返回 (通道, 是否本次新建)——fresh 仅用于失败归因。
-pub async fn channel_for(
-    host: &str,
-    log: &LogFn,
-) -> Result<(crate::pool::ledger::H2Upstream, bool), String> {
-    if route::dial_targets(host).is_some() {
-        get_or_build(host, log).await
-    } else {
-        get_or_build_by_name(host, log).await.map(|u| (u, true))
-    }
-}
-
 /// 表外域名（镜像站）通道统一入口：memo 记忆直取 → 建造锁去重 → robot by-name 建。
 pub async fn get_or_build_by_name(
     host: &str,

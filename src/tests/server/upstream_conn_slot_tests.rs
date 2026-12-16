@@ -490,10 +490,36 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
     let _ = lock(conn_pool()).remove(&id);
 }
 
-/// 失败记账：report_failure 一律清空游标 + 该 IP 延迟沉底（复用/新拨同等待遇）。
+/// 带括号排除的使用说明必须能按裸键取出（否则每条请求都重拨、池形同虚设）。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
-async fn report_failure_clears_cursor_and_sinks_ip() {
+async fn cached_for_host_matches_bracketed_host_rule() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // 清场：只留本次这条，避免前序用例残留通道干扰断言。
+    lock(conn_pool()).clear();
+    crate::robot::route_store::install_seed_routes();
+    let raw = crate::robot::route_store::seed_db()
+        .content
+        .into_iter()
+        .find(|k| k.contains('('))
+        .expect("种子 content 应有带括号排除的通配规则");
+    let mut up = mk_up("8.8.4.4").await;
+    up.hosts = vec![raw];
+    let id = up.id;
+    store_h2(up);
+
+    let got = cached_for_host("avatars.githubusercontent.com")
+        .expect("带括号说明应按剥括号后的裸键命中");
+    assert_eq!(got.id, id, "应取到池里那条带括号说明的通道");
+    let _ = lock(conn_pool()).remove(&id);
+}
+
+/// 失败记账：note_failure 一律清空游标 + 该 IP 延迟沉底（复用/新拨同等待遇）。
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn note_failure_clears_cursor_and_sinks_ip() {
     let _g = crate::pool::TEST_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -514,8 +540,8 @@ async fn report_failure_clears_cursor_and_sinks_ip() {
     crate::pool::cursor_note("github.com", &head, true);
     crate::robot::route::set_latency(&head, 500);
     let up = mk_up(&head).await;
-    // fresh=false（复用失败）也必须作废——这是本次改动的核心。
-    crate::pool::report_failure(&up, "github.com", false).await;
+    // 复用腿的失败也必须作废——这是本次改动的核心。
+    crate::pool::note_failure("github.com", &up.ip, Some(up.id)).await;
     assert_eq!(
         crate::robot::hands::cursor_of(&key).as_deref(),
         Some(""),

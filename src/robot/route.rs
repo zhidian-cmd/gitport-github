@@ -61,7 +61,7 @@ pub struct NodeIp {
 /// 把 `domain(ex,other)` 拆成 (裸键, 排除项)。无括号 = 排除为空。
 /// 裸键保留 `*.` 前缀（做行键/索引键用）；排除项是相对裸键的子域标签，如 viewscreen。
 /// 排除项支持前导 `*`（后缀匹配），如 `*-asset` 命中 `foo-asset`。
-fn split_rule(raw: &str) -> (String, Vec<String>) {
+pub(crate) fn split_rule(raw: &str) -> (String, Vec<String>) {
     let raw = raw.trim().trim_end_matches('.');
     let (base, inside) = match raw.find('(') {
         Some(i) => (&raw[..i], Some(&raw[i + 1..])),

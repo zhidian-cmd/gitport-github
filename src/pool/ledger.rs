@@ -50,7 +50,9 @@ pub fn cached_for_host(host: &str) -> Option<H2Upstream> {
         .unwrap_or_else(|| host.to_string());
     let g = lock(conn_pool());
     for c in g.values() {
-        if c.up.hosts.iter().any(|h| h == &key) {
+        // 使用说明存的是节点声明原文（可能带括号排除），先剥成裸键再比；
+        // 无括号的原样比较保留，兼容表外 host。
+        if c.up.hosts.iter().any(|h| crate::robot::route::split_rule(h).0 == key || h == &key) {
             return Some(c.up.clone());
         }
     }

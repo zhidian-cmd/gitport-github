@@ -38,7 +38,7 @@ flowchart LR
         LEDGER[pool/ledger.rs]
         POOL[pool/mod.rs]
         ROBOT[robot/ 拨号·解析·测速]
-        SEEDS[pool/seeds.json]
+        SEEDS[远程种子 routes.json]
     end
     subgraph 其他
         CA[certgen.rs]
@@ -156,7 +156,7 @@ graph LR
 - 边 = 节点 `hosts` 列表里出现该键。**没有边就不能服务**，这是数据约束，不是运行时判断。
 - routes.json 只记 `ips`（节点实测数据：IP、hosts、实测延迟、ECH 钥匙铺域名）+ `content` 名单 + `memo`（表外域名运行记忆）；路由行由节点 hosts 并集自动派生，session 不再手记。
 - content 名单内 + 6 个硬编码下载域 = **竞速**（全部候选一 IP 一腿并发、首胜即收、硬窗 8s）；其余 = **串发**（游标起步逐个试，成功驻留 settings.last_ip、失败前移，试完全灭才报错）。
-- 内置 `seeds.json`（88 IP / 39 键）只做全新安装引导与坏表整表重建，不会新建域名行。
+- 无内置种子：磁盘 `routes.json` 读不到/坏损时，同步拉取远程种子 `https://save.187920.xyz/json/routes.json` 重建并写盘（88 IP / 39 键现值由该源维护）；拉取失败则以空表启动且不写盘，绝不抹掉磁盘旧表。远程源只做整表重建，不会新建域名行。
 
 ## 5. 通道池与拨号
 
@@ -339,7 +339,7 @@ gitport-github/
    │   ├─ route.rs         二部图装载与键匹配、PAC 名单、拨号候选展开、延迟直写
    │   ├─ ledger.rs        h2 通道账本：池按 IP 记账、门房挑最闲、闲置焚毁驱动
    │   ├─ mod.rs           取通道入口 get_or_build/channel_for、建造锁、失败上报、memo 簿记
-   │   └─ seeds.json       内嵌最小路由表（只做首启引导与补边）
+   │   └─ route_store.rs   routes.json 装载/落盘；坏表时同步拉远程种子重建
    ├─ robot/
    │   ├─ mod.rs           拨号机器人：竞速（8s 硬窗）/圈式串发（游标）、h2 通道诞生、by-name（memo+DoH）
    │   ├─ hands.rs         握手执行器：无 SNI/真 SNI/ECH 双信封/h1、拨号闸、会话恢复缓存

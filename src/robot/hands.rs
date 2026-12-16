@@ -124,7 +124,7 @@ pub(crate) fn client_ssl() -> std::io::Result<Ssl> {
     Ssl::new(default_ssl_context()?).map_err(|e| std::io::Error::other(format!("Ssl 初始化失败: {e}")))
 }
 
-/// 同上，但 ALPN 只报 http/1.1（h1 分片专路用，覆盖上下文的 h2 默认）。
+/// 同上，但 ALPN 只报 http/1.1（镜像试探 h1 腿用，覆盖上下文的 h2 默认）。
 pub(crate) fn client_ssl_h1() -> std::io::Result<Ssl> {
     let mut ssl = client_ssl()?;
     ssl.set_alpn_protos(b"\x08http/1.1")
@@ -243,16 +243,6 @@ async fn dial_one_inner(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed
 pub async fn dial_one(ip: &str, tls_handshake: bool) -> std::io::Result<Dialed> {
     let _permit = gate_acquire().await;
     dial_one_inner(ip, tls_handshake).await
-}
-
-/// 拨一条纯 h1（分片专路，连接不进池用完即弃）：ALPN 只报 http/1.1，不符即 fail-fast。
-pub async fn dial_one_h1(ip: &str) -> std::io::Result<Dialed> {
-    let _permit = gate_acquire().await;
-    let tcp = tcp_connect(ip).await?;
-    let ssl = client_ssl_h1()?;
-    let tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?;
-    require_alpn(&tls, b"http/1.1", "上游")?;
-    Ok(Dialed::Tls(tls))
 }
 
 /// 拨一条带真 SNI 的 TLS（表外镜像专用：SNI=host，证书不校验），ALPN 核对归调用方。

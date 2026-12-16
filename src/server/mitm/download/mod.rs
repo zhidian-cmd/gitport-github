@@ -530,7 +530,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         let gen = reg.find(id).unwrap().lock().unwrap().gen;
         schedule_sample(id, gen, &mut wakes);
     }
-    // 给每条有段的流发首个 Range 请求（host 交给池子 channel_for 现取连接开流）。
+    // 给每条有段的流发首个 Range 请求（host 交给 probe::open_source 现取连接开流）。
     for arc in reg.all() {
         pump_span(&arc, &mut wakes, log);
     }
@@ -846,7 +846,7 @@ fn expand(
         // 切尾按修正期同款公式对齐全场最小 ect；最大者（剩余÷速度）先挨刀。
         let min_ect = holders
             .iter()
-            .map(|&(_, rate, remain, ramp)| remain as f64 / rate + ramp as f64 / 1000.0)
+            .map(|&(_, rate, remain, ramp)| schedule::ect(remain, 0, rate, ramp))
             .fold(f64::INFINITY, f64::min);
         let Some(&(id, rate, _remain, ramp)) = holders
             .iter()

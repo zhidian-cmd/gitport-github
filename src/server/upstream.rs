@@ -215,7 +215,7 @@ pub fn h2_spawn_pump(
         (log)(&format!("[上游] 请求体转发完成: {sent}B"));
     })
 }
-/* ---------- h1 发送原语（分片 h1 专路与镜像试探共用） ---------- */
+/* ---------- h1 发送原语（镜像试探专用） ---------- */
 
 /// hyper h1 不自动补 Host，绝对-form 会被服务端路由到默认后端；发送前改 origin-form + 显式补 Host。
 pub(crate) fn h1_origin_form(mut req: hyper::Request<BoxBody>) -> Result<hyper::Request<BoxBody>, String> {

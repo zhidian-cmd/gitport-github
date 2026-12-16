@@ -24,7 +24,11 @@ pub struct ProbeOut {
 
 /// 给一个来源拿通道：统一走池子（表内竞速/串发，表外 memo+by-name）。
 pub async fn open_source(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    crate::pool::channel_for(host, log).await.map(|(u, _)| u)
+    if crate::robot::route::dial_targets(host).is_some() {
+        crate::pool::get_or_build(host, log).await.map(|(u, _)| u)
+    } else {
+        crate::pool::get_or_build_by_name(host, log).await
+    }
 }
 
 /// 并发探测，从首响应者拿总大小与首片；探测流完即弃，连接留池供起步开流。
