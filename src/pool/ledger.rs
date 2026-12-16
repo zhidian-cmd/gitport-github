@@ -43,16 +43,12 @@ pub(crate) fn now_secs() -> u64 {
 }
 
 /// 门房：给一个 host，遍历池内通道，使用说明命中即返回；不看 IP。
-/// 表内域名先归一到路由键（通道说明存的是节点声明的键），表外就是 host 本身。
+/// 使用说明是节点声明原文（带括号排除），逐条按完整规则判 host 命中——
+/// 括号里的排除项在此真正生效；表外纯 host 走精确相等，照常复用。
 pub fn cached_for_host(host: &str) -> Option<H2Upstream> {
-    let key = crate::robot::route::route_for(host)
-        .map(|r| r.key.clone())
-        .unwrap_or_else(|| host.to_string());
     let g = lock(conn_pool());
     for c in g.values() {
-        // 使用说明存的是节点声明原文（可能带括号排除），先剥成裸键再比；
-        // 无括号的原样比较保留，兼容表外 host。
-        if c.up.hosts.iter().any(|h| crate::robot::route::split_rule(h).0 == key || h == &key) {
+        if c.up.hosts.iter().any(|h| crate::robot::route::rule_matches_host(h, host)) {
             return Some(c.up.clone());
         }
     }

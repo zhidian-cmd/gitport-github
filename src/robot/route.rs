@@ -107,6 +107,16 @@ fn excluded_by(excludes: &[String], host_lower: &str, bare: &str) -> bool {
     })
 }
 
+/// 用规则原文逐条判 host 是否命中（含括号排除）：供通道池按使用说明原文匹配。
+/// 表内带括号说明的排除项在此真正生效；表外纯 host 走精确相等，照常命中。
+pub(crate) fn rule_matches_host(raw: &str, host: &str) -> bool {
+    let (key, excludes) = split_rule(raw);
+    let Ok(row) = RouteRow::build(key, false, excludes) else {
+        return false;
+    };
+    row.hits(&host.to_ascii_lowercase())
+}
+
 /// host 侧路由行；裸键含自身+子域，`*.` 仅子域，最长键胜。
 pub struct RouteRow {
     /// 裸键（保留 `*.`，无括号）：与 host_index 键一致，落盘/展示用 raw_rule 原文。

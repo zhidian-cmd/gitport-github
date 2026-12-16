@@ -490,7 +490,7 @@ async fn get_or_build_rides_pool_channel_without_dialing() {
     let _ = lock(conn_pool()).remove(&id);
 }
 
-/// 带括号排除的使用说明必须能按裸键取出（否则每条请求都重拨、池形同虚设）。
+/// 带括号排除的使用说明按完整规则匹配：未被排除的子域命中复用，被排除的子域不复用（排除项真正生效）。
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn cached_for_host_matches_bracketed_host_rule() {
@@ -510,9 +510,15 @@ async fn cached_for_host_matches_bracketed_host_rule() {
     let id = up.id;
     store_h2(up);
 
+    // 未被排除的子域：复用这条通道。
     let got = cached_for_host("avatars.githubusercontent.com")
-        .expect("带括号说明应按剥括号后的裸键命中");
-    assert_eq!(got.id, id, "应取到池里那条带括号说明的通道");
+        .expect("未被排除的子域应按完整规则命中");
+    assert_eq!(got.id, id, "应取到池里那条通道");
+
+    // 被括号排除的子域：不能复用（否则排除项白写，请求会被送给不服务它的通道）。
+    let blocked = cached_for_host("camo.githubusercontent.com");
+    assert!(blocked.is_none(), "camo 在括号排除名单里，不应命中这条通道");
+
     let _ = lock(conn_pool()).remove(&id);
 }
 
