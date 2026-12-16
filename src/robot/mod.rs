@@ -18,21 +18,6 @@ use std::time::{Duration, Instant};
 /// 候选全被其他 host 认领：调用方稍候重查池；真拨失败不走此码。
 pub const ERR_ALL_CLAIMED: &str = "建连候选全被其他 host 认领";
 
-/// 下载域硬编码清单：这些 host 与内容域同归竞速类。
-const DOWNLOAD_HOSTS: [&str; 6] = [
-    "codeload.github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-    "user-images.githubusercontent.com",
-    "private-user-images.githubusercontent.com",
-    "media.githubusercontent.com",
-];
-
-fn is_download_host(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    DOWNLOAD_HOSTS.contains(&h.as_str())
-}
-
 /// 下载域拨号行为对齐内容域（两者恒同待遇，合并为一类）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HostClass {
@@ -42,7 +27,7 @@ pub(crate) enum HostClass {
 
 /// 类别判定：content 走路由表、下载域走硬编码清单，两者同归竞速；其余 session 单通道串发。
 pub(crate) fn host_class(host: &str) -> HostClass {
-    if route::is_content(host) || is_download_host(host) {
+    if route::is_content(host) || crate::intent::is_download_host(host) {
         HostClass::Race
     } else {
         HostClass::Session

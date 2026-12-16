@@ -1,12 +1,13 @@
-//! 总机钉子：缓存门的行限定（cache_row_open）——github.com 首页要恰好 `/` 或 worker 资产前缀，viewscreen 要资产后缀，其余全域。
+//! 总机钉子：缓存门的行限定（cache_row_open）——查 intent 静态表：github.com 首页/worker 前缀、viewscreen 资产后缀，其余全域。查询串先剥掉再匹配。
 
 use crate::server::mitm::switchboard::cache_row_open;
 
-/// github.com 首页行：恰好 `/`，带查询串的变体和其余路径都不进缓存。
+/// github.com 首页行：剥掉查询串后恰好 `/` 才进缓存；带查询串的变体剥后命中首页，其余路径不进。
 #[test]
 fn home_row_limit_is_literal() {
     assert!(cache_row_open("github.com", "/"));
-    assert!(!cache_row_open("github.com", "/?tab=repos"));
+    // 查询串是凭据/状态，剥掉后仍是首页，命中缓存。
+    assert!(cache_row_open("github.com", "/?tab=repos"));
     assert!(!cache_row_open("github.com", "/features"));
     assert!(!cache_row_open("github.com", "/octocat/repo"));
 }

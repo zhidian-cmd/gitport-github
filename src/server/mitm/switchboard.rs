@@ -14,45 +14,17 @@ fn is_simple(method: &Method) -> bool {
     matches!(method, &Method::GET | &Method::HEAD)
 }
 
-/// 遥测名单：命中不转发，本地直接 204。
+/// 遥测名单：查表命中"拦截"键即为遥测，本地直接 204。
 pub(in crate::server::mitm) fn is_telemetry(host: &str, path: &str) -> bool {
-    host == "collector.github.com"
-        || host == "alive.github.com"
-        || host == "ads.pixiv.net"
-        || (host == "api.github.com" && path.starts_with("/_private/browser/"))
+    crate::intent::intent_of(host, path) == Some(crate::intent::Intent::Intercept)
 }
 
-/// 转交资格：github 发布下载路径、发布资产两域、codeload 压缩包。
-fn dl_takes(host: &str, path: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    if matches!(
-        h.as_str(),
-        "release-assets.githubusercontent.com"
-            | "objects.githubusercontent.com"
-            | "codeload.github.com"
-    ) {
-        return true;
-    }
-    h == "github.com" && path.contains("/releases/download/")
-}
-
-/// 缓存门的行限定：注定不缓存的请求直接去直连，不进缓存绕一圈。
-/// github.com 首页行要恰好 `/`，viewscreen 行要资产后缀，其余行全域。
+/// 缓存门的行限定：查表命中"缓存"键即归缓存机构。
 fn cache_row_open(host: &str, path: &str) -> bool {
-    if host == "github.com" {
-        return path == "/" || path.is_empty() || super::cache::store::is_worker_path(path);
-    }
-    if host == "viewscreen.githubusercontent.com" {
-        const ASSET_SUFFIXES: &[&str] =
-            &[".js", ".mjs", ".css", ".woff", ".woff2", ".ttf", ".otf"];
-        let p = path.split('?').next().unwrap_or("");
-        let lower = p.to_ascii_lowercase();
-        return ASSET_SUFFIXES.iter().any(|e| lower.ends_with(e));
-    }
-    true
+    crate::intent::intent_of(host, path) == Some(crate::intent::Intent::Cache)
 }
 
-/// 分诊去向：查一次硬编码路由表即定，命中哪支由哪支负责到底。
+/// 分诊去向：查一次静态表即定，命中哪支由哪支负责到底。
 enum Route {
     Telemetry,
     DlHandoff,
@@ -60,23 +32,35 @@ enum Route {
     Direct,
 }
 
-/// 硬编码路由表：按 host/path/请求形态一次定去向，替代挨个试的顺序 if。
-/// 下载转交资格含"已配置下载目录"：没配就不命中，落回正常缓存/直连。
+/// 查表定去向：域名+路径查静态表得类别，再叠加请求形态（方法/请求头/下载目录）。
+/// 下载转交还要求 GET、无 Range、已配置下载目录；缓存还要求过缓存门。任一不满足落直连。
 fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str) -> Route {
-    if is_telemetry(host, path) {
-        return Route::Telemetry;
+    use crate::intent::{intent_of, is_media_cdn, Intent};
+    match intent_of(host, path) {
+        Some(Intent::Intercept) => Route::Telemetry,
+        // 下载键里的图片 CDN 是内容域，按缓存处理，不当下载端点转交。
+        Some(Intent::Download) if is_media_cdn(host) => {
+            if cache::gate_open(req.method(), req.headers()) {
+                Route::Cache
+            } else {
+                Route::Direct
+            }
+        }
+        Some(Intent::Download)
+            if req.method() == Method::GET
+                && !req.headers().contains_key("range")
+                && !crate::settings::download_path().is_empty() =>
+        {
+            Route::DlHandoff
+        }
+        Some(Intent::Cache) if cache::gate_open(req.method(), req.headers()) => Route::Cache,
+        _ => Route::Direct,
     }
-    if req.method() == Method::GET
-        && !req.headers().contains_key("range")
-        && dl_takes(host, path)
-        && !crate::settings::download_path().is_empty()
-    {
-        return Route::DlHandoff;
-    }
-    if cache::gate_open(req.method(), req.headers()) && cache_row_open(host, path) {
-        return Route::Cache;
-    }
-    Route::Direct
+}
+
+/// 盖库存承接标记：查表命中缓存键的响应，出口据此写 no-store（浏览器缓存让位库存）。
+fn backed(resp: &mut axum::response::Response<BoxBody>) {
+    resp.extensions_mut().insert(super::InventoryBacked);
 }
 
 /// 全路由分诊：Ok = (响应, 真路由名)，包装交调用方；Err = 最终应答。
@@ -132,16 +116,18 @@ pub(super) async fn dispatch(
         Route::Cache => {
             match cache::take::get(log, req, out_body, host, path, info, replay).await {
                 Some(Ok((mut resp, route))) => {
-                    // 走到这里就是总机判到缓存（命中/随请求存/拉完入库都在此列），就地盖库存承接标记。
-                    // 标记绑在控制流上而非 route 字符串：将来改 route 名或新增缓存分支，出口判据不受影响。
-                    resp.extensions_mut().insert(super::InventoryBacked);
+                    backed(&mut resp);
                     Ok((resp, route))
                 }
                 Some(Err(bail)) => Err(bail),
                 // 缓存未命中：借直连腿自取（cache::take 无随请求行时），直连腿不重复走。
+                // 查表命中缓存键就得盖库存承接标记——出口据此写 no-store。
                 None => {
                     let resp = direct_full(log, req, out_body, host, path, info, replay).await;
-                    resp.map(|r| (r, "direct"))
+                    resp.map(|mut r| {
+                        backed(&mut r);
+                        (r, "direct")
+                    })
                 }
             }
         }

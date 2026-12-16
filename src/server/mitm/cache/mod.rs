@@ -9,16 +9,9 @@ pub(in crate::server::mitm) mod fetch;
 
 // ---------- 内容资格表：哪些请求算"内容类"，该进缓存这扇门 ----------
 
-/// 媒体扩展名：任何域的路径以此结尾就算内容类（覆盖 raw 图片、user-images 视频等）。
-const MEDIA_EXTS: &[&str] = &[
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".mp4", ".webm", ".mov",
-];
-
-/// 内容资格表：URL 表没命中的请求里，剩媒体后缀路径判断（域级全域已进 URL 表，query 不算）。
+/// 内容资格表：URL 表没命中的请求里，剩媒体后缀路径判断。后缀字典在 intent 表，此处只查。
 pub(in crate::server::mitm) fn takes(path_with_query: &str) -> bool {
-    let path = path_with_query.split('?').next().unwrap_or("");
-    let lower = path.to_ascii_lowercase();
-    MEDIA_EXTS.iter().any(|e| lower.ends_with(e))
+    crate::intent::is_media_suffix(path_with_query)
 }
 
 /// 缓存门准入：GET、不带 Range、不带 no-cache（强刷必须绕过缓存）。

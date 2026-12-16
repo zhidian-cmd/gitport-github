@@ -5,6 +5,7 @@ mod certgen;
 mod config;
 mod desktop;
 mod fsx;
+mod intent;
 mod logger;
 mod pool;
 mod robot;
