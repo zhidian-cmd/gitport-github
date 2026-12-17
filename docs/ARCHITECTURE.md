@@ -122,10 +122,13 @@ flowchart TB
     G -- 遥测埋点 --> G1[本地 204，零字节出网]
     G -- 发布资产/仓库zip<br/>GET 无 Range --> I1[转交孤岛下载器<br/>文件落保存目录<br/>忙/败回落直连]
     G -- GET 无 Range 无 no-cache<br/>且过行限定 --> H[cache::take 取<br/>URL 表命中 store / 随请求 direct / 表外分片 shard]
+    G -- pixiv 图片/资产<br/>GET 无 Range --> K[通用分片<br/>直调 fetch.rs 拉整包<br/>不查库存不落盘]
     G -- 其余 --> J[get_direct 直连<br/>421 换线 / 风控页 gh_defuse 换 IP]
 ```
 
-分诊的"谁去哪个科室"只写在 `server/mitm/switchboard.rs`（遥测/下载转交/缓存门/直连）；缓存内部的取/存/管/拉在 `server/mitm/cache/`（总机只调 `cache::take::get` 一句）。缓存门的行限定（github.com 要恰好 `/`、viewscreen 要资产后缀、其余行全域）也判在总机——注定不缓存的请求直接去直连，不进缓存绕一圈。
+分诊的"谁去哪个科室"只写在 `server/mitm/switchboard.rs`（遥测/下载转交/缓存门/通用分片/直连），查的是 `intent.rs` 四键静态表（拦截/下载/缓存/通用分片）；缓存内部的取/存/管/拉在 `server/mitm/cache/`（总机只调 `cache::take::get` 一句）。缓存门的行限定（github.com 要恰好 `/`、viewscreen 要资产后缀、其余行全域）也判在总机——注定不缓存的请求直接去直连，不进缓存绕一圈。
+
+**通用分片**（`intent.rs` 表项：`*.pximg.net/*`、`www.pixiv.net`/`embed.pixiv.net` 的图片与资产后缀）由总机直接调 `cache/fetch.rs` 拉整包回出去——不查库存、不登记在途、不落盘，走的是和缓存内表外媒体同一台分片拉取器，只是不进缓存那道门。这一支不盖库存承接标记，出口不写 no-store，浏览器按上游策略缓存。
 
 **带 Range 的请求不进下载器、不进分片**——断点续传/分段拉取由请求方自己负责，总机原样直连。
 
@@ -350,7 +353,7 @@ gitport-github/
    │   ├─ upstream.rs      h2/h1 开流原语、Range 构造、强制压缩、凭据剥除、BoxBody/预算
    │   └─ mitm/
    │       ├─ mod.rs           MITM 主体：TLS 终结、请求整形、体缓冲/转流式、响应出口加工（no-store+诊断头）
-   │       ├─ switchboard.rs   URL 级分诊（唯一政策点）：遥测/下载转交/缓存门（含行限定）/直连
+   │       ├─ switchboard.rs   URL 级分诊（唯一政策点）：遥测/下载转交/缓存门（含行限定）/通用分片/直连
    │       ├─ cache/           缓存层（见 CACHE.md）：总机只调 take::get 一句
    │       │   ├─ mod.rs       封面：缓存实例（根目录）、URL 表、资格表、缓存门准入
    │       │   ├─ take.rs      取：查表命中交回（过期当场唤起续期/删除），未命中按拉法叫存

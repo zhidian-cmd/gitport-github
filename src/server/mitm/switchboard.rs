@@ -26,11 +26,18 @@ fn cache_row_open(host: &str, path: &str) -> bool {
     crate::intent::intent_of(host, path) == Some(crate::intent::Intent::Cache)
 }
 
+/// 通用分片门：GET 且不带 Range（续传要的是分段语义，不参与整包拼装，落直连）。
+/// route_of 与测试共用这一判据，杜绝门控漂移。
+fn shard_gate_open(method: &Method, headers: &http::HeaderMap) -> bool {
+    method == Method::GET && !headers.contains_key("range")
+}
+
 /// 分诊去向：查一次静态表即定，命中哪支由哪支负责到底。
 enum Route {
     Telemetry,
     DlHandoff,
     Cache,
+    Shard,
     Direct,
 }
 
@@ -48,6 +55,8 @@ fn route_of(req: &hyper::Request<hyper::body::Incoming>, host: &str, path: &str)
             Route::DlHandoff
         }
         Some(Intent::Cache) if cache::gate_open(req.method(), req.headers()) => Route::Cache,
+        // 通用分片：过分片门即走（GET、无 Range），不查库存不落盘。
+        Some(Intent::Shard) if shard_gate_open(req.method(), req.headers()) => Route::Shard,
         _ => Route::Direct,
     }
 }
@@ -125,6 +134,18 @@ pub(super) async fn dispatch(
                 }
             }
         }
+        // 通用分片：直接调分片拉取器整包交付——不查库存、不登记、不落盘。
+        // 分片无库存承接，不盖库存标记，出口不写 no-store，浏览器按上游策略缓存。
+        Route::Shard => match cache::fetch::pull(log, req, host).await {
+            Ok((st, hdrs, body)) => Ok((
+                cache::store::response_from_strings(st, &hdrs, body, None),
+                "shard",
+            )),
+            Err(e) => {
+                (log)(&format!("[分片] {host}{path} 拉取放弃({e})"));
+                Err(super::plain_502())
+            }
+        },
         // 表未命中：总机直连（get_direct + 风控页重试 + 兜底页）。
         Route::Direct => {
             let resp = direct_full(log, req, out_body, host, path, info, replay).await;

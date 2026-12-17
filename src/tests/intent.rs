@@ -86,6 +86,31 @@ fn media_suffix_dict() {
 }
 
 #[test]
+fn shard_hits_pixiv_image_and_asset() {
+    // 图片 CDN 全域：任意子域、任意路径。
+    assert_eq!(intent_of("i.pximg.net", "/img-master/img/2024/01/01/x_p0.jpg"), Some(Intent::Shard));
+    assert_eq!(intent_of("s.pximg.net", "/img/illust/123.png"), Some(Intent::Shard));
+    // 主站/嵌入页：图片后缀与资产后缀都命中，剥查询串后判定。
+    assert_eq!(intent_of("www.pixiv.net", "/img/illust/123.jpg?token=x"), Some(Intent::Shard));
+    assert_eq!(intent_of("www.pixiv.net", "/assets/x.WEBP"), Some(Intent::Shard));
+    assert_eq!(intent_of("www.pixiv.net", "/assets/app.js?v=1"), Some(Intent::Shard));
+    assert_eq!(intent_of("embed.pixiv.net", "/fonts/x.woff2"), Some(Intent::Shard));
+}
+
+#[test]
+fn shard_spares_pixiv_pages_and_github() {
+    // pixiv 首页/接口不命中（无图片/资产后缀）→ 直连。
+    assert_eq!(intent_of("www.pixiv.net", "/"), None);
+    assert_eq!(intent_of("www.pixiv.net", "/ajax/user/illusts"), None);
+    assert_eq!(intent_of("embed.pixiv.net", "/"), None);
+    // 广告遥测仍归拦截键，没被分片表项抢走。
+    assert_eq!(intent_of("ads.pixiv.net", "/any"), Some(Intent::Intercept));
+    // GitHub 图片仍归缓存键，不受新增分片键影响。
+    assert_eq!(intent_of("camo.githubusercontent.com", "/x.png"), Some(Intent::Cache));
+    assert_eq!(intent_of("github.githubassets.com", "/assets/x.js"), Some(Intent::Cache));
+}
+
+#[test]
 fn miss_goes_direct() {
     assert_eq!(intent_of("github.com", "/features"), None);
     assert_eq!(intent_of("example.com", "/"), None);

@@ -1,6 +1,18 @@
 //! 总机钉子：缓存门的行限定（cache_row_open）——查 intent 静态表：github.com 首页/worker 前缀、viewscreen 资产后缀，其余全域。查询串先剥掉再匹配。
 
-use crate::server::mitm::switchboard::cache_row_open;
+use crate::server::mitm::switchboard::{cache_row_open, shard_gate_open};
+use http::{HeaderMap, Method};
+
+/// 分片门：普通 GET 过分片门；带 Range 的续传请求与非 GET 都不过，落直连。
+#[test]
+fn shard_gate_only_plain_get() {
+    let mut ranged = HeaderMap::new();
+    ranged.insert("range", "bytes=0-1023".parse().unwrap());
+    assert!(shard_gate_open(&Method::GET, &HeaderMap::new()));
+    assert!(!shard_gate_open(&Method::GET, &ranged));
+    assert!(!shard_gate_open(&Method::HEAD, &HeaderMap::new()));
+    assert!(!shard_gate_open(&Method::POST, &HeaderMap::new()));
+}
 
 /// github.com 首页行：剥掉查询串后恰好 `/` 才进缓存；带查询串的变体剥后命中首页，其余路径不进。
 #[test]
