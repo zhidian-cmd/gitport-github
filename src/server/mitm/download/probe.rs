@@ -60,13 +60,19 @@ pub async fn first_head(
             let mut cur_url = url;
             let mut cur_up = up;
             for _ in 0..MAX_HOPS {
-                let Ok(req) = super::range_req(&cur_url, 0, PROBE_LEN) else {
-                    return;
+                let req = match super::range_req(&cur_url, 0, PROBE_LEN) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        (log)(&format!("[探路] 通道 {idx} 请求构造失败: {e}"));
+                        return;
+                    }
                 };
-                let Ok((resp, _ms)) =
-                    upstream::stream_on(&cur_up, &req, &None, HEAD_BUDGET).await
-                else {
-                    return;
+                let (resp, _ms) = match upstream::stream_on(&cur_up, &req, &None, HEAD_BUDGET).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        (log)(&format!("[探路] 通道 {idx} 取响应头失败: {e}"));
+                        return;
+                    }
                 };
                 // 跳转：作废当前通道（连同尚未产生的爬坡），只留 Location 让机器人重拨后整片重跑。
                 if resp.status().is_redirection() {
@@ -76,6 +82,7 @@ pub async fn first_head(
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string)
                     else {
+                        (log)(&format!("[探路] 通道 {idx} 跳转 {} 无 Location", resp.status()));
                         return;
                     };
                     let new_url = super::resolve_location(&cur_url, &loc);
@@ -95,18 +102,32 @@ pub async fn first_head(
                     }
                 }
                 if !resp.status().is_success() {
+                    (log)(&format!("[探路] 通道 {idx} 非成功状态 {}", resp.status()));
                     return;
                 }
                 let total = total_of(&resp);
                 if total == 0 {
+                    (log)(&format!(
+                        "[探路] 通道 {idx} 总长为 0（缺 Content-Range/Content-Length）"
+                    ));
                     return;
                 }
                 let name = super::disposition_name(resp.headers());
                 // 只等首帧：拿到即掐断试探流（body drop），连接不掐、留给起步开流。
                 let (stop, _body) =
                     first_data_frame(resp.into_body(), Instant::now() + BODY_BUDGET).await;
-                let FirstFrame::Got(d) = stop else {
-                    return;
+                let d = match stop {
+                    FirstFrame::Got(d) => d,
+                    other => {
+                        let why = match other {
+                            FirstFrame::FrameErr(e) => format!("帧错误 {e}"),
+                            FirstFrame::Ended => "流提前结束".to_string(),
+                            FirstFrame::Timeout => "首帧超时".to_string(),
+                            FirstFrame::Got(_) => unreachable!(),
+                        };
+                        (log)(&format!("[探路] 通道 {idx} 没拿到数据帧: {why}"));
+                        return;
+                    }
                 };
                 let ttfb = t0.elapsed().as_millis() as u64;
                 let head = d.to_vec();

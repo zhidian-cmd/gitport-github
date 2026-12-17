@@ -36,6 +36,9 @@ pub(crate) const HEAD_BUDGET: Duration = Duration::from_secs(20);
 pub(crate) const MAX_K: usize = 32;
 /// 长时间零进展判失败（120 轮 × 0.5s = 60s）。
 const NO_PROGRESS_ROUNDS: u32 = 120;
+/// 单段零字节停滞上限：探测吐过首帧、起跑却一直不吐数据的源会把段死攥着，
+/// 到点弃段重派，别让一条僵源拖死整单（实测卡在 88.9% 就是这个）。
+const STALL_SECS: u64 = 6;
 
 /// 单个来源的对外状态（UI 只显示在用的镜像，一个镜像一行；内部条目不外显）。
 #[derive(Clone, Serialize)]
@@ -779,6 +782,7 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                     // 按来源渲染：镜像列表稳定，一个镜像一行不重复；条目数不外显。
                     s.channels = source_infos(&reg);
                 });
+                reap_stalled(&mut ledger, &mut reg, log);
                 if ledger.is_complete() {
                     break;
                 }
@@ -817,6 +821,25 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+/// 零字节停滞回收：段仍被持有、但这条流从起跑起一个字节都没写，
+/// 到点就弃段把尾巴放回账本；下一拍 dispatch_idle 交给真正在吐数据的镜像。
+/// 只查零字节——慢源有产出就等它，不误伤。
+fn reap_stalled(ledger: &mut Ledger, reg: &mut Registry, log: &LogFn) {
+    let limit = Duration::from_secs(STALL_SECS);
+    let stalled: Vec<u32> = reg
+        .all()
+        .into_iter()
+        .filter(|arc| {
+            let g = arc.lock().unwrap();
+            g.written == 0 && g.span_t0.elapsed() >= limit
+        })
+        .map(|arc| arc.lock().unwrap().id)
+        .collect();
+    for id in stalled {
+        fail_span(ledger, reg, id, "零字节停滞重派", log);
+    }
 }
 
 /// 有空闲通道 + 无主块 → 按 ect 公式派。

@@ -74,18 +74,17 @@ impl DialPool {
         }
     }
 
-    /// 关闭全部登记通道（幂等：Notify 多次通知无害）。
-    fn close_all(&self) {
-        let g = self.inner.lock().unwrap();
-        for up in &g.all {
-            up.close.notify_one();
-        }
-    }
 }
 
-impl Drop for DialPool {
+/// 关闭全部登记通道（幂等：Notify 多次通知无害）。
+/// 必须挂在 Inner 上：DialPool 可 clone，若把 close 放在 DialPool::drop，
+/// 每个任务句柄退出都会把整池连接一起掐断（实测首帧全灭）。Inner 只在最后一个
+/// Arc 引用消失时析构，才是真正的「任务结束整池销毁」。
+impl Drop for Inner {
     fn drop(&mut self) {
-        self.close_all();
+        for up in &self.all {
+            up.close.notify_one();
+        }
     }
 }
 
