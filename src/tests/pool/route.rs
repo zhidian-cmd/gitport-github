@@ -30,6 +30,23 @@ fn route_table_rows_all_valid() {
     );
 }
 
+/// content 里的通配行必须在节点 hosts 有声明，否则子域命中后拨号空（githubassets 裸奔根因）。
+#[test]
+fn content_wildcard_must_have_node_declaration() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // 节点同时声明裸键 + 通配：裸域与子域都要能拨出 IP。
+    install_nodes(&[
+        r#"{"ip":"9.9.9.9","hosts":["githubassets.com","*.githubassets.com"]}"#,
+    ]);
+    let naked = dial_targets("githubassets.com").expect("裸域应命中");
+    let sub = dial_targets("github.githubassets.com").expect("子域应命中通配行");
+    assert_eq!(naked[0].ip, "9.9.9.9", "裸域必须有出口");
+    assert_eq!(sub[0].ip, "9.9.9.9", "子域命中通配行也必须有出口");
+    assert!(!sub.is_empty(), "通配行拨号不能为空(否则 CSS 资源拉不下来)");
+}
+
 /// 括号排除把专属子域让给精确行：api 落到自己那条，不再靠最长键裁决。
 #[test]
 fn wildcard_exclusion_lets_detail_win() {
