@@ -45,7 +45,6 @@ pub(in crate::server::mitm) async fn get(
                 store::Kind::Content => {
                     // 图库：过期 → 旧版交回 + 唤起管问 GitHub（没失效重置时间戳 / 失效覆盖 / 没了仅删）；没过期纯交回。
                     if expired {
-                        (log)(&format!("[库存] {url} 已过期, 后台问 GitHub 核对"));
                         store::revalidate(
                             &url,
                             host,
