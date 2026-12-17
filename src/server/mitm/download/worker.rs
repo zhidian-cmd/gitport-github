@@ -242,7 +242,6 @@ enum SpanErr {
 
 /// 用本任务独占连接下一片：从分片文件已有长度续传，逐帧顺序写盘。
 async fn download_span(
-    up: &mut Option<Dialed>,
     url: &str,
     start: u64,
     end: u64,
@@ -258,14 +257,11 @@ async fn download_span(
     }
     let req = range_req(url, start + written, end)
         .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
-    // 每片独占一条 h1 连接：建连阶段剩下的现成连接优先，否则新拨，跑完即弃。
-    let dialed = match up.take() {
-        Some(d) => d,
-        None => dial_h1(&host_of(url), log)
-            .await
-            .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?
-            .0,
-    };
+    // 每片独占一条【新拨】h1 连接（存档配方）：建连到发车之间可能闲置十几秒，
+    // 持有的连接会被对端回收（直连 20.233.83.145 实证），片开始时新拨才活。
+    let (dialed, _) = dial_h1(&host_of(url), log)
+        .await
+        .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?;
     let (resp, _ms) = h1_stream(dialed, req, HEAD_BUDGET)
         .await
         .map_err(|e| SpanErr::Net(format!("取响应头失败: {e}")))?;
@@ -457,7 +453,7 @@ async fn source_worker(
     if table.lock().unwrap().cancel {
         return;
     }
-    match download_span(&mut up, &url, start, end, &table, idx, &log).await {
+    match download_span(&url, start, end, &table, idx, &log).await {
         Ok(()) => {
             let mut t = table.lock().unwrap();
             if let Some(s) = t.spans.iter_mut().find(|s| s.start == start) {
