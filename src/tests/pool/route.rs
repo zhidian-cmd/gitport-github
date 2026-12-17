@@ -21,7 +21,7 @@ fn route_table_rows_all_valid() {
     assert_eq!(
         keys,
         [
-            "*.githubusercontent.com(camo,cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)",
+            "*.githubusercontent.com(cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,render)",
             "*.githubassets.com",
             "githubassets.com",
             "*.pximg.net",
@@ -126,7 +126,7 @@ fn detail_key_beats_parent_wildcard() {
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route_store::install_seed_routes();
     assert!(
-        !is_content("objects-origin.githubusercontent.com"),
+        !is_content("render.githubusercontent.com"),
         "资产域明细行压过内容通配"
     );
     assert!(
@@ -145,15 +145,15 @@ fn wildcard_exclusion_keeps_detail_rows_session() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     install_nodes(&[
-        r#"{"ip":"9.9.9.9","hosts":["*.githubusercontent.com(viewscreen,copilot-*)"]}"#,
-        r#"{"ip":"1.1.1.1","hosts":["viewscreen.githubusercontent.com"]}"#,
+        r#"{"ip":"9.9.9.9","hosts":["*.githubusercontent.com(experiments,copilot-*)"]}"#,
+        r#"{"ip":"1.1.1.1","hosts":["experiments.githubusercontent.com"]}"#,
     ]);
     // 通配本身仍是内容域，未点名的子域被它覆盖。
     assert!(is_content("avatars.githubusercontent.com"));
     // 点名排除的子域：通配不认，落到自己的显式行（会话域）。
-    assert!(!is_content("viewscreen.githubusercontent.com"));
+    assert!(!is_content("experiments.githubusercontent.com"));
     assert_eq!(
-        dial_targets("viewscreen.githubusercontent.com").expect("应有显式行")[0].ip,
+        dial_targets("experiments.githubusercontent.com").expect("应有显式行")[0].ip,
         "1.1.1.1"
     );
     // `copilot-*` 后缀通配：copilot-proxy 命中排除，落到通配自己的 IP（此处无显式行）。
@@ -309,8 +309,7 @@ fn render_family_dials_k8s_edge_not_fastly() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     crate::robot::route_store::install_seed_routes();
-    const FAMILY: [&str; 6] = [
-        "notebooks.githubusercontent.com",
+    const FAMILY: [&str; 5] = [
         "render.githubusercontent.com",
         "cloud-camo.githubusercontent.com",
         "github-production-user-asset-6210df1e.githubusercontent.com",
@@ -347,10 +346,11 @@ fn render_family_dials_k8s_edge_not_fastly() {
             "{h} 不得混入 k8s 边"
         );
     }
-    // viewscreen/objects-origin 仍拨 k8s 边。
+    // viewscreen/objects-origin/notebooks 归内容域，但仍拨 k8s 边。
     for h in [
         "viewscreen.githubusercontent.com",
         "objects-origin.githubusercontent.com",
+        "notebooks.githubusercontent.com",
     ] {
         let targets = dial_targets(h).expect("既有渲染域应有拨号边");
         assert!(

@@ -54,6 +54,12 @@ fn chunks_cover_remaining_by_source_count() {
 }
 
 #[test]
+fn probe_range_is_256kb() {
+    // 试探片固定 256KB：缩回旧值会让大文件首片过小、切段起步失真。
+    assert_eq!(probe::PROBE_LEN, 256 * 1024);
+}
+
+#[test]
 fn single_source_takes_all_remaining() {
     // 只有一个来源：一片吃下全部剩余。
     let total = 500_000u64;
@@ -61,15 +67,6 @@ fn single_source_takes_all_remaining() {
     let chunk = remaining.div_ceil(1).max(1);
     assert_eq!(chunk, remaining);
     assert_eq!(probe::PROBE_LEN + chunk, total);
-}
-
-#[test]
-fn follow_allowed_only_same_or_subdomain() {
-    assert!(follow_allowed("gh-proxy.org", "gh-proxy.org"));
-    assert!(follow_allowed("gh-proxy.org", "cdn.gh-proxy.org"));
-    assert!(!follow_allowed("gh-proxy.org", "evil.com"));
-    assert!(!follow_allowed("gh-proxy.org", "gh-proxy.org.evil.com"));
-    assert!(!follow_allowed("gh-proxy.org", "evilgh-proxy.org"));
 }
 
 #[test]

@@ -27,7 +27,8 @@ pub fn ect(in_flight: u64, piece: u64, speed: f64, ramp_ms: u64) -> f64 {
     (in_flight as f64 + piece as f64) / speed + ramp_ms as f64 / 1000.0
 }
 
-/// 修正候选：一条流的调度快照。
+/// 修正候选：一条流的调度快照。（修正/扩容暂下线，保留实现与测试）
+#[allow(dead_code)]
 pub struct ChanView {
     pub id: u32,
     /// 产出速率（字节/秒）。
@@ -42,6 +43,8 @@ pub struct ChanView {
 
 /// 修正切尾：全场最小 ect 为对齐线，超线者切到 pos+(对齐线−爬坡)×速度交出尾巴，全场对齐最快完工时刻；
 /// 锚定实测最小值、不碰总剩余（会被无主尾巴撑大），自身最小即恒豁免。返回 (流 id, 新 end)。
+/// 暂下线，保留实现与测试。
+#[allow(dead_code)]
 pub fn plan_cuts(cands: &[ChanView]) -> Vec<(u32, u64)> {
     let min_ect = cands
         .iter()
@@ -94,6 +97,8 @@ pub fn plan_dispatch(
 }
 
 /// 扩容地板：尾巴须够付新流爬坡成本=爬坡(折秒)×速度，低于此数新流还没产出就吃完。
+/// 暂下线，保留实现与测试。
+#[allow(dead_code)]
 pub fn expand_min_remain(ramp_ms: u64, speed: f64) -> u64 {
     (ramp_ms as f64 / 1000.0 * speed) as u64
 }

@@ -31,12 +31,11 @@ pub(crate) enum Wake {
     Sent(u32, u64, Result<hyper::Response<BoxBody>, String>),
     /// 一帧（通道 id, 代次, 响应体, 帧结果）；响应体带回以便再次注册。
     Frame(u32, u64, BoxBody, Option<Result<Bytes, std::io::Error>>),
-    /// 一条流的测速定时器到点（流 id, 代次）；主循环只算这一条、算完续挂下一拍。
-    Sample(u32, u64),
 }
 pub(crate) type WakeFuture = Pin<Box<dyn Future<Output = Wake> + Send>>;
 
-/// 把 dial_host 交给池子取连接（现成复用，没有才建）；连接不挂流上，别的流出错不摘它。
+/// 把 dial_host 交给副本池取连接（download 专用，不走公共池、不受 20s 焚毁）；
+/// 副本池按 host 命中 detach 通道就直接开流，不再拨号。首包胜出没有当前副本池，回退公共池。
 pub(crate) fn pump_span(
     arc: &Arc<Mutex<ChanRec>>,
     wakes: &mut FuturesUnordered<WakeFuture>,
@@ -48,7 +47,34 @@ pub(crate) fn pump_span(
     };
     let log2 = log.clone();
     wakes.push(Box::pin(async move {
-        let r = super::probe::open_source(&dial_host, &log2).await;
+        let r = match super::dialpool::DialPool::current()
+            .and_then(|p| p.take(&dial_host))
+        {
+            Some(up) => Ok(up),
+            None => super::probe::open_source(&dial_host, &log2).await,
+        };
+        Wake::Conn(id, gen, r)
+    }));
+}
+
+/// 跳转后重拨：作废旧通道、留 Location，机器人 detached 重拨新 host 建通道入副本池，
+/// 拨通后交给 Wake::Conn 复用现有发流路径——从账本游标重跑那片没跑起来的字节。
+pub(crate) fn redial_span(
+    id: u32,
+    gen: u64,
+    host: &str,
+    wakes: &mut FuturesUnordered<WakeFuture>,
+    log: &LogFn,
+) {
+    let host = host.to_string();
+    let log2 = log.clone();
+    wakes.push(Box::pin(async move {
+        let r = super::dial_detached(&host, &log2).await.map(|up| {
+            if let Some(pool) = super::dialpool::DialPool::current() {
+                pool.insert(&host, up.clone());
+            }
+            up
+        });
         Wake::Conn(id, gen, r)
     }));
 }

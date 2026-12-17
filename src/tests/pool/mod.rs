@@ -198,11 +198,11 @@ fn intent_table_lives_in_routes_json() {
     // 非法行（键名不对 / patterns 空）应被丢弃，合法行保留。
     let raw = r#"{
       "ips": [],
-      "intentTable": [
-        {"intent":"intercept","patterns":["collector.github.com"]},
-        {"intent":"bogus","patterns":["x.com"]},
-        {"intent":"cache","patterns":[]}
-      ]
+      "intentTable": {
+        "intercept": ["collector.github.com"],
+        "bogus": ["x.com"],
+        "cache": []
+      }
     }"#;
     let (doc, _) = parse_routes_tolerant(raw, None).expect("坏行只丢该行, 整段仍可解析");
     assert_eq!(doc.intent_table.len(), 1, "只保留合法行");

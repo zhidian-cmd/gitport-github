@@ -304,7 +304,8 @@ pub async fn h2_from_dialed(
 /* ---------- h2 建连：单腿串发与多路竞速 ---------- */
 
 /// 单通道拨号：串发选 IP → boring 握手（SNI 骗墙）→ h2。
-pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+/// detach=true：拨好后不入公共池，交给调用方（download 副本池）自管生命周期。
+pub(crate) async fn h2_dial(host: &str, log: &LogFn, detach: bool) -> Result<H2Upstream, String> {
     let t_dial = std::time::Instant::now();
     let (conn_io, ip) = serial_dial_skip(
         DialSkip {
@@ -317,8 +318,8 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn) -> Result<H2Upstream, Strin
     .map_err(|e| e.to_string())?;
     let dial_ms = t_dial.elapsed().as_millis();
     let up = h2_from_dialed(host, conn_io, &ip, log).await?;
-    // 先入库再交付：一条通道一个坑，按 id 收录。
-    let up = ledger::store_h2(up);
+    // 默认先入库再交付；detach 通道交给 download 副本池，不进公共池（不受 20s 闲置焚毁）。
+    let up = if detach { up } else { ledger::store_h2(up) };
     // ECH 腿按候选实况打标，不冒充无SNI。
     let via_ech = route::dial_targets(host)
         .and_then(|ts| ts.iter().find(|p| p.ip == ip).and_then(|p| p.ech.clone()))
@@ -341,11 +342,11 @@ pub(crate) struct RaceLeg {
 const RACE_WINDOW_SECS: u64 = 8;
 
 /// 内容域竞速：全部候选 IP 一 IP 一腿原地并发，首胜即收，其余当场斩杀。
-async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+async fn race_build(host: &str, log: &LogFn, detach: bool) -> Result<H2Upstream, String> {
     let cands = route::dial_targets(host).unwrap_or_default();
     if cands.len() < 2 {
         // 候选不足两条：退回单腿串发。
-        return h2_dial(host, log).await;
+        return h2_dial(host, log, detach).await;
     }
     // 认领上移父级：认上的 IP 才出生，任务内不碰认领，中止任务不漏释放。
     let mut started: Vec<String> = Vec::new();
@@ -424,7 +425,7 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
                 leg.dial_ms,
                 started.len()
             ));
-            Ok(ledger::store_h2(leg.up))
+            Ok(if detach { leg.up } else { ledger::store_h2(leg.up) })
         }
         None => {
             if attempted == 0 {
@@ -438,10 +439,10 @@ async fn race_build(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
 }
 
 /// 串发建连（会话域/低频域恒单腿）：全局认领保证同 IP 同时只一条腿；只建新的不查池。
-async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+async fn dial_h2_race(host: &str, log: &LogFn, detach: bool) -> Result<H2Upstream, String> {
     let host = host.to_string();
     let log2 = log.clone();
-    let handle = tokio::spawn(async move { h2_dial(&host, &log2).await });
+    let handle = tokio::spawn(async move { h2_dial(&host, &log2, detach).await });
     // 串发独立跑，超窗只影响本请求。
     match tokio::time::timeout(Duration::from_secs(BUILD_WAIT_SECS), handle).await {
         Err(_) => Err(format!("串发建连硬窗({}s)耗尽, 走兜底", BUILD_WAIT_SECS)),
@@ -453,15 +454,24 @@ async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
 
 /// 建连统一入口：表内候选试完全败才报错，调用方走兜底。
 pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+    dial_upstream_ex(host, log, false).await
+}
+
+/// download 专用：表内拨号但不入公共池，通道交副本池自管。
+pub async fn dial_upstream_detached(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+    dial_upstream_ex(host, log, true).await
+}
+
+async fn dial_upstream_ex(host: &str, log: &LogFn, detach: bool) -> Result<H2Upstream, String> {
     let targets =
         route::dial_targets(host).ok_or_else(|| format!("域名不在路由表({host})"))?;
     if targets.is_empty() {
         return Err(format!("{host} 表内没有可用候选 IP, 走 fallback"));
     }
     if host_class(host) == HostClass::Race {
-        return race_build(host, log).await;
+        return race_build(host, log, detach).await;
     }
-    dial_h2_race(host, log).await
+    dial_h2_race(host, log, detach).await
 }
 
 /// 表外镜像站建通道：真 SNI + 证书不校验 + 固定 h2，先拨 memo 候选，全灭 DoH 现取重拨一轮。
@@ -471,8 +481,26 @@ pub(crate) async fn dial_by_name(
     ips: &[String],
     log: &LogFn,
 ) -> Result<(H2Upstream, Vec<String>, Vec<String>), String> {
+    dial_by_name_ex(host, ips, log, false).await
+}
+
+/// download 专用：表外镜像拨号但不入公共池，通道交副本池自管。
+pub async fn dial_by_name_detached(
+    host: &str,
+    ips: &[String],
+    log: &LogFn,
+) -> Result<(H2Upstream, Vec<String>, Vec<String>), String> {
+    dial_by_name_ex(host, ips, log, true).await
+}
+
+async fn dial_by_name_ex(
+    host: &str,
+    ips: &[String],
+    log: &LogFn,
+    detach: bool,
+) -> Result<(H2Upstream, Vec<String>, Vec<String>), String> {
     if !ips.is_empty() {
-        match dial_name_race(host, ips, log).await {
+        match dial_name_race(host, ips, log, detach).await {
             Ok((up, failed)) => return Ok((up, ips.to_vec(), failed)),
             Err((failed, e)) => {
                 (log)(&format!("[建连] {host} 候选 {failed:?} 全灭: {e}"));
@@ -490,7 +518,7 @@ pub(crate) async fn dial_by_name(
         return Err(format!("{host} 系统 DNS 与 DoH 均未给出可用地址"));
     }
     (log)(&format!("[建连] {host} DoH 现取 {} 个候选", fresh.len()));
-    match dial_name_race(host, &fresh, log).await {
+    match dial_name_race(host, &fresh, log, detach).await {
         Ok((up, failed)) => Ok((up, fresh, failed)),
         Err((failed, e)) => {
             (log)(&format!("[建连] {host} 候选 {failed:?} 全灭: {e}"));
@@ -504,6 +532,7 @@ async fn dial_name_race(
     host: &str,
     ips: &[String],
     log: &LogFn,
+    detach: bool,
 ) -> Result<(H2Upstream, Vec<String>), (Vec<String>, String)> {
     use futures_util::future::select_all;
     let mut futs: Vec<_> = ips
@@ -529,8 +558,13 @@ async fn dial_name_race(
         let (res, _idx, rest) = select_all(futs).await;
         match res {
             Ok((won_ip, up)) => {
-                (log)(&format!("[建连] {host} by-name 首胜 {won_ip}, 入池"));
-                let up = ledger::store_h2(up);
+                let up = if detach {
+                    (log)(&format!("[建连] {host} by-name 首胜 {won_ip}, 交副本池"));
+                    up
+                } else {
+                    (log)(&format!("[建连] {host} by-name 首胜 {won_ip}, 入池"));
+                    ledger::store_h2(up)
+                };
                 return Ok((up, failed));
             }
             Err((ip, e)) => {

@@ -35,6 +35,8 @@ pub struct Tail {
 }
 
 impl Tail {
+    /// 暂下线，保留实现与测试。
+    #[allow(dead_code)]
     pub fn len(&self) -> u64 {
         self.end - self.start
     }
@@ -158,6 +160,8 @@ impl Ledger {
     }
 
     /// 切尾：段终点缩到 new_end（不小于游标，已写不回吐）；余量作为 Tail 返回（0 = 没得切）。
+    /// 暂下线，保留实现与测试。
+    #[allow(dead_code)]
     pub fn shrink(&mut self, holder: u32, new_end: u64) -> Tail {
         let Some(s) = self.spans.iter_mut().find(|s| s.holder == Some(holder)) else {
             return Tail { start: 0, end: 0 };

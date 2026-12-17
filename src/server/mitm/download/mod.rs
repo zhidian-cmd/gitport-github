@@ -2,6 +2,7 @@
 
 pub(crate) mod cache;
 pub(crate) mod channel;
+pub(crate) mod dialpool;
 pub(crate) mod drive;
 pub(crate) mod first_win;
 pub(crate) mod ledger;
@@ -12,12 +13,14 @@ use crate::pool::ledger::H2Upstream;
 use crate::server::upstream::{self};
 use crate::util::LogFn;
 use channel::{Factory, Registry, spawn_chan};
+use dialpool::DialPool;
 use drive::{
-    Wake, WakeFuture, fail_span, on_frame, pump_span, register_frame, retry_span, send_span,
+    Wake, WakeFuture, fail_span, on_frame, pump_span, redial_span, register_frame, retry_span,
+    send_span,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use ledger::{Ledger, Tail};
-use schedule::{plan_cuts, plan_dispatch, deal_spans};
+use schedule::{plan_dispatch, deal_spans};
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -31,8 +34,6 @@ const UI_TICK: Duration = Duration::from_millis(100);
 pub(crate) const HEAD_BUDGET: Duration = Duration::from_secs(20);
 /// K 缺省自动时的硬上限（settings.downloadThreads 可压到 ≤32）。
 pub(crate) const MAX_K: usize = 32;
-/// 自动 K 的最小摊粒：每 64KB 最多一条通道（小文件不多开）。
-const INITIAL_PIECE: u64 = 64 * 1024;
 /// 长时间零进展判失败（120 轮 × 0.5s = 60s）。
 const NO_PROGRESS_ROUNDS: u32 = 120;
 
@@ -181,8 +182,26 @@ pub(crate) fn range_req(
     upstream::get_range(url, from, to.saturating_sub(1), std::iter::empty())
 }
 
-/// 来源清单+探路共用：镜像注册表（on/未标红）→ 直连跟跳（release 会 302 到 release-assets，
-/// 不跟跳只会拿到 302）→ 每源并发向池子要通道。返回 (基础label, url, dial_host, 连接)。
+/// 分段下载专用：机器人拨号但不入公共池——表内走竞速/串发，表外走 memo+by-name（成败簿记回 memo），
+/// 只是跳过 store_h2。通道交给调用方塞进 download 副本池，不受 20s 闲置焚毁。
+pub(crate) async fn dial_detached(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
+    use crate::robot::route_store::{memo_evict, memo_ips, memo_put};
+    if crate::robot::route::dial_targets(host).is_some() {
+        crate::robot::dial_upstream_detached(host, log).await
+    } else {
+        let ips = memo_ips(host);
+        let (up, used, failed) = crate::robot::dial_by_name_detached(host, &ips, log).await?;
+        for ip in &failed {
+            memo_evict(host, ip);
+        }
+        if ips.is_empty() || used != ips {
+            memo_put(host, used);
+        }
+        Ok(up)
+    }
+}
+
+/// 来源清单+探路（首包胜出专用）：镜像注册表 → 直连跟跳 → 每源并发走公共池取通道。
 /// with_mirrors=false 只直连（带 token 的私有包不给镜像）；follow_log=false 不记跟跳行。
 pub(crate) async fn collect_sources(
     url: &str,
@@ -222,9 +241,84 @@ pub(crate) async fn collect_sources(
     .await
 }
 
-/// 跟跳只许同 host 或它的子域，防镜像把请求带到任意域。
-fn follow_allowed(base: &str, new: &str) -> bool {
-    new == base || new.ends_with(&format!(".{base}"))
+/// 建连收齐窗口：第一条通道建好后等 1.5s，期间全建完就提前发车，否则等满即发车（慢源出局）。
+const DIAL_GATHER: Duration = Duration::from_millis(1500);
+
+/// 分段下载来源清单：镜像 + 直连，全部机器人 detached 拨号、并发，建好即入副本池。
+/// 直连不在这里预跟跳——跳转统一交给探测阶段处理（直连镜像都管跳）。
+/// 返回 (基础label, 最终url, dial_host, 连接)。
+async fn collect_detached(
+    url: &str,
+    log: &LogFn,
+    pool: &DialPool,
+) -> Vec<(String, String, String, H2Upstream)> {
+    let mut sources: Vec<(String, String)> = crate::settings::worker_mirrors()
+        .into_iter()
+        .filter(|w| w.on && !w.invalid)
+        .map(|w| (host_of(&w.url), mirror_url(&w.url, &w.template, url)))
+        .collect();
+    sources.push(("直连".to_string(), url.to_string()));
+    let total = sources.len();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<
+        Option<(String, String, String, H2Upstream)>,
+    >(total);
+
+    let mut handles = Vec::new();
+    for (host, murl) in sources {
+        let dial_host = host_of(&murl);
+        let log = log.clone();
+        let pool = pool.clone();
+        let tx = tx.clone();
+        handles.push(tokio::spawn(async move {
+            let up = dial_detached(&dial_host, &log).await;
+            let row = match up {
+                Ok(up) => {
+                    pool.insert(&dial_host, up.clone());
+                    Some((host, murl, dial_host, up))
+                }
+                Err(e) => {
+                    (log)(&format!("[探路] {} 建连失败: {e}", host));
+                    None
+                }
+            };
+            let _ = tx.send(row).await;
+        }));
+    }
+    drop(tx);
+
+    // 收齐：拿到第一条结果后开 1.5s 窗口；全建完提前结束，否则窗口到就发车。
+    let mut built = Vec::new();
+    let mut deadline: Option<tokio::time::Instant> = None;
+    loop {
+        if built.len() >= total {
+            break;
+        }
+        match deadline {
+            Some(dl) => {
+                let remain = dl.saturating_duration_since(tokio::time::Instant::now());
+                if remain.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remain, rx.recv()).await {
+                    Ok(Some(row)) => built.extend(row),
+                    Ok(None) => break,
+                    Err(_) => break, // 窗口到，慢源放弃
+                }
+            }
+            None => match rx.recv().await {
+                Some(row) => {
+                    deadline = Some(tokio::time::Instant::now() + DIAL_GATHER);
+                    built.extend(row);
+                }
+                None => break,
+            },
+        }
+    }
+    // 收齐窗口外的拨号任务就地掐掉，不留后台。
+    for h in &handles {
+        h.abort();
+    }
+    built
 }
 
 /// 直连先跟跳到最终地址（release 会 302 到 release-assets，死守原 host 只拿到 302）；镜像自身 3xx 不在这里处理。
@@ -434,59 +528,59 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
             }
         });
     });
-    // ① 来源清单 + 探路（镜像注册表 + 直连跟跳，各源并发要通道）。
-    let connects = collect_sources(url, true, true, log).await;
+    // ① 建本次私有副本池：直连+镜像全部机器人 detached 拨号，不进公共池、不受 20s 焚毁。
+    // 池句柄随函数返回 drop —— 整池通道随之关闭，不留僵尸连接。
+    let pool = DialPool::new();
+    let connects = collect_detached(url, log, &pool).await;
     struct Built {
         label: String,
-        dial_host: String,
         url: String,
-        /// 池通道（探测与起步共用；连接本体归池子管）。
         up: H2Upstream,
     }
-    let mut built: Vec<Built> = Vec::new();
-    for (host, murl, dial_host, up) in connects {
-        match up {
-            Ok(up) => {
-                let label = if host == "直连" {
-                    format!("直连 {}", up.ip)
-                } else {
-                    host.clone()
-                };
-                built.push(Built {
-                    label,
-                    dial_host,
-                    url: murl,
-                    up,
-                });
-            }
-            Err(e) => (log)(&format!("[探路] {host} 建连失败: {e}")),
-        }
-    }
+    let built: Vec<Built> = connects
+        .into_iter()
+        .map(|(host, murl, _dial_host, up)| {
+            let label = if host == "直连" {
+                format!("直连 {}", up.ip)
+            } else {
+                host
+            };
+            Built { label, url: murl, up }
+        })
+        .collect();
     if built.is_empty() {
+        DialPool::clear_current();
         return Err("没有来源建连成功".to_string());
     }
-    // 探测流去抢首字节（池通道上开流）；探测完连接留在池子里继续服务。
+    // 探测流去抢首字节（副本池通道上开流）；跳转由探测阶段统一跟到底。
     let probe_chans: Vec<(u32, H2Upstream, String)> = built
         .iter()
         .enumerate()
         .map(|(i, b)| (i as u32, b.up.clone(), b.url.clone()))
         .collect();
 
-    // 并发探测：任一来源首帧先到即拿总大小与首片；连接探路期已备好，即刻发车。
-    let probe_out = probe::first_head(probe_chans, log).await?;
+    // 并发探测：256KB 试探片，遇跳转机器人重拨重跑，取到首个真实首帧拿总大小与首片。
+    let probe_out = probe::first_head(probe_chans, &pool, log).await;
     // 探测期取消：主循环还没起，此处认领标志就地收尾。
     if cancelled() {
         let _ = std::fs::remove_dir_all(cache::cache_dir());
+        DialPool::clear_current();
         set_status(|s| {
             s.running = false;
             s.stage = "已取消".to_string();
         });
         return Ok(());
     }
+    let probe_out = match probe_out {
+        Ok(p) => p,
+        Err(e) => {
+            DialPool::clear_current();
+            return Err(e);
+        }
+    };
     let total = probe_out.total;
     let head = probe_out.head;
     let name = probe_out.name;
-    let first_src = probe_out.first_src as usize;
 
     // ② 目标 + 缓存 + 首片 + 账本。文件名优先用服务器给的，取不到才退回 URL 末段。
     let full_path = target_path_named_or_url(path, url, name.as_deref())?;
@@ -496,12 +590,26 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
     TOTAL_DONE.store(head.len() as u64, Ordering::Relaxed);
     let mut ledger = Ledger::new(head.len() as u64, total);
 
-    // ③ 起步均分：每个活源一段，起步不看线程数——活着的镜像闲置就是浪费速度。
-    let by_size = (total / INITIAL_PIECE).max(1) as usize; // 仅 K=0 自动档时当扩容天花板
-    let k = crate::settings::download_threads() as usize;
-    let max_chans = if k > 0 { k.min(MAX_K) } else { by_size.min(MAX_K) };
-    // 段与来源按天然顺序对齐——首响应者与源快慢无关。
-    let n0 = built.len();
+    // ③ 探测存活的源：url/dial_host/通道/爬坡全用跟跳后的终值；探测失败的源出局。
+    // 每条存活通道带自己的首字节爬坡入副本池（探测阶段已 insert 终值 host）。
+    let mut alive: Vec<(String, String, String, u64)> = Vec::new();
+    for (b, s) in built.iter().zip(probe_out.sources.iter()) {
+        if let Some((url, dial_host, _up, ttfb)) = s {
+            alive.push((b.label.clone(), url.clone(), dial_host.clone(), *ttfb));
+        } else {
+            (log)(&format!("[下载器] {} 探测失败, 出局", b.label));
+        }
+    }
+    if alive.is_empty() {
+        DialPool::clear_current();
+        return Err("没有来源拿到真实首帧".to_string());
+    }
+    // 段失败重派的上限：以存活源数为界，不让单一源无限堆叠。
+    let max_chans = alive.len().max(1);
+
+    // ④ 起步均分：每个存活源一段，不测速——活着的镜像闲置就是浪费。
+    // 段与来源按天然顺序对齐。
+    let n0 = alive.len();
     ledger.seed(deal_spans(head.len() as u64, total, n0 as u32));
     (log)(&format!(
         "[下载器] 总 {total}B, 首片 {}B, 起步均分 {} 段",
@@ -509,16 +617,15 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         ledger.spans().len()
     ));
 
-    // ④ 建来源工厂字典，写入大字典 Registry（连接本体归池子，工厂只管自己的流）。
-    let factories: Vec<Factory> = built
+    // ⑤ 建来源工厂字典，写入大字典 Registry（通道本体在副本池，工厂只管自己的流）。
+    let factories: Vec<Factory> = alive
         .into_iter()
-        .enumerate()
-        .map(|(i, b)| Factory {
-            label: b.label,
-            dial_host: b.dial_host,
-            url: b.url,
+        .map(|(label, url, dial_host, ttfb)| Factory {
+            label,
+            dial_host,
+            url,
             built_round: 0,
-            ramp_ms: if i == first_src { probe_out.ttfb_ms } else { 0 },
+            ramp_ms: ttfb,
             fail_count: 0,
             last_rate: 0.0,
             done_bytes: 0,
@@ -532,19 +639,15 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         .take(n0)
         .map(|s| (s.start, s.end))
         .collect();
+    (log)(&format!("[下载器] 首片 {}B 已入账", head.len()));
     let mut wakes: FuturesUnordered<WakeFuture> = FuturesUnordered::new();
     for (si, (start, _end)) in initial.iter().enumerate() {
-        // 工厂主连接探路期已备好：起步通道克隆发送句柄即开流，零等待零重拨。
+        // 副本池通道探测期已备好：起步直接开流，零等待零重拨。
         let id = spawn_chan(&mut reg, si);
-        if si == first_src {
-            (log)(&format!("[下载器] 首片 {}B 已入账（不进速度采样）", head.len()));
-        }
         assert!(ledger.assign(*start, id), "起步指派失败");
         start_span(&mut ledger, &mut reg, id, *start)?;
-        let gen = reg.find(id).unwrap().lock().unwrap().gen;
-        schedule_sample(id, gen, &mut wakes);
     }
-    // 给每条有段的流发首个 Range 请求（host 交给 probe::open_source 现取连接开流）。
+    // 给每条有段的流发首个 Range 请求（通道从副本池按 host 现取）。
     for arc in reg.all() {
         pump_span(&arc, &mut wakes, log);
     }
@@ -556,16 +659,11 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
         s.channels = source_infos(&reg);
     });
 
-    // ⑤ 主循环：读帧 → 写盘 + 记账（同步）；tick → 调度 + 算速。
-    let t0_run = Instant::now();
+    // ⑥ 主循环：读帧 → 写盘 + 记账（同步）；tick → 巡检。测速/切尾/扩容一律不做。
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut no_progress_rounds = 0u32;
     let mut last_done = 0u64;
-// 修正只跑一次：起跑闸门过线后的第一拍执行，之后不再反复切（反复切是碎段循环的源头）。
-let mut rebalanced = false;
-// 修正落定时刻：扩容在修正后 1s 才开——让切尾派发先稳定成一拍样本再决策。
-let mut corrected_at: Option<Instant> = None;
     loop {
         tokio::select! {
             Some(wake) = wakes.next() => {
@@ -600,31 +698,41 @@ let mut corrected_at: Option<Instant> = None;
                             Ok(resp) => {
                                 let status = resp.status();
                                 if status != http::StatusCode::PARTIAL_CONTENT {
-                                    // 镜像同域跟跳：3xx 的 Location 是同 host/子域就改 URL 重发。
+                                    // 跳转：作废这条通道连同爬坡，只留 Location 让机器人重拨重跑那片。
+                                    // 直连、镜像一视同仁；不再限同 host/子域——镜像跳 CDN 也要能活。
                                     let loc = resp.headers().get(http::header::LOCATION)
                                         .and_then(|v| v.to_str().ok()).map(str::to_string);
-                                    let hops = {
-                                        let g = arc.lock().unwrap();
-                                        g.reconnects
-                                    };
+                                    let hops = arc.lock().unwrap().reconnects;
                                     let jumped = if status.is_redirection() && hops < 3 {
                                         loc.and_then(|loc| {
-                                            let cur = arc.lock().unwrap().url.clone();
-                                            let new_url = resolve_location(&cur, &loc);
-                                            let host = host_of(&new_url);
-                                            if follow_allowed(&host_of(&cur), &host) {
+                                            let (cur_url, cur_host) = {
+                                                let g = arc.lock().unwrap();
+                                                (g.url.clone(), g.dial_host.clone())
+                                            };
+                                            let new_url = resolve_location(&cur_url, &loc);
+                                            let new_host = host_of(&new_url);
+                                            if new_host.is_empty() {
+                                                return None;
+                                            }
+                                            // 作废旧通道 + 爬坡；账本游标不动，重跑从游标续传。
+                                            if let Some(pool) = DialPool::current() {
+                                                pool.invalidate_host(&cur_host);
+                                            }
+                                            {
                                                 let mut g = arc.lock().unwrap();
+                                                g.ttfb_ms = None; // 爬坡作废
+                                                g.ever_out = false;
                                                 g.url = new_url;
-                                                g.dial_host = host;
+                                                g.dial_host = new_host.clone();
                                                 g.reconnects += 1;
-                                                (log)(&format!("[下载器] {} 跟跳 (第 {} 跳)",
-                                                    g.label, g.reconnects));
-                                                Some(())
-                                            } else { None }
-                                        }).is_some()
-                                    } else { false };
-                                    if jumped {
-                                        pump_span(&arc, &mut wakes, log);
+                                                (log)(&format!("[下载器] {} 跳转 {} (第 {} 跳), 重拨重跑",
+                                                    g.label, new_host, g.reconnects));
+                                            }
+                                            Some(new_host)
+                                        })
+                                    } else { None };
+                                    if let Some(new_host) = jumped {
+                                        redial_span(id, gen, &new_host, &mut wakes, log);
                                     } else {
                                         fail_span(&mut ledger, &mut reg, id,
                                             &format!("期望 206 实得 {status}"), &log);
@@ -647,16 +755,6 @@ let mut corrected_at: Option<Instant> = None;
                         // 一帧到达：同步写盘 + 账本推进 + 记账，无消息、无 await 间隙。
                         on_frame(&mut ledger, &mut reg, &mut wakes, id, gen, body, frame, &log);
                     }
-                    Wake::Sample(id, gen) => {
-                        // 该流的独立测速定时器到点：只在代次仍对时算这一条，算完续挂下一拍。
-                        let still = reg
-                            .find(id)
-                            .map(|a| a.lock().unwrap().gen == gen)
-                            .unwrap_or(false);
-                        if still && sample_one(id, &mut reg, &mut ledger, &log) {
-                            schedule_sample(id, gen, &mut wakes);
-                        }
-                    }
                 }
                 if ledger.is_complete() {
                     break;
@@ -667,6 +765,7 @@ let mut corrected_at: Option<Instant> = None;
                 // 中途取消：置位即停——清分片缓存、状态置已取消（与失败同款留着可见）。
                 if cancelled() {
                     let _ = std::fs::remove_dir_all(cache::cache_dir());
+                    DialPool::clear_current();
                     set_status(|s| {
                         s.running = false;
                         s.stage = "已取消".to_string();
@@ -674,8 +773,6 @@ let mut corrected_at: Option<Instant> = None;
                     return Ok(());
                 }
                 let done = ledger.done();
-                // 测速已下放到各流自己的定时器（Wake::Sample），这里只做调度与巡检；静默回收是闸门兜底，不受其限。
-                reclaim_silent(&mut ledger, &mut reg, &log);
                 set_status(|s| {
                     s.done = done;
                     s.percent = if s.total > 0 { done as f64 / s.total as f64 * 100.0 } else { 0.0 };
@@ -691,40 +788,22 @@ let mut corrected_at: Option<Instant> = None;
                 } else {
                     no_progress_rounds += 1;
                     if no_progress_rounds >= NO_PROGRESS_ROUNDS {
+                        DialPool::clear_current();
                         return Err(format!(
                             "长时间无进展（{} 轮约 {} 秒落盘停在 {}B）",
                             no_progress_rounds, no_progress_rounds / 2, done
                         ));
                     }
                 }
-                // 起跑闸门：爬坡期的速度是慢启动假象，不修；拖过 3s 还没首字节的按僵尸交静默回收。
-                let max_ttfb = reg
-                    .all()
-                    .iter()
-                    .filter_map(|a| a.lock().unwrap().ttfb_ms)
-                    .max()
-                    .unwrap_or(0);
-                let gate_ms = 1500u64 + max_ttfb.min(3000);
-                if !rebalanced && t0_run.elapsed().as_millis() as u64 >= gate_ms {
-                    // 规则① 修正：切尾（账本缩段即全部，不碰文件）——整个任务只修这一次。
-                    rebalance(&mut ledger, &mut reg, &mut wakes, max_chans, log);
-                    rebalanced = true;
-                    corrected_at = Some(Instant::now());
-                }
-                // 规则② 扩容：修正落定 1s 后才开（让切尾派发先稳定成一拍样本），循环切最臃肿补满 K。
-                if corrected_at
-                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
-                {
-                    expand(&mut ledger, &mut reg, &mut wakes, max_chans, log);
-                }
-                // 派发兜底：巡检拍也派一次——回收/冻结留下的无主尾巴可能已无唤醒来派。
+                // 段失败留下的无主尾巴交给空闲通道重派（跑通必需，非测速修正）。
                 dispatch_idle(&mut ledger, &mut reg, &mut wakes, max_chans, log);
             }
         }
     }
 
-    // ⑥ 收尾：合并前校验，缺口/重叠/总长不符在动目标文件前精确报错，不写半个坏文件。
+    // ⑦ 收尾：合并前校验，缺口/重叠/总长不符在动目标文件前精确报错，不写半个坏文件。
     let written = cache::merge(&full_path, total)?;
+    DialPool::clear_current();
     // 拼装成功即清分片缓存，垃圾不隔夜（失败路径保留分片供排障）。
     let _ = std::fs::remove_dir_all(cache::cache_dir());
     (log)(&format!("[下载器] 完成: {} ({written}B)", full_path.display()));
@@ -750,142 +829,6 @@ fn dispatch_idle(
 ) {
     while let Some((start, end, _cursor)) = ledger.largest_unowned() {
         if !dispatch_tail(ledger, reg, wakes, Tail { start, end }, k, log) {
-            break;
-        }
-    }
-}
-
-/// 首字节静默回收：管"从头到尾没吭声"的持段通道（零速冻结管吐过之后、僵尸判定管断流之后）；
-/// 宽限 = max(2s, 2×爬坡) 覆盖慢拨号+慢首包；不受起跑闸门限制——它是闸门的兜底回收者。
-fn reclaim_silent(ledger: &mut Ledger, reg: &mut Registry, log: &LogFn) {
-    for arc in reg.all() {
-        let g = arc.lock().unwrap();
-        if g.ttfb_ms.is_some() || ledger.holder_span(g.id).is_none() {
-            continue; // 吐过首字节的归零速冻结管；没持段的不归它管
-        }
-        let Some(given) = g.given_at else { continue };
-        let src = g.src;
-        let grace_ms = (reg.sources[src].ramp_ms * 2).max(2000);
-        if given.elapsed().as_millis() as u64 <= grace_ms {
-            continue;
-        }
-        let id = g.id;
-        drop(g);
-        fail_span(ledger, reg, id, &format!("首字节超时(宽限 {grace_ms}ms)"), log);
-    }
-}
-
-/// 规则① 切尾：账本缩段即全部，文件不动（帧按新终点自停），磁盘长度 == 账本游标不破坏。
-fn rebalance(
-    ledger: &mut Ledger,
-    reg: &mut Registry,
-    wakes: &mut FuturesUnordered<WakeFuture>,
-    k: usize,
-    log: &LogFn,
-) {
-    let mut cands: Vec<schedule::ChanView> = Vec::new();
-    for arc in reg.all() {
-        let g = arc.lock().unwrap();
-        if let Some((_start, end, cursor)) = ledger.holder_span(g.id) {
-            if g.rate() > 0.0 {
-                cands.push(schedule::ChanView {
-                    id: g.id,
-                    speed: g.rate(),
-                    remain: end - cursor,
-                    pos: cursor,
-                    ramp_ms: reg.sources[g.src].ramp_ms,
-                });
-            }
-        }
-    }
-    // 对齐线锚定全场最小 ect，不碰总剩余（会被无主尾巴撑大）。
-    for (id, cut) in plan_cuts(&cands) {
-        let Some(arc) = reg.find(id) else { continue };
-        let tail = ledger.shrink(id, cut);
-        if tail.len() == 0 {
-            continue;
-        }
-        let label = arc.lock().unwrap().label.clone();
-        dispatch_tail(ledger, reg, wakes, tail, k, log);
-        (log)(&format!("[下载器] {label} 切尾 → [{}, {})", tail.start, tail.end));
-    }
-}
-
-/// 规则② 扩容：在传条目数（= 当前同时在传段数，传完即清）不满 K 就继续切；每轮切剩余÷速度最大者，
-/// 剩余 > 全场最小地板×2 才动刀（地板=爬坡×速度取最小防碎切），切量对齐全场最小 ect；排队赢则尾巴留账本收工。
-fn expand(
-    ledger: &mut Ledger,
-    reg: &mut Registry,
-    wakes: &mut FuturesUnordered<WakeFuture>,
-    k: usize,
-    log: &LogFn,
-) {
-    if reg.len() >= k {
-        return;
-    }
-    // 防堆叠计数本轮清零：估速按 人均÷(1+本轮已建数) 递减，只约束这一轮。
-    for s in &mut reg.sources {
-        s.built_round = 0;
-    }
-    // 全场最小地板：有速度且持段的流里取最小（速度本拍内不变，算一次）。
-    let mut min_accept: Option<u64> = None;
-    for arc in reg.all() {
-        let (id, rate, src) = {
-            let g = arc.lock().unwrap();
-            (g.id, g.rate(), g.src)
-        };
-        if rate <= 0.0 || ledger.holder_span(id).is_none() {
-            continue;
-        }
-        let floor = schedule::expand_min_remain(reg.sources[src].ramp_ms, rate);
-        min_accept = Some(min_accept.map_or(floor, |m: u64| m.min(floor)));
-    }
-    let Some(min_accept) = min_accept else { return };
-    while reg.len() < k {
-        // 每轮重新快照：捐赠通道被切尾、空闲通道接了尾巴，最大者会变。
-        let mut holders: Vec<(u32, f64, u64, u64)> = Vec::new(); // (id, 速度, 剩余, 爬坡ms)
-        for arc in reg.all() {
-            let g = arc.lock().unwrap();
-            let rate = g.rate();
-            if rate <= 0.0 {
-                continue; // 没速度样本不参选——不用假速度
-            }
-            if let Some((_start, end, cursor)) = ledger.holder_span(g.id) {
-                holders.push((g.id, rate, end - cursor, reg.sources[g.src].ramp_ms));
-            }
-        }
-        if holders.is_empty() {
-            break;
-        }
-        // 切尾按修正期同款公式对齐全场最小 ect；最大者（剩余÷速度）先挨刀。
-        let min_ect = holders
-            .iter()
-            .map(|&(_, rate, remain, ramp)| schedule::ect(remain, 0, rate, ramp))
-            .fold(f64::INFINITY, f64::min);
-        let Some(&(id, rate, _remain, ramp)) = holders
-            .iter()
-            .max_by(|a, b| {
-                let ea = a.2 as f64 / a.1;
-                let eb = b.2 as f64 / b.1;
-                ea.total_cmp(&eb)
-            })
-        else {
-            break;
-        };
-        let Some((_start, end, cursor)) = ledger.holder_span(id) else { break };
-        let remain = end - cursor;
-        if (remain as f64) <= min_accept as f64 * 2.0 {
-            break; // 剩余不值一刀了
-        }
-        // 切尾 = (自身ect−最小ect)×速度：捐赠者留下 min_ect 的产出，全场向最快完工时刻对齐。
-        let produce_secs = (min_ect - ramp as f64 / 1000.0).max(0.0);
-        let cut_end = cursor + (produce_secs * rate) as u64;
-        let tail = ledger.shrink(id, cut_end);
-        if tail.len() == 0 {
-            break;
-        }
-        // 建连/空闲赢=继续切下一刀；排队赢=尾巴留账本，本轮收工。
-        if !dispatch_tail(ledger, reg, wakes, tail, k, log) {
             break;
         }
     }
@@ -962,8 +905,6 @@ fn dispatch_tail(
                     return false;
                 }
                 if let Some(arc) = reg.find(id) {
-                    let gen = arc.lock().unwrap().gen;
-                    schedule_sample(id, gen, wakes);
                     pump_span(&arc, wakes, log);
                 }
                 true
@@ -1028,67 +969,6 @@ fn start_span(ledger: &mut Ledger, reg: &Registry, id: u32, start: u64) -> Resul
     g.body = None;
     g.file = Some(f);
     Ok(())
-}
-
-/// 挂测速定时器：每 500ms 发 Sample(id, gen)；条目已清（find 不到）或换段（gen 变）由 Sample 臂自检不续挂。
-fn schedule_sample(id: u32, gen: u64, wakes: &mut FuturesUnordered<WakeFuture>) {
-    wakes.push(Box::pin(async move {
-        tokio::time::sleep(TICK).await;
-        Wake::Sample(id, gen)
-    }));
-}
-
-/// 单条流采样：按账本游标差算速度、记 TTFB、判零速冻结；返回是否值得续挂定时器。
-fn sample_one(
-    id: u32,
-    reg: &mut Registry,
-    ledger: &mut Ledger,
-    log: &LogFn,
-) -> bool {
-    let Some(arc) = reg.find(id) else { return false };
-    let Some((_start, end, cursor)) = ledger.holder_span(id) else { return false };
-    // 游标到段尾即按正常完工结案：若等下一帧才触发收尾，慢镜像期间零产出会被三击冤杀。
-    if cursor >= end {
-        ledger.complete_span(id);
-        crate::server::mitm::download::channel::retire_chan(reg, id);
-        return false;
-    }
-    // 单锁采全量：游标差 → 连击计数。速度不在这里算（rate() 直接读账本真值 written）。
-    let new_streak = {
-        let mut g = arc.lock().unwrap();
-        let delta = cursor.saturating_sub(g.last_pos);
-        g.last_pos = cursor;
-        let s = if g.ever_out && delta == 0 { g.zero_streak + 1 } else { 0 };
-        g.zero_streak = s;
-        s
-    };
-    // 三击协议：第 1、2 拍只警告（中途回字节清零重计），第 3 拍冻结重派。
-    if new_streak == 1 || new_streak == 2 {
-        let label = arc.lock().unwrap().label.clone();
-        (log)(&format!("[下载器] {label} 零速(第 {new_streak} 次)"));
-        return true; // 再观察一拍
-    }
-    if new_streak >= 3 {
-        // 零速三击：余量用 release 原样退回（段不动、游标保留，下个持有者从游标续传）；
-        // 不能 shrink+complete+insert_unowned——游标=段起点时尾巴与零长残段同起点必被拒，整段字节从账本消失。
-        let remain = end - cursor;
-        {
-            let mut g = arc.lock().unwrap();
-            g.file = None;
-            g.body = None;
-        }
-        ledger.release(id);
-        let si = reg.find_src(id).map(|(si, _)| si);
-        crate::server::mitm::download::channel::retire_chan(reg, id);
-        // 冻结源退出派发候选：源级估速清零（retire 会落非零稳态均值，必须在其后）。
-        if let Some(si) = si {
-            reg.sources[si].last_rate = 0.0;
-        }
-        let label = arc.lock().unwrap().label.clone();
-        (log)(&format!("[下载器] {label} 零速三击: 余量 {remain}B 交回重派"));
-        return false; // 段已了结，不再续测
-    }
-    true
 }
 
 #[cfg(test)]

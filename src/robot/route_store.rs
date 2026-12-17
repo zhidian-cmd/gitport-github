@@ -119,26 +119,41 @@ pub(crate) fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(T
         }
     }
 
-    // intentTable：总机分诊表，人手可改。坏行丢弃但不标 salvaged——绝不为清理手改表而写盘。
-    // 四键之一、patterns 非空才算有效行；整段坏/缺由 serial_load 用代码默认表兜底。
+    // intentTable：总机分诊表，人手可改。对象形式：键=去向四键之一，值=网址模式数组。
+    // 坏行丢弃但不标 salvaged——绝不为清理手改表而写盘；整段坏/缺由 serial_load 用代码默认表兜底。
     if let Some(value) = obj.get("intentTable") {
-        match serde_json::from_value::<Vec<IntentRow>>(value.clone()) {
-            Ok(rows) => {
-                for r in rows {
-                    let intent = r.intent.trim();
-                    if !matches!(intent, "intercept" | "download" | "cache" | "shard")
-                        || r.patterns.is_empty()
-                    {
-                        say("[串发] routes[intentTable] 非法行丢弃".into());
-                        continue;
-                    }
+        if let Some(map) = value.as_object() {
+            // 先收合法行，再按固定四键顺序输出：serde_json::Map 无序，
+            // 直接遍历会让表顺序（及写回顺序）随字母序漂移，影响分诊优先级。
+            let mut found: Vec<(String, Vec<String>)> = Vec::new();
+            for (intent, pats) in map {
+                let intent = intent.trim();
+                let patterns: Vec<String> = match pats.as_array() {
+                    Some(a) => a
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                        .map(str::to_string)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                if !matches!(intent, "intercept" | "download" | "cache" | "shard")
+                    || patterns.is_empty()
+                {
+                    say("[串发] routes[intentTable] 非法行丢弃".into());
+                    continue;
+                }
+                found.push((intent.to_string(), patterns));
+            }
+            for intent in ["intercept", "download", "cache", "shard"] {
+                if let Some((_, patterns)) = found.iter().find(|(k, _)| k == intent) {
                     doc.intent_table.push(IntentRow {
                         intent: intent.to_string(),
-                        patterns: r.patterns,
+                        patterns: patterns.clone(),
                     });
                 }
             }
-            Err(e) => say(format!("[串发] routes[intentTable] 段写坏({e}), 回默认表")),
+        } else {
+            say("[串发] routes[intentTable] 段写坏(应为对象), 回默认表".into());
         }
     }
 
@@ -211,21 +226,18 @@ pub(crate) fn encode_routes() -> String {
         parts.push(format!("  \"routes\": {{\n    \"content\": [{}]\n  }}", list.join(", ")));
     }
 
-    // intentTable 总机分诊表：从内存当前表写回，人手可编辑；空表不写键（缺键=回默认表）。
+    // intentTable 总机分诊表：对象形式，键=去向、值=模式数组；从内存当前表写回。
+    // 空表不写键（缺键=回默认表）。
     let intents = crate::intent::rows_snapshot();
     if !intents.is_empty() {
         let rows: Vec<String> = intents
             .iter()
             .map(|r| {
                 let pats: Vec<String> = r.patterns.iter().map(json_of).collect();
-                format!(
-                    "    {{\n      \"intent\": {},\n      \"patterns\": [{}]\n    }}",
-                    json_of(&r.intent),
-                    pats.join(", ")
-                )
+                format!("    {}: [{}]", json_of(&r.intent), pats.join(", "))
             })
             .collect();
-        parts.push(format!("  \"intentTable\": [\n{}\n  ]", rows.join(",\n")));
+        parts.push(format!("  \"intentTable\": {{\n{}\n  }}", rows.join(",\n")));
     }
 
     // memo 运行记忆：host 为键一行一 host（与 ips 段逐字段排版区分），人手可编辑。

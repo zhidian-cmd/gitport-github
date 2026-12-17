@@ -516,8 +516,8 @@ async fn cached_for_host_matches_bracketed_host_rule() {
     assert_eq!(got.id, id, "应取到池里那条通道");
 
     // 被括号排除的子域：不能复用（否则排除项白写，请求会被送给不服务它的通道）。
-    let blocked = cached_for_host("camo.githubusercontent.com");
-    assert!(blocked.is_none(), "camo 在括号排除名单里，不应命中这条通道");
+    let blocked = cached_for_host("render.githubusercontent.com");
+    assert!(blocked.is_none(), "render 在括号排除名单里，不应命中这条通道");
 
     let _ = lock(conn_pool()).remove(&id);
 }
