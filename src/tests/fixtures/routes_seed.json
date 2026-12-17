@@ -2,688 +2,378 @@
   "ips": [
     {
       "ip": "140.82.112.3",
-      "hosts": [
-        "github.com",
-        "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"
-      ]
+      "hosts": ["github.com", "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"]
     },
     {
       "ip": "140.82.112.4",
-      "hosts": [
-        "github.com",
-        "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"
-      ]
+      "hosts": ["github.com", "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"]
     },
     {
       "ip": "140.82.113.3",
-      "hosts": [
-        "github.com",
-        "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"
-      ]
+      "hosts": ["github.com", "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"]
     },
     {
       "ip": "140.82.113.4",
-      "hosts": [
-        "github.com",
-        "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"
-      ]
+      "hosts": ["github.com", "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"]
     },
     {
       "ip": "140.82.114.3",
-      "hosts": [
-        "github.com",
-        "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"
-      ]
+      "hosts": ["github.com", "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"]
     },
     {
       "ip": "140.82.114.4",
-      "hosts": [
-        "github.com",
-        "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"
-      ]
+      "hosts": ["github.com", "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"]
     },
     {
       "ip": "140.82.116.3",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "140.82.116.4",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "140.82.121.3",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "140.82.121.4",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.207.73.82",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.27.177.113",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.27.177.114",
-      "hosts": [
-        "github.com",
-        "codeload.github.com"
-      ]
+      "hosts": ["github.com", "codeload.github.com"]
     },
     {
       "ip": "20.200.245.247",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.200.245.248",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.205.243.166",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.205.243.167",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.205.243.168",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.26.156.215",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.201.28.151",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.233.83.145",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.87.245.0",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "4.237.22.38",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "4.228.31.150",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "4.208.26.197",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "172.182.252.133",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.6.7.17",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.254.76.112",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "4.234.47.112",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "20.247.166.64",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "4.158.254.48",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "4.159.108.160",
-      "hosts": [
-        "github.com"
-      ]
+      "hosts": ["github.com"]
     },
     {
       "ip": "140.82.112.5",
-      "hosts": [
-        "api.github.com"
-      ]
+      "hosts": ["api.github.com"]
     },
     {
       "ip": "140.82.112.6",
-      "hosts": [
-        "api.github.com"
-      ]
+      "hosts": ["api.github.com"]
     },
     {
       "ip": "140.82.113.5",
-      "hosts": [
-        "api.github.com"
-      ]
+      "hosts": ["api.github.com"]
     },
     {
       "ip": "140.82.113.6",
-      "hosts": [
-        "api.github.com"
-      ]
+      "hosts": ["api.github.com"]
     },
     {
       "ip": "140.82.114.5",
-      "hosts": [
-        "api.github.com"
-      ]
+      "hosts": ["api.github.com"]
     },
     {
       "ip": "140.82.114.6",
-      "hosts": [
-        "api.github.com"
-      ]
+      "hosts": ["api.github.com"]
     },
     {
       "ip": "20.27.177.116",
-      "hosts": [
-        "api.github.com"
-      ]
+      "hosts": ["api.github.com"]
     },
     {
       "ip": "20.200.245.245",
-      "hosts": [
-        "api.github.com"
-      ]
+      "hosts": ["api.github.com"]
     },
     {
       "ip": "20.26.156.210",
-      "hosts": [
-        "api.github.com"
-      ]
+      "hosts": ["api.github.com"]
     },
     {
       "ip": "140.82.112.21",
-      "hosts": [
-        "viewscreen.githubusercontent.com",
-        "objects-origin.githubusercontent.com",
-        "api.mcp.github.com",
-        "notebooks.githubusercontent.com",
-        "render.githubusercontent.com",
-        "cloud-camo.githubusercontent.com",
-        "github-production-user-asset-6210df1e.githubusercontent.com",
-        "experiments.githubusercontent.com",
-        "github.githubusercontent.com"
-      ]
+      "hosts": ["viewscreen.githubusercontent.com", "objects-origin.githubusercontent.com", "api.mcp.github.com", "notebooks.githubusercontent.com", "render.githubusercontent.com", "cloud-camo.githubusercontent.com", "github-production-user-asset-6210df1e.githubusercontent.com", "experiments.githubusercontent.com", "github.githubusercontent.com"]
     },
     {
       "ip": "140.82.112.22",
-      "hosts": [
-        "viewscreen.githubusercontent.com",
-        "objects-origin.githubusercontent.com",
-        "api.mcp.github.com",
-        "notebooks.githubusercontent.com",
-        "render.githubusercontent.com",
-        "cloud-camo.githubusercontent.com",
-        "github-production-user-asset-6210df1e.githubusercontent.com",
-        "experiments.githubusercontent.com",
-        "github.githubusercontent.com"
-      ]
+      "hosts": ["viewscreen.githubusercontent.com", "objects-origin.githubusercontent.com", "api.mcp.github.com", "notebooks.githubusercontent.com", "render.githubusercontent.com", "cloud-camo.githubusercontent.com", "github-production-user-asset-6210df1e.githubusercontent.com", "experiments.githubusercontent.com", "github.githubusercontent.com"]
     },
     {
       "ip": "140.82.113.21",
-      "hosts": [
-        "viewscreen.githubusercontent.com",
-        "objects-origin.githubusercontent.com",
-        "api.mcp.github.com",
-        "notebooks.githubusercontent.com",
-        "render.githubusercontent.com",
-        "cloud-camo.githubusercontent.com",
-        "github-production-user-asset-6210df1e.githubusercontent.com",
-        "experiments.githubusercontent.com",
-        "github.githubusercontent.com"
-      ]
+      "hosts": ["viewscreen.githubusercontent.com", "objects-origin.githubusercontent.com", "api.mcp.github.com", "notebooks.githubusercontent.com", "render.githubusercontent.com", "cloud-camo.githubusercontent.com", "github-production-user-asset-6210df1e.githubusercontent.com", "experiments.githubusercontent.com", "github.githubusercontent.com"]
     },
     {
       "ip": "140.82.113.22",
-      "hosts": [
-        "viewscreen.githubusercontent.com",
-        "objects-origin.githubusercontent.com",
-        "api.mcp.github.com",
-        "notebooks.githubusercontent.com",
-        "render.githubusercontent.com",
-        "cloud-camo.githubusercontent.com",
-        "github-production-user-asset-6210df1e.githubusercontent.com",
-        "experiments.githubusercontent.com",
-        "github.githubusercontent.com"
-      ]
+      "hosts": ["viewscreen.githubusercontent.com", "objects-origin.githubusercontent.com", "api.mcp.github.com", "notebooks.githubusercontent.com", "render.githubusercontent.com", "cloud-camo.githubusercontent.com", "github-production-user-asset-6210df1e.githubusercontent.com", "experiments.githubusercontent.com", "github.githubusercontent.com"]
     },
     {
       "ip": "140.82.114.21",
-      "hosts": [
-        "viewscreen.githubusercontent.com",
-        "objects-origin.githubusercontent.com",
-        "api.mcp.github.com",
-        "notebooks.githubusercontent.com",
-        "render.githubusercontent.com",
-        "cloud-camo.githubusercontent.com",
-        "github-production-user-asset-6210df1e.githubusercontent.com",
-        "experiments.githubusercontent.com",
-        "github.githubusercontent.com"
-      ]
+      "hosts": ["viewscreen.githubusercontent.com", "objects-origin.githubusercontent.com", "api.mcp.github.com", "notebooks.githubusercontent.com", "render.githubusercontent.com", "cloud-camo.githubusercontent.com", "github-production-user-asset-6210df1e.githubusercontent.com", "experiments.githubusercontent.com", "github.githubusercontent.com"]
     },
     {
       "ip": "140.82.114.22",
-      "hosts": [
-        "viewscreen.githubusercontent.com",
-        "objects-origin.githubusercontent.com",
-        "api.mcp.github.com",
-        "notebooks.githubusercontent.com",
-        "render.githubusercontent.com",
-        "cloud-camo.githubusercontent.com",
-        "github-production-user-asset-6210df1e.githubusercontent.com",
-        "experiments.githubusercontent.com",
-        "github.githubusercontent.com"
-      ]
+      "hosts": ["viewscreen.githubusercontent.com", "objects-origin.githubusercontent.com", "api.mcp.github.com", "notebooks.githubusercontent.com", "render.githubusercontent.com", "cloud-camo.githubusercontent.com", "github-production-user-asset-6210df1e.githubusercontent.com", "experiments.githubusercontent.com", "github.githubusercontent.com"]
     },
     {
       "ip": "20.205.243.161",
-      "hosts": [
-        "uploads.github.com"
-      ]
+      "hosts": ["uploads.github.com"]
     },
     {
       "ip": "20.26.156.213",
-      "hosts": [
-        "uploads.github.com"
-      ]
+      "hosts": ["uploads.github.com"]
     },
     {
       "ip": "4.249.131.160",
-      "hosts": [
-        "copilot-proxy.githubusercontent.com"
-      ]
+      "hosts": ["copilot-proxy.githubusercontent.com"]
     },
     {
       "ip": "20.199.39.224",
-      "hosts": [
-        "copilot-proxy.githubusercontent.com"
-      ]
+      "hosts": ["copilot-proxy.githubusercontent.com"]
     },
     {
       "ip": "185.199.108.153",
-      "hosts": [
-        "github.io",
-        "desktop.github.com",
-        "pages.github.com",
-        "skills.github.com",
-        "archiveprogram.github.com",
-        "socialimpact.github.com"
-      ]
+      "hosts": ["github.io", "desktop.github.com", "pages.github.com", "skills.github.com", "archiveprogram.github.com", "socialimpact.github.com"]
     },
     {
       "ip": "185.199.109.153",
-      "hosts": [
-        "github.io",
-        "desktop.github.com",
-        "pages.github.com",
-        "skills.github.com",
-        "archiveprogram.github.com",
-        "socialimpact.github.com"
-      ]
+      "hosts": ["github.io", "desktop.github.com", "pages.github.com", "skills.github.com", "archiveprogram.github.com", "socialimpact.github.com"]
     },
     {
       "ip": "185.199.110.153",
-      "hosts": [
-        "github.io",
-        "desktop.github.com",
-        "pages.github.com",
-        "skills.github.com",
-        "archiveprogram.github.com",
-        "socialimpact.github.com"
-      ]
+      "hosts": ["github.io", "desktop.github.com", "pages.github.com", "skills.github.com", "archiveprogram.github.com", "socialimpact.github.com"]
     },
     {
       "ip": "185.199.111.153",
-      "hosts": [
-        "github.io",
-        "desktop.github.com",
-        "pages.github.com",
-        "skills.github.com",
-        "archiveprogram.github.com",
-        "socialimpact.github.com"
-      ]
+      "hosts": ["github.io", "desktop.github.com", "pages.github.com", "skills.github.com", "archiveprogram.github.com", "socialimpact.github.com"]
     },
     {
       "ip": "185.199.108.154",
-      "hosts": [
-        "docs.github.com"
-      ]
+      "hosts": ["docs.github.com"]
     },
     {
       "ip": "185.199.109.154",
-      "hosts": [
-        "docs.github.com"
-      ]
+      "hosts": ["docs.github.com"]
     },
     {
       "ip": "185.199.110.154",
-      "hosts": [
-        "docs.github.com"
-      ]
+      "hosts": ["docs.github.com"]
     },
     {
       "ip": "185.199.111.154",
-      "hosts": [
-        "docs.github.com"
-      ]
+      "hosts": ["docs.github.com"]
     },
     {
       "ip": "185.199.108.215",
-      "hosts": [
-        "githubassets.com",
-        "*.githubassets.com"
-      ]
+      "hosts": ["githubassets.com", "*.githubassets.com"]
     },
     {
       "ip": "185.199.109.215",
-      "hosts": [
-        "githubassets.com",
-        "*.githubassets.com"
-      ]
+      "hosts": ["githubassets.com", "*.githubassets.com"]
     },
     {
       "ip": "185.199.110.215",
-      "hosts": [
-        "githubassets.com",
-        "*.githubassets.com"
-      ]
+      "hosts": ["githubassets.com", "*.githubassets.com"]
     },
     {
       "ip": "185.199.111.215",
-      "hosts": [
-        "githubassets.com",
-        "*.githubassets.com"
-      ]
+      "hosts": ["githubassets.com", "*.githubassets.com"]
     },
     {
       "ip": "185.199.108.133",
-      "hosts": [
-        "*.githubusercontent.com(cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)",
-        "raw.github.com",
-        "support.github.com",
-        "resources.github.com",
-        "camo.githubusercontent.com"
-      ]
+      "hosts": ["*.githubusercontent.com(cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)", "raw.github.com", "support.github.com", "resources.github.com", "camo.githubusercontent.com"]
     },
     {
       "ip": "185.199.109.133",
-      "hosts": [
-        "*.githubusercontent.com(cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)",
-        "raw.github.com",
-        "support.github.com",
-        "resources.github.com",
-        "camo.githubusercontent.com"
-      ]
+      "hosts": ["*.githubusercontent.com(cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)", "raw.github.com", "support.github.com", "resources.github.com", "camo.githubusercontent.com"]
     },
     {
       "ip": "185.199.110.133",
-      "hosts": [
-        "*.githubusercontent.com(cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)",
-        "raw.github.com",
-        "support.github.com",
-        "resources.github.com",
-        "camo.githubusercontent.com"
-      ]
+      "hosts": ["*.githubusercontent.com(cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)", "raw.github.com", "support.github.com", "resources.github.com", "camo.githubusercontent.com"]
     },
     {
       "ip": "185.199.111.133",
-      "hosts": [
-        "*.githubusercontent.com(cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)",
-        "raw.github.com",
-        "support.github.com",
-        "resources.github.com",
-        "camo.githubusercontent.com"
-      ]
+      "hosts": ["*.githubusercontent.com(cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)", "raw.github.com", "support.github.com", "resources.github.com", "camo.githubusercontent.com"]
     },
     {
       "ip": "140.82.112.29",
-      "hosts": [
-        "githubapp.com"
-      ]
+      "hosts": ["githubapp.com"]
     },
     {
       "ip": "140.82.112.30",
-      "hosts": [
-        "githubapp.com"
-      ]
+      "hosts": ["githubapp.com"]
     },
     {
       "ip": "140.82.113.29",
-      "hosts": [
-        "githubapp.com"
-      ]
+      "hosts": ["githubapp.com"]
     },
     {
       "ip": "140.82.113.30",
-      "hosts": [
-        "githubapp.com"
-      ]
+      "hosts": ["githubapp.com"]
     },
     {
       "ip": "140.82.114.29",
-      "hosts": [
-        "githubapp.com"
-      ]
+      "hosts": ["githubapp.com"]
     },
     {
       "ip": "140.82.114.30",
-      "hosts": [
-        "githubapp.com"
-      ]
+      "hosts": ["githubapp.com"]
     },
     {
       "ip": "20.205.243.165",
-      "hosts": [
-        "codeload.github.com"
-      ]
+      "hosts": ["codeload.github.com"]
     },
     {
       "ip": "172.64.145.17",
-      "hosts": [
-        "www.nodeseek.com",
-        "nodeseek.com",
-        "www.pixiv.net",
-        "embed.pixiv.net"
-      ],
+      "hosts": ["www.nodeseek.com", "nodeseek.com", "www.pixiv.net", "embed.pixiv.net"],
       "ech": "cloudflare-ech.com"
     },
     {
       "ip": "104.18.42.239",
-      "hosts": [
-        "www.nodeseek.com",
-        "nodeseek.com",
-        "www.pixiv.net",
-        "embed.pixiv.net"
-      ],
+      "hosts": ["www.nodeseek.com", "nodeseek.com", "www.pixiv.net", "embed.pixiv.net"],
       "ech": "cloudflare-ech.com"
     },
     {
       "ip": "210.140.139.129",
-      "hosts": [
-        "*.pximg.net"
-      ]
+      "hosts": ["*.pximg.net"]
     },
     {
       "ip": "210.140.139.130",
-      "hosts": [
-        "*.pximg.net"
-      ]
+      "hosts": ["*.pximg.net"]
     },
     {
       "ip": "210.140.139.131",
-      "hosts": [
-        "*.pximg.net"
-      ]
+      "hosts": ["*.pximg.net"]
     },
     {
       "ip": "210.140.139.132",
-      "hosts": [
-        "*.pximg.net"
-      ]
+      "hosts": ["*.pximg.net"]
     },
     {
       "ip": "210.140.139.133",
-      "hosts": [
-        "*.pximg.net"
-      ]
+      "hosts": ["*.pximg.net"]
     },
     {
       "ip": "210.140.139.134",
-      "hosts": [
-        "*.pximg.net"
-      ]
+      "hosts": ["*.pximg.net"]
     },
     {
       "ip": "210.140.139.135",
-      "hosts": [
-        "*.pximg.net"
-      ]
+      "hosts": ["*.pximg.net"]
     },
     {
       "ip": "210.140.139.136",
-      "hosts": [
-        "*.pximg.net"
-      ]
+      "hosts": ["*.pximg.net"]
     },
     {
       "ip": "210.140.139.137",
-      "hosts": [
-        "*.pximg.net"
-      ]
+      "hosts": ["*.pximg.net"]
     },
     {
       "ip": "210.140.139.138",
-      "hosts": [
-        "*.pximg.net"
-      ]
+      "hosts": ["*.pximg.net"]
     },
     {
       "ip": "210.140.139.149",
-      "hosts": [
-        "*.pximg.net"
-      ]
+      "hosts": ["*.pximg.net"]
     },
     {
       "ip": "210.140.139.150",
-      "hosts": [
-        "*.pximg.net"
-      ]
+      "hosts": ["*.pximg.net"]
     }
   ],
   "routes": {
-    "content": [
-      "*.githubusercontent.com(camo,cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)",
-      "*.githubassets.com",
-      "githubassets.com",
-      "*.pximg.net",
-      "codeload.github.com"
-    ]
+    "content": ["*.githubusercontent.com(camo,cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)", "*.githubassets.com", "githubassets.com", "*.pximg.net", "codeload.github.com"]
   },
   "intentTable": [
     {
       "intent": "intercept",
-      "patterns": [
-        "collector.github.com",
-        "alive.github.com",
-        "ads.pixiv.net",
-        "api.github.com/_private/browser/*"
-      ]
+      "patterns": ["collector.github.com", "alive.github.com", "ads.pixiv.net", "api.github.com/_private/browser/*"]
     },
     {
       "intent": "download",
-      "patterns": [
-        "codeload.github.com",
-        "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com"
-      ]
+      "patterns": ["codeload.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]
     },
     {
       "intent": "cache",
-      "patterns": [
-        "github.com/",
-        "github.com/assets-cdn/worker/*",
-        "viewscreen.githubusercontent.com/*.{asset}",
-        "github.githubassets.com",
-        "camo.githubusercontent.com",
-        "avatars.githubusercontent.com",
-        "user-images.githubusercontent.com",
-        "private-user-images.githubusercontent.com",
-        "media.githubusercontent.com",
-        "raw.githubusercontent.com",
-        "*.{media}"
-      ]
+      "patterns": ["github.com/", "github.com/assets-cdn/worker/*", "viewscreen.githubusercontent.com/*.{asset}", "github.githubassets.com", "camo.githubusercontent.com", "avatars.githubusercontent.com", "user-images.githubusercontent.com", "private-user-images.githubusercontent.com", "media.githubusercontent.com", "raw.githubusercontent.com", "*.{media}"]
     },
     {
       "intent": "shard",
-      "patterns": [
-        "*.pximg.net/*",
-        "www.pixiv.net/*.{media}",
-        "www.pixiv.net/*.{asset}",
-        "embed.pixiv.net/*.{media}",
-        "embed.pixiv.net/*.{asset}"
-      ]
+      "patterns": ["*.pximg.net/*", "www.pixiv.net/*.{media}", "www.pixiv.net/*.{asset}", "embed.pixiv.net/*.{media}", "embed.pixiv.net/*.{asset}"]
     }
   ]
 }
