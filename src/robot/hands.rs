@@ -299,6 +299,19 @@ pub async fn dial_one_timed(ip: &str, tls_handshake: bool) -> std::io::Result<(D
     Ok((d, t0.elapsed().as_millis() as u64, queued_ms))
 }
 
+/// memo 表外镜像测速专用（带 SNI=host）：CF 系边缘拒无 SNI，必须带 host 才握得上。
+/// 返回拨号毫秒；计时从拿到闸门名额后起，排队不计入 latency。
+pub async fn dial_one_sni_ms(ip: &str, host: &str) -> std::io::Result<u64> {
+    let _permit = gate_acquire().await;
+    let t0 = std::time::Instant::now();
+    let tcp = tcp_connect(ip).await?;
+    let mut ssl = client_ssl()?;
+    ssl.set_hostname(host)
+        .map_err(|e| std::io::Error::other(format!("SNI 设置失败: {e}")))?;
+    let _tls = tls_handshake(ssl, tcp, "", TLS_HANDSHAKE_TIMEOUT_MS).await?;
+    Ok(t0.elapsed().as_millis() as u64)
+}
+
 /// 域名拨一条纯 h1（表外镜像域名专用：SNI=host，证书不校验，ALPN 只报 http/1.1）。
 pub async fn dial_host_h1(host: &str) -> std::io::Result<BoringTls> {
     let mut ssl = client_ssl_h1()?;

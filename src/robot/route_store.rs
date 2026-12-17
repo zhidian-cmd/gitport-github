@@ -288,6 +288,11 @@ pub(crate) fn memo_ips(host: &str) -> Vec<String> {
     memo_lock().get(host).cloned().unwrap_or_default()
 }
 
+/// memo 全部 host（测速排序用，快照）。
+pub(crate) fn memo_hosts() -> Vec<String> {
+    memo_lock().keys().cloned().collect()
+}
+
 /// 写入/更新一个 host 的候选（变化才写盘）。
 pub(crate) fn memo_put(host: &str, ips: Vec<String>) {
     let mut g = memo_lock();

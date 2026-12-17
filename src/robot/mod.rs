@@ -527,56 +527,51 @@ async fn dial_by_name_ex(
     }
 }
 
-/// 并发拨一组候选（真 SNI），首个建成的入池即胜；失败 IP 收集返回。
+/// 会话域式串发拨一组候选（真 SNI）：按表序从第一个开始，通了就停、不通才下一个；
+/// 不并发、不竞速。首个建成的即交付，之前拨败的 IP 收集返回供 memo 簿记。
 async fn dial_name_race(
     host: &str,
     ips: &[String],
     log: &LogFn,
     detach: bool,
 ) -> Result<(H2Upstream, Vec<String>), (Vec<String>, String)> {
-    use futures_util::future::select_all;
-    let mut futs: Vec<_> = ips
-        .iter()
-        .map(|ip| {
-            let ip = ip.clone();
-            let host = host.to_string();
-            let log = log.clone();
-            Box::pin(async move {
-                let tls = hands::dial_one_sni(&ip, &host)
-                    .await
-                    .map_err(|e| (ip.clone(), format!("{ip} 拨号失败({e})")))?;
-                hands::require_alpn_h2(&tls, &ip).map_err(|e| (ip.clone(), e))?;
-                let up = h2_from_dialed(&host, hands::Dialed::Tls(tls), &ip, &log)
-                    .await
-                    .map_err(|e| (ip.clone(), format!("{ip} h2 失败({e})")))?;
-                Ok((ip, up))
-            })
-        })
-        .collect();
     let mut failed: Vec<String> = Vec::new();
-    loop {
-        let (res, _idx, rest) = select_all(futs).await;
-        match res {
-            Ok((won_ip, up)) => {
-                let up = if detach {
-                    (log)(&format!("[建连] {host} by-name 首胜 {won_ip}, 交副本池"));
-                    up
-                } else {
-                    (log)(&format!("[建连] {host} by-name 首胜 {won_ip}, 入池"));
-                    ledger::store_h2(up)
-                };
-                return Ok((up, failed));
-            }
-            Err((ip, e)) => {
+    let mut last_err = String::new();
+    for ip in ips {
+        let tls = match hands::dial_one_sni(ip, host).await {
+            Ok(t) => t,
+            Err(e) => {
+                last_err = format!("{ip} 拨号失败({e})");
                 (log)(&format!("[建连] {host} 候选 {ip} 拨号失败: {e}"));
-                failed.push(ip);
-                futs = rest;
-                if futs.is_empty() {
-                    return Err((failed, e));
-                }
+                failed.push(ip.clone());
+                continue;
             }
+        };
+        if let Err(e) = hands::require_alpn_h2(&tls, ip) {
+            last_err = e.clone();
+            (log)(&format!("[建连] {host} 候选 {ip} {e}"));
+            failed.push(ip.clone());
+            continue;
         }
+        let up = match h2_from_dialed(host, hands::Dialed::Tls(tls), ip, log).await {
+            Ok(u) => u,
+            Err(e) => {
+                last_err = format!("{ip} h2 失败({e})");
+                (log)(&format!("[建连] {host} 候选 {ip} h2 失败: {e}"));
+                failed.push(ip.clone());
+                continue;
+            }
+        };
+        let up = if detach {
+            (log)(&format!("[建连] {host} by-name 首胜 {ip}, 交副本池"));
+            up
+        } else {
+            (log)(&format!("[建连] {host} by-name 首胜 {ip}, 入池"));
+            ledger::store_h2(up)
+        };
+        return Ok((up, failed));
     }
+    Err((failed, last_err))
 }
 
 #[cfg(test)]

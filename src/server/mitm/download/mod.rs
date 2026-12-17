@@ -8,6 +8,7 @@ pub(crate) mod first_win;
 pub(crate) mod ledger;
 pub(crate) mod probe;
 pub(crate) mod schedule;
+pub(crate) mod worker;
 
 use crate::pool::ledger::H2Upstream;
 use crate::server::upstream::{self};
@@ -492,7 +493,7 @@ pub fn start(url: String, path: String, log: LogFn, from_browser: bool) -> Resul
         let result = if first_win {
             first_win::run(&url, &path, &log).await
         } else {
-            run(&url, &path, &log).await
+            worker::run(&url, &path, &log).await
         };
         match result {
             Ok(()) => {
