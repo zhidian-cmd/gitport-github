@@ -242,8 +242,6 @@ async fn probe_size(
 }
 
 enum SpanErr {
-    /// 真跳转：本片无法继续（不重拨）。
-    Redirect(String),
     /// 断流/写盘/超时：本片失败退出（不重拨、不退还）。
     Net(String),
 }
@@ -263,31 +261,50 @@ async fn download_span(
     if start + written >= end {
         return Ok(());
     }
-    let req = range_req(url, start + written, end)
-        .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
-    // 每片独占一条【新拨】h1 连接（存档配方）：建连到发车之间可能闲置十几秒，
-    // 持有的连接会被对端回收（直连 20.233.83.145 实证），片开始时新拨才活。
-    let (dialed, _) = dial_h1(&host_of(url), log)
-        .await
-        .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?;
-    // 通道测速：本条连接开始跑数据即开表，帧到达即记，片终封板。
+    // 万金油线程：拨 → 发 → 对方让找别人就记新址、弃旧连接、新拨再发（上限 MAX_HOPS 防环）；
+    // 镜像 200 直出不触发分支，零开销。跟跳与探测同款；每片独占一条【新拨】h1 连接，
+    // 持有闲置会被对端回收（直连 20.233.83.145 实证），连接永不过夜。
+    let mut url = url.to_string();
     let meter_label = table.lock().unwrap().sources[idx].label.clone();
-    let meter = meter::open(&meter_label);
-    let (resp, _ms) = h1_stream(dialed, req, HEAD_BUDGET)
-        .await
-        .map_err(|e| SpanErr::Net(format!("取响应头失败: {e}")))?;
-    let status = resp.status();
-    if status.is_redirection() {
-        let loc = resp
-            .headers()
-            .get(http::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .ok_or_else(|| SpanErr::Net("跳转无 Location".to_string()))?;
-        return Err(SpanErr::Redirect(resolve_location(url, &loc)));
-    }
-    if status != http::StatusCode::PARTIAL_CONTENT {
-        return Err(SpanErr::Net(format!("期望 206 实得 {status}")));
+    let (resp, meter) = 'ok: {
+        let mut m: Option<Arc<meter::Meter>> = None;
+        for _ in 0..MAX_HOPS {
+            let req = range_req(&url, start + written, end)
+                .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
+            let (dialed, _) = dial_h1(&host_of(&url), log)
+                .await
+                .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?;
+            let cur = meter::open(&meter_label); // 每条腿开表；跳转腿零采样即弃
+            let (r, _ms) = h1_stream(dialed, req, HEAD_BUDGET)
+                .await
+                .map_err(|e| SpanErr::Net(format!("取响应头失败: {e}")))?;
+            if r.status().is_redirection() {
+                let loc = r
+                    .headers()
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+                    .ok_or_else(|| SpanErr::Net("跳转无 Location".to_string()))?;
+                let new_url = resolve_location(&url, &loc);
+                (log)(&format!(
+                    "[片路] 跳转 {} → {}, 重拨再发",
+                    host_of(&url),
+                    host_of(&new_url)
+                ));
+                url = new_url;
+                meter::discard(&cur);
+                continue;
+            }
+            m = Some(cur);
+            break 'ok (r, m.expect("206 腿必已开表"));
+        }
+        return Err(SpanErr::Net("跟跳次数超限".to_string()));
+    };
+    if resp.status() != http::StatusCode::PARTIAL_CONTENT {
+        return Err(SpanErr::Net(format!(
+            "期望 206 实得 {}",
+            resp.status()
+        )));
     }
     let mut body = resp.into_body();
     loop {
@@ -479,13 +496,6 @@ async fn source_worker(
                 s.state = SpanState::Done;
             }
             (log)(&format!("[来源] {label} 片完成 [{start}, {end})"));
-        }
-        Err(SpanErr::Redirect(new_url)) => {
-            (log)(&format!(
-                "[来源] {label} 片跳转 {} → {}, 出局",
-                host_of(&url),
-                host_of(&new_url)
-            ));
         }
         Err(SpanErr::Net(e)) => {
             (log)(&format!("[来源] {label} 片中断: {e}, 出局"));

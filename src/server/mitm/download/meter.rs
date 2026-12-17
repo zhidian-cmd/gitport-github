@@ -83,6 +83,14 @@ pub(crate) fn open(label: &str) -> Arc<Meter> {
     m
 }
 
+/// 丢弃未跑数据的跳转腿开表（零采样，直接摘除不留孤儿轴）。
+pub(crate) fn discard(m: &Arc<Meter>) {
+    meters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&m.id);
+}
+
 /// 外部线程查询：按通道号取 (来源标签, 开表时刻, 是否封板, 全部采样)。
 pub(crate) fn timeline(id: u64) -> Option<(String, Instant, bool, Vec<(Instant, u64)>)> {
     let m = meters()
