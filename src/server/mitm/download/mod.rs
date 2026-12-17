@@ -37,8 +37,9 @@ pub(crate) const MAX_K: usize = 32;
 /// 长时间零进展判失败（120 轮 × 0.5s = 60s）。
 const NO_PROGRESS_ROUNDS: u32 = 120;
 /// 单段零字节停滞上限：探测吐过首帧、起跑却一直不吐数据的源会把段死攥着，
-/// 到点弃段重派，别让一条僵源拖死整单（实测卡在 88.9% 就是这个）。
-const STALL_SECS: u64 = 6;
+/// 到点弃段重派，别让一条僵源拖死整单（实测卡在 81% 就是这个）。
+/// 取 15s：探测成功的慢镜像起跑响应头可能要 6~10s，6s 会误杀；15s 给足机会仍不出字节才回收。
+const STALL_SECS: u64 = 15;
 
 /// 单个来源的对外状态（UI 只显示在用的镜像，一个镜像一行；内部条目不外显）。
 #[derive(Clone, Serialize)]
@@ -745,8 +746,10 @@ async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String> {
                                     register_frame(&arc, &mut wakes);
                                 }
                             }
-                            Err(_e) => {
+                            Err(e) => {
                                 if let Some(arc) = reg.find(id) {
+                                    let label = arc.lock().unwrap().label.clone();
+                                    (log)(&format!("[下载器] {label} 起跑开流失败: {e}"));
                                     // 开流失败只弃这条流、不摘池连接：同一连接上其他流照用。
                                     retry_span(&mut ledger, &mut reg, &arc, &mut wakes,
                                         id, &log);
@@ -833,11 +836,21 @@ fn reap_stalled(ledger: &mut Ledger, reg: &mut Registry, log: &LogFn) {
         .into_iter()
         .filter(|arc| {
             let g = arc.lock().unwrap();
+            // 起跑后整个宽限期内一个字节都没写就回收重派——含还在等响应头的流（body=None 也会僵住）。
+            // 宽限 15s 已覆盖探测成功的慢镜像起跑响应头耗时，不会误杀；真慢源靠重派照样补完。
             g.written == 0 && g.span_t0.elapsed() >= limit
         })
         .map(|arc| arc.lock().unwrap().id)
         .collect();
     for id in stalled {
+        if let Some((_, arc)) = reg.find_src(id) {
+            let g = arc.lock().unwrap();
+            (log)(&format!(
+                "[下载器] {} 零字节停滞: url={} host={} 有响应={} 失败={} 重连={} 历时={}s",
+                g.label, g.url, g.dial_host, g.body.is_some(), g.failures, g.reconnects,
+                g.span_t0.elapsed().as_secs()
+            ));
+        }
         fail_span(ledger, reg, id, "零字节停滞重派", log);
     }
 }

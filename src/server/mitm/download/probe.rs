@@ -113,6 +113,12 @@ pub async fn first_head(
                     return;
                 }
                 let name = super::disposition_name(resp.headers());
+                let ctype = resp
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
                 // 只等首帧：拿到即掐断试探流（body drop），连接不掐、留给起步开流。
                 let (stop, _body) =
                     first_data_frame(resp.into_body(), Instant::now() + BODY_BUDGET).await;
@@ -132,6 +138,10 @@ pub async fn first_head(
                 let ttfb = t0.elapsed().as_millis() as u64;
                 let head = d.to_vec();
                 let dial_host = super::host_of(&cur_url);
+                (log)(&format!(
+                    "[探路] 通道 {idx} 探得 total={total} ctype={ctype} 首片={}B host={dial_host}",
+                    head.len()
+                ));
                 let _ = tx
                     .send((idx, ttfb, total, head, name, cur_url, dial_host, cur_up))
                     .await;
