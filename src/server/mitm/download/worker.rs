@@ -191,9 +191,9 @@ async fn probe_size(
 }
 
 enum SpanErr {
-    /// 真跳转：换 URL 重拨重跑（不算失败次数）。
+    /// 真跳转：本片无法继续（不重拨）。
     Redirect(String),
-    /// 断流/写盘/超时：重拨续传本片，不退还、不出局。
+    /// 断流/写盘/超时：本片失败退出（不重拨、不退还）。
     Net(String),
 }
 
@@ -402,47 +402,28 @@ async fn source_worker(
         up.close.notify_one();
         return;
     };
-    // 下到底：真跳转重拨重跑；断流重拨续传本片。不退还、不出局——
-    // 不考虑镜像失败，让镜像一直活着，本片一直续传到完成；只有整体取消才退。
-    loop {
-        if table.lock().unwrap().cancel {
-            up.close.notify_one();
-            return;
+    // 一次下到底：成功标记完成；任何失败就地退出本来源（不重拨、不退还、不重试）。
+    if table.lock().unwrap().cancel {
+        up.close.notify_one();
+        return;
+    }
+    match download_span(&mut up, &url, start, end, &table, idx, &log).await {
+        Ok(()) => {
+            let mut t = table.lock().unwrap();
+            if let Some(s) = t.spans.iter_mut().find(|s| s.start == start) {
+                s.state = SpanState::Done;
+            }
+            (log)(&format!("[来源] {label} 片完成 [{start}, {end})"));
         }
-        match download_span(&mut up, &url, start, end, &table, idx, &log).await {
-            Ok(()) => {
-                let mut t = table.lock().unwrap();
-                if let Some(s) = t.spans.iter_mut().find(|s| s.start == start) {
-                    s.state = SpanState::Done;
-                }
-                (log)(&format!("[来源] {label} 片完成 [{start}, {end})"));
-                break;
-            }
-            Err(SpanErr::Redirect(new_url)) => {
-                let new_host = host_of(&new_url);
-                (log)(&format!("[来源] {label} 跳转 → {new_host}, 重拨重跑片"));
-                match dial_detached(&new_host, &log).await {
-                    Ok(nu) => {
-                        up = nu;
-                        url = new_url;
-                    }
-                    Err(e) => {
-                        (log)(&format!("[来源] {label} 重拨失败: {e}, 稍后重试"));
-                        tokio::time::sleep(POLL).await;
-                    }
-                }
-            }
-            Err(SpanErr::Net(e)) => {
-                (log)(&format!("[来源] {label} 片中断, 重拨续传: {e}"));
-                // 重拨自己的 host 续传当前片；失败也留在本片循环里，绝不退还。
-                match dial_detached(&host_of(&url), &log).await {
-                    Ok(nu) => up = nu,
-                    Err(e) => {
-                        (log)(&format!("[来源] {label} 重拨失败: {e}, 稍后重试"));
-                        tokio::time::sleep(POLL).await;
-                    }
-                }
-            }
+        Err(SpanErr::Redirect(new_url)) => {
+            (log)(&format!(
+                "[来源] {label} 片跳转 {} → {}, 出局",
+                host_of(&url),
+                host_of(&new_url)
+            ));
+        }
+        Err(SpanErr::Net(e)) => {
+            (log)(&format!("[来源] {label} 片中断: {e}, 出局"));
         }
     }
     up.close.notify_one();
