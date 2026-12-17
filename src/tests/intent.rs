@@ -116,3 +116,24 @@ fn miss_goes_direct() {
     assert_eq!(intent_of("example.com", "/"), None);
     assert_eq!(intent_of("api.github.com", "/graphql"), None);
 }
+
+/// 分诊表从 settings.json 读回：改表即时生效（按代际重建缓存），恢复后回到默认命中。
+#[test]
+fn intent_follows_settings_table() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    use crate::settings::IntentRow;
+    // 默认表：collector 归拦截。
+    assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Intercept));
+    // 换成一张把 collector 归缓存的表。
+    crate::settings::set_intent_rows(vec![IntentRow {
+        intent: "cache".into(),
+        patterns: vec!["collector.github.com".into()],
+    }]);
+    assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Cache));
+    assert_eq!(intent_of("codeload.github.com", "/x"), None, "非表内域名落直连");
+    // 恢复默认表。
+    crate::settings::set_intent_rows(crate::settings::default_intent_rows_for_test());
+    assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Intercept));
+}

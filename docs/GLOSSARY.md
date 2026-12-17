@@ -87,7 +87,7 @@
 | 名词 | 大白话 |
 | --- | --- |
 | 诊断头 | 响应带 `x-gitport-route`：`store` / `direct` / `dlhandoff` / `shard` / `stream` / `telemetry`；带 `x-gitport-upstream` = 实际命中的上游 IP |
-| 强制压缩 | github.com / api.github.com 强制 br,gzip 双档协商（客户端声明接受才强制，curl/git 不动）；其余域放行原生编码 |
+| 压缩能力表 | settings.json 的 encodingTable：域名 → br/gzip/none（已实测结论）。查不到=不知道，总机不探测，下游按"全发 br,gzip"申请、拿到真实响应时观察 content-encoding 自动记下（去重、不覆盖手填）；再按标记申请（与客户端解压能力取交集，curl/git 不硬塞）。分片全程用初片实际编码申请，防段间漂移 |
 
 ## 边界数字
 

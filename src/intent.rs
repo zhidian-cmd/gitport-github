@@ -1,18 +1,18 @@
-//! 分诊表：写死在代码里的一张四键静态表，按"剥掉查询串的精确网址"查表定去向。
+//! 分诊表：从 settings.json 读回的四键表，按"剥掉查询串的精确网址"查表定去向。
 //!
-//! 四个键：拦截 / 下载 / 缓存 / 通用分片；键的值是一批网址模式。请求网址先剥掉 `?` 及其后全部
-//! 内容——token、签名、过期时间这些凭据都在这一段，剥掉后同一资源恒得同一网址。
+//! 四个键：拦截 / 下载 / 缓存 / 通用分片；键的值是一批网址模式，写在 settings.json 的 intentTable。
+//! 请求网址先剥掉 `?` 及其后全部内容——token、签名、过期时间这些凭据都在这一段，剥掉后同一资源恒得同一网址。
 //! 命中哪键走哪类：拦截→本地 204，下载→下载器转交，缓存→缓存机构，通用分片→分片拉取器；
-//! 四键都不中→直连。
+//! 四键都不中→直连。表缺键/坏损由 settings 层回代码默认表。
 //!
 //! 表项写法：
 //!   `域名`                 —— 全域：该域任意路径都算命中
 //!   `域名/路径`            —— 精确网址（剥掉查询串后比）
 //!   `域名/路径*后缀`       —— 通配：`*` 匹配任意串
-//!   `域名/路径.{字典名}`   —— 后缀字典：一条展开成多条（见 DICTS）
+//!   `域名/路径.{字典名}`   —— 后缀字典：一条展开成多条（见 DICTS，字典仍在代码）
 //!   `*.{字典名}`           —— 通配后缀字典：任意域，路径以此后缀结尾
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 /// 去向（表的三个键）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,84 +36,57 @@ const DICTS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// 三键表：键是去向，值是网址模式清单。一个域名只归一键，不再按路径分叉。
-const TABLE: &[(Intent, &[&str])] = &[
-    // 拦截：遥测端点，本地吞掉不转发。
-    (
-        Intent::Intercept,
-        &[
-            "collector.github.com",
-            "alive.github.com",
-            "ads.pixiv.net",
-            "api.github.com/_private/browser/*",
-        ],
-    ),
-    // 下载键：真正的下载端点——压缩包 / 对象存储 / 发布资产，转交下载器。
-    (
-        Intent::Download,
-        &[
-            "codeload.github.com",
-            "objects.githubusercontent.com",
-            "release-assets.githubusercontent.com",
-        ],
-    ),
-    // 缓存：首页、worker 资产、图库全域、媒体/资产后缀。
-    // 图片 CDN 归这里（它们是内容域，走缓存不走下载转交）。
-    (
-        Intent::Cache,
-        &[
-            "github.com/",
-            "github.com/assets-cdn/worker/*",
-            "viewscreen.githubusercontent.com/*.{asset}",
-            "github.githubassets.com",
-            "camo.githubusercontent.com",
-            "avatars.githubusercontent.com",
-            "user-images.githubusercontent.com",
-            "private-user-images.githubusercontent.com",
-            "media.githubusercontent.com",
-            "raw.githubusercontent.com",
-            "*.{media}",
-        ],
-    ),
-    // 通用分片：pixiv 图片与资产——直调分片拉取器，不查库存不落盘。
-    // 域名通配写成带路径的形式（*.pximg.net/*）；不带斜杠的写法会走精确相等、匹配不到通配。
-    (
-        Intent::Shard,
-        &[
-            "*.pximg.net/*",
-            "www.pixiv.net/*.{media}",
-            "www.pixiv.net/*.{asset}",
-            "embed.pixiv.net/*.{media}",
-            "embed.pixiv.net/*.{asset}",
-        ],
-    ),
-];
+fn intent_from_name(name: &str) -> Option<Intent> {
+    match name {
+        "intercept" => Some(Intent::Intercept),
+        "download" => Some(Intent::Download),
+        "cache" => Some(Intent::Cache),
+        "shard" => Some(Intent::Shard),
+        _ => None,
+    }
+}
 
-/// 展开后缀字典后的表：启动时一次性展开，运行期只做匹配。
-static EXPANDED: LazyLock<Vec<(Intent, Vec<String>)>> = LazyLock::new(|| {
-    TABLE
-        .iter()
-        .map(|(intent, items)| {
+/// 把 settings 表行展开后缀字典成 (去向, 模式清单)；字典名不认识的模式原样保留。
+fn expand(rows: Vec<(String, Vec<String>)>) -> Vec<(Intent, Vec<String>)> {
+    rows.into_iter()
+        .filter_map(|(name, items)| {
+            let intent = intent_from_name(&name)?;
             let mut out = Vec::new();
-            for item in *items {
+            for item in items {
                 if let (Some(open), Some(close)) = (item.find(".{"), item.find('}')) {
-                    let name = &item[open + 2..close];
+                    let dict_name = &item[open + 2..close];
                     let dict = DICTS
                         .iter()
-                        .find(|(n, _)| *n == name)
-                        .map(|(_, s)| *s)
-                        .unwrap_or(&[]);
-                    for ext in dict {
-                        out.push(format!("{}.{ext}", &item[..open]));
+                        .find(|(n, _)| *n == dict_name)
+                        .map(|(_, s)| *s);
+                    if let Some(dict) = dict {
+                        for ext in dict {
+                            out.push(format!("{}.{ext}", &item[..open]));
+                        }
+                        continue;
                     }
-                } else {
-                    out.push((*item).to_string());
                 }
+                out.push(item);
             }
-            (*intent, out)
+            Some((intent, out))
         })
         .collect()
-});
+}
+
+/// 展开后的表缓存：随 settings 代际重建，表在 settings.json 里改了即时生效。
+/// 读多写极少（代际不变直接命中），用 Mutex 包住 (代际, 表)。
+static CACHE: LazyLock<Mutex<(u64, Vec<(Intent, Vec<String>)>)>> =
+    LazyLock::new(|| Mutex::new((u64::MAX, Vec::new())));
+
+fn expanded() -> std::sync::MutexGuard<'static, (u64, Vec<(Intent, Vec<String>)>)> {
+    let gen = crate::settings::intent_generation();
+    let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if g.0 != gen {
+        g.0 = gen;
+        g.1 = expand(crate::settings::intent_rows());
+    }
+    g
+}
 
 /// 通配匹配：`*` 匹配任意串，其余字节按序相等。
 fn glob_match(pat: &str, text: &str) -> bool {
@@ -154,7 +127,8 @@ pub(crate) fn intent_of(host: &str, path: &str) -> Option<Intent> {
         clean.push('/');
     }
     let url = format!("{h}{clean}");
-    for (intent, pats) in EXPANDED.iter() {
+    let cache = expanded();
+    for (intent, pats) in cache.1.iter() {
         for pat in pats {
             let hit = if pat.contains('/') {
                 glob_match(pat, &url)

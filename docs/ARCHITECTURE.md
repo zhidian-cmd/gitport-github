@@ -126,7 +126,7 @@ flowchart TB
     G -- 其余 --> J[get_direct 直连<br/>421 换线 / 风控页 gh_defuse 换 IP]
 ```
 
-分诊的"谁去哪个科室"只写在 `server/mitm/switchboard.rs`（遥测/下载转交/缓存门/通用分片/直连），查的是 `intent.rs` 四键静态表（拦截/下载/缓存/通用分片）；缓存内部的取/存/管/拉在 `server/mitm/cache/`（总机只调 `cache::take::get` 一句）。缓存门的行限定（github.com 要恰好 `/`、viewscreen 要资产后缀、其余行全域）也判在总机——注定不缓存的请求直接去直连，不进缓存绕一圈。
+分诊的"谁去哪个科室"只写在 `server/mitm/switchboard.rs`（遥测/下载转交/缓存门/通用分片/直连），查的是 `settings.json` 的 intentTable 四键表（拦截/下载/缓存/通用分片，由 `intent.rs` 读回并按代际重建缓存；缺键/坏值回代码默认表）；缓存内部的取/存/管/拉在 `server/mitm/cache/`（总机只调 `cache::take::get` 一句）。缓存门的行限定（github.com 要恰好 `/`、viewscreen 要资产后缀、其余行全域）也判在总机——注定不缓存的请求直接去直连，不进缓存绕一圈。
 
 **通用分片**（`intent.rs` 表项：`*.pximg.net/*`、`www.pixiv.net`/`embed.pixiv.net` 的图片与资产后缀）由总机直接调 `cache/fetch.rs` 拉整包回出去——不查库存、不登记在途、不落盘，走的是和缓存内表外媒体同一台分片拉取器，只是不进缓存那道门。这一支不盖库存承接标记，出口不写 no-store，浏览器按上游策略缓存。
 
@@ -292,7 +292,7 @@ sequenceDiagram
 - 服务端禁会话票据与缓存（schannel 的恢复票据与本服务端互操作会报 bad record MAC）。
 - `ca.key` 权限收紧失败 → 删私钥、禁用 MITM，不降级硬跑。
 - 请求体缓冲上限 1MB：git 智能协议 POST 与声明超限直接转流式，缓冲超限也转（体首段前置续传）；流式响应头预算 1800s。
-- 上游请求重写：github.com/api.github.com 强制 br,gzip 双档协商（客户端声明接受才强制）；纯 CDN 域（githubassets/github.io）剥 Cookie/Authorization。
+- 上游请求重写：按 settings.json 压缩能力表申请编码——查到 br/gzip/none 就按标记申请（与客户端解压能力取交集），查不到全发 br,gzip、拿到真实响应时观察 content-encoding 自动记表（总机不主动探测）；纯 CDN 域（githubassets/github.io）剥 Cookie/Authorization。
 
 ## 9. 系统写入与还原
 
@@ -350,7 +350,7 @@ gitport-github/
    │   └─ probe.rs         IP 串发测速：建连耗时即延迟，落盘 routes.json 并清游标
    ├─ server/
    │   ├─ mod.rs           监听（256 并发闸）、CONNECT 分流（bogon/非受管 443）、明文 HTTP、握手分片、隧道
-   │   ├─ upstream.rs      h2/h1 开流原语、Range 构造、强制压缩、凭据剥除、BoxBody/预算
+   │   ├─ upstream.rs      h2/h1 开流原语、Range 构造、按能力表申请压缩+观察记表、凭据剥除、BoxBody/预算
    │   └─ mitm/
    │       ├─ mod.rs           MITM 主体：TLS 终结、请求整形、体缓冲/转流式、响应出口加工（no-store+诊断头）
    │       ├─ switchboard.rs   URL 级分诊（唯一政策点）：遥测/下载转交/缓存门（含行限定）/通用分片/直连

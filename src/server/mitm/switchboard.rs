@@ -300,6 +300,24 @@ pub(super) async fn get_direct(
                     (up, fresh) = pool::get_or_build(host, log).await?;
                     continue;
                 }
+                // 顺便观察压缩能力：读本次实际发出的 accept-encoding 与上游回的 content-encoding，
+                // 只在全发(未知)首次拿到结论时记表；已有结论不覆盖。失败响应(421/风控)不观察。
+                if resp.status().is_success() {
+                    let sent = out
+                        .headers()
+                        .get("accept-encoding")
+                        .and_then(|v| v.to_str().ok());
+                    let got = resp
+                        .headers()
+                        .get("content-encoding")
+                        .and_then(|v| v.to_str().ok());
+                    if super::super::upstream::observe_encoding(host, sent, got) {
+                        (log)(&format!(
+                            "[压缩] {host} 实测 {}, 已记入 settings.json",
+                            got.unwrap_or("identity")
+                        ));
+                    }
+                }
                 *info.lock().unwrap() = (ip.clone(), id);
                 // 成功只清短冷却，洗不掉风控冷却。
                 pool::cursor_note(host, &ip, true);

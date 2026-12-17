@@ -225,6 +225,8 @@ fn save_emits_full_schema_in_canonical_order() {
             template: String::new(),
             invalid: false,
         }],
+        intent_table: crate::settings::default_intent_rows(),
+        encoding_table: std::collections::HashMap::new(),
     };
     let json = serde_json::to_string_pretty(&f).unwrap();
     let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -561,4 +563,58 @@ fn git_byte_scrub_clears_ours_in_gbk_config() {
 
     let _ = cfg;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- 压缩能力表：三态查表、申请交集、观察去重 ----------
+
+#[test]
+fn encoding_table_three_states_and_unknown() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    super::clear_encoding_table();
+    use crate::settings::Encoding;
+    assert_eq!(super::encoding_of("unknown.example"), Encoding::Any);
+    super::set_encoding_for_test("a.example", "br");
+    super::set_encoding_for_test("b.example", "gzip");
+    super::set_encoding_for_test("c.example", "none");
+    assert_eq!(super::encoding_of("A.EXAMPLE"), Encoding::Br);
+    assert_eq!(super::encoding_of("b.example"), Encoding::Gzip);
+    assert_eq!(super::encoding_of("c.example"), Encoding::None);
+    // 坏值/未知字符串按"不知道"处理。
+    super::set_encoding_for_test("d.example", "deflate");
+    assert_eq!(super::encoding_of("d.example"), Encoding::Any);
+    super::clear_encoding_table();
+}
+
+#[test]
+fn encoding_accept_intersects_client_ability() {
+    use crate::settings::Encoding;
+    // 三态按标记申请；客户端不支持则不硬塞。
+    assert_eq!(Encoding::Br.accept_value(true, true), Some("br"));
+    assert_eq!(Encoding::Br.accept_value(false, true), None);
+    assert_eq!(Encoding::Gzip.accept_value(false, true), Some("gzip"));
+    assert_eq!(Encoding::Gzip.accept_value(false, false), None);
+    assert_eq!(Encoding::None.accept_value(true, true), None);
+    // 未知全发 br,gzip，仅客户端支持的进交集。
+    assert_eq!(Encoding::Any.accept_value(true, true), Some("br, gzip"));
+    assert_eq!(Encoding::Any.accept_value(true, false), Some("br"));
+    assert_eq!(Encoding::Any.accept_value(false, true), Some("gzip"));
+    assert_eq!(Encoding::Any.accept_value(false, false), None);
+}
+
+#[test]
+fn note_encoding_records_once_and_never_overwrites() {
+    let _g = crate::pool::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    super::clear_encoding_table();
+    use crate::settings::Encoding;
+    // 首次记下；重复记不覆盖；Any 不记；已有值不被别的结论改写。
+    assert!(super::note_encoding_in_memory("x.example", Encoding::Br));
+    assert!(!super::note_encoding_in_memory("x.example", Encoding::Gzip));
+    assert!(!super::note_encoding_in_memory("y.example", Encoding::Any));
+    assert_eq!(super::encoding_of("x.example"), Encoding::Br);
+    assert_eq!(super::encoding_of("y.example"), Encoding::Any);
+    super::clear_encoding_table();
 }

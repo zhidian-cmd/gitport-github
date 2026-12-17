@@ -324,7 +324,9 @@ pub fn accepts_brotli<B>(req: &hyper::Request<B>) -> bool {
     accepts_token(req, "br")
 }
 
-/// 重写上游请求：绝对 URL 化 + 剥代理头；嗅探型 host 强制压缩协商。
+/// 重写上游请求：绝对 URL 化 + 剥代理头；按域名压缩标记强制协商。
+/// 标记来自总机查表：查到 br/gzip/none 就按标记申请（与客户端解压能力取交集）；
+/// 查不到（Any）则全发 br,gzip 让服务器自选，下游拿到响应后观察记表。
 pub fn upstream_request<B>(
     req: &hyper::Request<B>,
     host: &str,
@@ -339,34 +341,48 @@ pub fn upstream_request<B>(
         .parse()
         .map_err(|_| format!("非法上游 URI: {host}{path}"))?;
     let mut out = hyper::Request::builder().method(method).uri(uri);
-    // 嗅探型 host（github.com/api.github.com）强制压缩协商。
-    let sniffed = host == "github.com" || host == "api.github.com";
+    // accept-encoding 一律由压缩标记决定，客户端原头剥掉；代理头恒剥。
     for (k, v) in req.headers() {
         let low = k.as_str().to_lowercase();
-        if (sniffed && low == "accept-encoding")
-            || low == "proxy-connection"
-            || low == "proxy-authorization"
-        {
+        if low == "accept-encoding" || low == "proxy-connection" || low == "proxy-authorization" {
             continue;
         }
         out = out.header(k, v);
     }
-    // 仅客户端声明接受时强制双档 br,gzip（curl/git 无解压能力）。
-    if sniffed {
-        let forced = if accepts_brotli(req) && accepts_gzip(req) {
-            Some("br, gzip")
-        } else if accepts_brotli(req) {
-            Some("br")
-        } else if accepts_gzip(req) {
-            Some("gzip")
-        } else {
-            None
-        };
-        if let Some(enc) = forced {
-            out = out.header("accept-encoding", enc);
-        }
+    let mark = crate::settings::encoding_of(host);
+    if let Some(enc) = mark.accept_value(accepts_brotli(req), accepts_gzip(req)) {
+        out = out.header("accept-encoding", enc);
     }
     out.body(empty_body()).map_err(|e| e.to_string())
+}
+
+/// 从一次请求/响应推断域名压缩能力：只有发过 br 申请时才有结论（只发 gzip 时上游回 gzip
+/// 不能证明它不吃 br）。发过 br 却没回压缩头 = 上游不提供压缩（裸奔）。
+pub fn infer_encoding(sent_accept: Option<&str>, got_encoding: Option<&str>) -> Option<crate::settings::Encoding> {
+    let sent_br = sent_accept.is_some_and(|v| {
+        v.split(',')
+            .any(|t| t.trim().eq_ignore_ascii_case("br"))
+    });
+    if !sent_br {
+        return None;
+    }
+    Some(match got_encoding {
+        Some(v) if v.trim().eq_ignore_ascii_case("br") => crate::settings::Encoding::Br,
+        Some(v) if v.trim().eq_ignore_ascii_case("gzip") => crate::settings::Encoding::Gzip,
+        _ => crate::settings::Encoding::None,
+    })
+}
+
+/// 观察上游实际用的压缩编码并记表：有结论才写。返回是否新记了一条。
+pub fn observe_encoding(
+    host: &str,
+    sent_accept: Option<&str>,
+    got_encoding: Option<&str>,
+) -> bool {
+    let Some(mark) = infer_encoding(sent_accept, got_encoding) else {
+        return false;
+    };
+    crate::settings::note_encoding(host, mark)
 }
 pub fn prepend_body(prefix: Vec<bytes::Bytes>, tail: BoxBody) -> BoxBody {
     use futures_util::StreamExt;

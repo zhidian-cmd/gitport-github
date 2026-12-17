@@ -66,7 +66,7 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     // 外层超时当场报错；内层 Err 才是 h2 发送错误（含拒流，重试）。
     let resp = retry_on_refused(
         || async {
-            let req = whole_request(url, conds)?;
+            let req = whole_request(url, host, conds)?;
             tokio::time::timeout(
                 std::time::Duration::from_secs(HEAD_STALL_SECS),
                 upstream::h2_send(&up, &req, &None::<Bytes>),
@@ -81,6 +81,7 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     )
     .await?;
     let (parts, body) = resp.into_parts();
+    observe(host, background_accept(host), &parts.headers, log);
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
         .await
         .map_err(|e| format!("收体失败({e})"))?;
@@ -88,16 +89,42 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
-/// 整包请求构造：不带 Range、固定协商 gzip（GitHub 对 br 只回明文，gzip 是它实际能给的最优档）。
+/// 后台拉取的申请编码：按域名压缩标记申请，未知（Any）全发 br,gzip 让服务器自选；
+/// 后台无客户端头可交集，按浏览器全能力申请，拿到响应后由 observe 记表。
+fn background_accept(host: &str) -> Option<&'static str> {
+    crate::settings::encoding_of(host).accept_value(true, true)
+}
+
+/// 带 accept-encoding 的 builder：后台拉取统一入口，有值才写头（none/未知且不支持时不写）。
+fn with_accept(mut b: http::request::Builder, host: &str) -> http::request::Builder {
+    if let Some(enc) = background_accept(host) {
+        b = b.header("accept-encoding", enc);
+    }
+    b
+}
+
+/// 观察响应头记压缩表：全发（Any）第一次拿到结论时写回 settings.json，之后按表走。
+fn observe(host: &str, sent: Option<&str>, headers: &hyper::HeaderMap, log: &LogFn) {
+    let got = headers
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok());
+    if crate::server::upstream::observe_encoding(host, sent, got) {
+        let text = got.unwrap_or("identity");
+        (log)(&format!("[压缩] {host} 实测 {text}, 已记入 settings.json"));
+    }
+}
+
+/// 整包请求构造：不带 Range；编码按域名压缩标记申请（后台全能力）。
 fn whole_request(
     url: &str,
+    host: &str,
     conds: &[(String, String)],
 ) -> Result<hyper::Request<BoxBody>, String> {
     let mut b = hyper::Request::builder()
         .uri(url)
         .header("accept", "*/*")
-        .header("user-agent", upstream::BROWSER_UA)
-        .header("accept-encoding", "gzip");
+        .header("user-agent", upstream::BROWSER_UA);
+    b = with_accept(b, host);
     for (k, v) in conds {
         let name: &'static str = if k == "if-modified-since" {
             "if-modified-since"
@@ -155,7 +182,7 @@ async fn fetch_retried(
     log: &LogFn,
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
     retry_on_refused(
-        || fetch_bytes(up, log, url, referer, conds),
+        || fetch_bytes(up, host, log, url, referer, conds),
         "分片",
         host,
         &path_of_url(url),
@@ -167,13 +194,14 @@ async fn fetch_retried(
 /// 拉取全程：初片探大小 → 按需开段 → 合并；响应组装在调用方，conds 空表 = 不带条件头。
 async fn fetch_bytes(
     up: &crate::pool::ledger::H2Upstream,
+    host: &str,
     log: &LogFn,
     url: &str,
     referer: Option<&str>,
     conds: &[(String, String)],
 ) -> Result<(u16, Vec<Vec<String>>, Bytes), String> {
-    // 初片请求：br + Range 首段；防盗链域（如 pximg）带上 Referer。
-    let req2 = probe_request(url, referer, conds)?;
+    // 初片请求：按压缩标记申请 + Range 首段；防盗链域（如 pximg）带上 Referer。
+    let req2 = probe_request(url, host, referer, conds)?;
     let resp = tokio::time::timeout(
         std::time::Duration::from_secs(HEAD_STALL_SECS),
         upstream::h2_send(up, &req2, &None::<Bytes>),
@@ -181,6 +209,12 @@ async fn fetch_bytes(
     .await
     .map_err(|_| format!("{HEAD_STALL_SECS}s 不发响应头, 判装死"))??;
     let (parts, body) = resp.into_parts();
+    observe(
+        host,
+        background_accept(host),
+        &parts.headers,
+        log,
+    );
 
     // 304：条件请求命中，原样回（空体）。
     if parts.status == StatusCode::NOT_MODIFIED {
@@ -302,16 +336,23 @@ fn replay_headers(map: &hyper::HeaderMap, body_len: usize) -> Vec<Vec<String>> {
     out
 }
 
-/// 初片请求构造（h1/h2 两路共用）：Range 首段、防盗链域带 Referer；conds = 浏览器条件头，库存传空表要全量 200。
+/// 初片请求构造（h1/h2 两路共用）：按压缩标记申请 + Range 首段、防盗链域带 Referer；conds = 浏览器条件头，库存传空表要全量 200。
 fn probe_request(
     url: &str,
+    host: &str,
     referer: Option<&str>,
     conds: &[(String, String)],
 ) -> Result<hyper::Request<BoxBody>, String> {
-    let mut extra: Vec<(&'static str, hyper::header::HeaderValue)> = vec![
-        ("accept", hyper::header::HeaderValue::from_static("*/*")),
-        ("accept-encoding", hyper::header::HeaderValue::from_static("br")),
-    ];
+    let mut extra: Vec<(&'static str, hyper::header::HeaderValue)> = vec![(
+        "accept",
+        hyper::header::HeaderValue::from_static("*/*"),
+    )];
+    if let Some(enc) = background_accept(host) {
+        extra.push((
+            "accept-encoding",
+            hyper::header::HeaderValue::from_static(enc),
+        ));
+    }
     for (k, v) in conds {
         // 名字回映到 'static 字面量（conds 只会来自这两个固定头名）。
         let name: &'static str = if k == "if-modified-since" {
@@ -335,17 +376,23 @@ fn probe_request(
     upstream::get_range(url, 0, SEGMENT_BYTES - 1, extra)
 }
 
-/// 段请求构造（h1/h2 两腿共用）：br + 浏览器 UA，防盗链域带 Referer。
+/// 段请求构造（h1/h2 两腿共用）：用初片实际编码申请（全程同编码防漂移），防盗链域带 Referer。
 fn range_request(
     url: &str,
     a: u64,
     b: u64,
+    enc: Option<&str>,
     referer: Option<&str>,
 ) -> Result<hyper::Request<BoxBody>, String> {
-    let mut extra: Vec<(&'static str, hyper::header::HeaderValue)> = vec![
-        ("accept", hyper::header::HeaderValue::from_static("*/*")),
-        ("accept-encoding", hyper::header::HeaderValue::from_static("br")),
-    ];
+    let mut extra: Vec<(&'static str, hyper::header::HeaderValue)> = vec![(
+        "accept",
+        hyper::header::HeaderValue::from_static("*/*"),
+    )];
+    if let Some(enc) = enc {
+        let value = hyper::header::HeaderValue::from_str(enc)
+            .map_err(|e| format!("段压缩头构造失败: {e}"))?;
+        extra.push(("accept-encoding", value));
+    }
     if let Some(r) = referer {
         extra.push((
             "referer",
@@ -412,7 +459,8 @@ async fn pull_range(
             (log)(&format!("[分片] 段{a}-{b} 首拨失败({why}), 重试一次"));
         }
         let seg: Result<Vec<u8>, String> = async {
-            let req = range_request(url, a, b, referer)?;
+            // 用初片实际编码申请段，保证全程同编码；初片没压（None）则段也不申请。
+            let req = range_request(url, a, b, anchor_enc, referer)?;
             let resp = tokio::time::timeout(
                 std::time::Duration::from_secs(HEAD_STALL_SECS),
                 upstream::h2_send(up, &req, &None::<Bytes>),
