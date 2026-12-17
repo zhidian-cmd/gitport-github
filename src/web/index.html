@@ -190,13 +190,25 @@
     const upstream = await fetch(target, { method, headers: upHeaders, body: request.body, redirect: "follow" });
     if (cacheable && method === "GET" && upstream.ok && upstream.status === 200) {
       // put 对 206/304/Vary:* 会 reject；这里上游恒 200（Range 已剥），catch 掉防未处理拒绝刷屏。
+      if (fullFetch) {
+        // Range 未命中：缓存支与切片支必须各自独立。旧代码 upstream.clone() 两支共享同一条流，
+        // sliceBody 读够这一片就 reader.cancel()，把 clone 出去的缓存流一并掐断，
+        // 缓存只剩开头一小截（header 仍是全长）→ 后续高位 Range 命中残流，206 却 0 字节。
+        // 显式 tee 成两支：缓存支完整写入不受切片支 cancel 影响，切片支随便 cancel。
+        const [cacheBody, clientBody] = upstream.body.tee();
+        ctx.waitUntil(
+          caches.default.put(target.toString(), new Response(cacheBody, { status: 200, headers: upstream.headers }))
+            .catch(() => {})
+        );
+        return sliceResponse(new Response(clientBody, { status: 200, headers: upstream.headers }), range, false);
+      }
       ctx.waitUntil(
         caches.default.put(target.toString(), upstream.clone())
           .catch(() => {})
       );
     }
     if (fullFetch && upstream.ok && upstream.status === 200) {
-      return sliceResponse(upstream, range, method === "HEAD");
+      return sliceResponse(upstream, range, false);
     }
     return upstream;
   }
@@ -214,20 +226,25 @@ function sliceBody(reader, start, end) {
         try { await reader.cancel(); } catch (e) {}
         return;
       }
-      const { value, done } = await reader.read();
-      if (done) { controller.close(); return; }
-      let chunk = value;
-      if (skipped &lt; start) {
-        const skip = Math.min(start - skipped, chunk.byteLength);
-        skipped += skip;
-        chunk = chunk.subarray(skip);
-        if (chunk.byteLength === 0) return;
+      // 一直读到能吐出非空数据为止：跳过的整块不能 return（那会交出空 chunk 把流挂死），
+      // 必须继续 read 下一块。高位 start 要跨过几十块，这里曾导致 206 但 0 字节。
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) { controller.close(); return; }
+        let chunk = value;
+        if (skipped &lt; start) {
+          const skip = Math.min(start - skipped, chunk.byteLength);
+          skipped += skip;
+          chunk = chunk.subarray(skip);
+          if (chunk.byteLength === 0) continue; // 整块被跳过：读下一块，别 return
+        }
+        if (want !== null && sent + chunk.byteLength &gt; want) {
+          chunk = chunk.subarray(0, want - sent);
+        }
+        sent += chunk.byteLength;
+        controller.enqueue(chunk);
+        return;
       }
-      if (want !== null && sent + chunk.byteLength &gt; want) {
-        chunk = chunk.subarray(0, want - sent);
-      }
-      sent += chunk.byteLength;
-      controller.enqueue(chunk);
     },
     cancel() {
       try { reader.cancel(); } catch (e) {}
