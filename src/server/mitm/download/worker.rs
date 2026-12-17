@@ -517,14 +517,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
     }
     set_status(|s| {
         s.stage = "探测大小".to_string();
-        s.channels = sources
-            .iter()
-            .map(|(label, _)| ChannelInfo {
-                label: label.clone(),
-                done: 0,
-                alive: false,
-            })
-            .collect();
+        s.channels = Vec::new(); // 面板只显示在建通道：建连 ✅ 后由主循环逐拍填充
     });
 
     let mut handles = Vec::new();
@@ -588,6 +581,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                 .unwrap()
                 .sources
                 .iter()
+                .filter(|c| c.alive) // 面板只显示正在工作的来源：建连 ✅ 才上榜，出局/干完即消失
                 .map(|c| ChannelInfo {
                     label: c.label.clone(),
                     done: c.done,
