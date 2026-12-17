@@ -3,7 +3,7 @@ use crate::certgen::Authority;
 use crate::config;
 use crate::logger::Logger;
 use crate::settings;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
@@ -12,14 +12,6 @@ use std::sync::Arc;
 const INDEX_HTML: &str = include_str!("web/index.html");
 const STYLE_CSS: &str = include_str!("web/style.css");
 const APP_JS: &str = include_str!("web/app.js");
-/// 部署教程截图（五步图，编译期内嵌 WebP q=75）。
-const GUIDE_IMAGES: [&[u8]; 5] = [
-    include_bytes!("web/guide/step1.webp"),
-    include_bytes!("web/guide/step2.webp"),
-    include_bytes!("web/guide/step3.webp"),
-    include_bytes!("web/guide/step4.webp"),
-    include_bytes!("web/guide/step5.webp"),
-];
 
 #[derive(Clone)]
 pub struct App {
@@ -87,7 +79,6 @@ pub async fn serve(app: Arc<App>) -> Result<(), String> {
         .route("/", axum::routing::get(index))
         .route("/style.css", axum::routing::get(style))
         .route("/app.js", axum::routing::get(app_js))
-        .route("/guide/{file}", axum::routing::get(guide_img))
         .route("/proxy.pac", axum::routing::get(proxy_pac))
         .route("/api/status", axum::routing::get(api_status))
         .route("/api/logs", axum::routing::get(api_logs))
@@ -200,19 +191,6 @@ async fn style() -> Response {
 
 async fn app_js() -> Response {
     static_asset(APP_JS, "application/javascript; charset=utf-8")
-}
-
-/// /guide/stepN.webp → GUIDE_IMAGES[n-1]；其余 404。
-async fn guide_img(Path(file): Path<String>) -> Response {
-    let n = file
-        .strip_prefix("step")
-        .and_then(|s| s.strip_suffix(".webp"))
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| (1..=GUIDE_IMAGES.len()).contains(n));
-    match n {
-        Some(n) => static_asset(GUIDE_IMAGES[n - 1], "image/webp"),
-        None => (StatusCode::NOT_FOUND, "not found").into_response(),
-    }
 }
 /// 分流 PAC：host 名单来自路由表；统计信标拉黑（DNS 污染域直连挂死拖页面，命中回必败代理秒死）。
 const PAC_BLOCKED: &[&str] = &["google-analytics.com", "analytics.google.com"];
