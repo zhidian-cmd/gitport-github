@@ -2,27 +2,27 @@
   "ips": [
     {
       "ip": "140.82.112.3",
-      "hosts": ["github.com", "*.github.com"]
+      "hosts": ["github.com", "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"]
     },
     {
       "ip": "140.82.112.4",
-      "hosts": ["github.com", "*.github.com"]
+      "hosts": ["github.com", "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"]
     },
     {
       "ip": "140.82.113.3",
-      "hosts": ["github.com", "*.github.com"]
+      "hosts": ["github.com", "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"]
     },
     {
       "ip": "140.82.113.4",
-      "hosts": ["github.com", "*.github.com"]
+      "hosts": ["github.com", "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"]
     },
     {
       "ip": "140.82.114.3",
-      "hosts": ["github.com", "*.github.com"]
+      "hosts": ["github.com", "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"]
     },
     {
       "ip": "140.82.114.4",
-      "hosts": ["github.com", "*.github.com"]
+      "hosts": ["github.com", "*.github.com(api,archiveprogram,codeload,desktop,docs,mcp,pages,raw,resources,skills,socialimpact,support,uploads)"]
     },
     {
       "ip": "140.82.116.3",
@@ -356,6 +356,6 @@
     }
   ],
   "routes": {
-    "content": ["*.githubusercontent.com(camo,cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)", "githubassets.com", "*.pximg.net", "codeload.github.com"]
+    "content": ["*.githubusercontent.com(camo,cloud-camo,copilot-proxy,experiments,github,github-production-user-asset-6210df1e,notebooks,objects-origin,render,viewscreen)", "*.githubassets.com", "githubassets.com", "*.pximg.net", "codeload.github.com"]
   }
 }

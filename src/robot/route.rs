@@ -117,7 +117,7 @@ pub(crate) fn rule_matches_host(raw: &str, host: &str) -> bool {
     row.hits(&host.to_ascii_lowercase())
 }
 
-/// host 侧路由行；裸键含自身+子域，`*.` 仅子域，最长键胜。
+/// host 侧路由行；裸键只认自身，`*.` 认子域，括号排除把子域让给自己的显式行。
 pub struct RouteRow {
     /// 裸键（保留 `*.`，无括号）：与 host_index 键一致，落盘/展示用 raw_rule 原文。
     pub key: String,
@@ -125,10 +125,8 @@ pub struct RouteRow {
     pub content: bool,
     /// 去掉 `*.` 的裸域名，全小写。
     bare: String,
-    /// `*.` 前缀：只认子域，裸域不命中。
+    /// `*.` 前缀：认子域，裸域不命中。
     sub_only: bool,
-    /// 具体度 = bare 的字符数；多条同时命中时长的胜。
-    rank: usize,
     /// 括号排除项：命中泛化键但落在这些子域标签上时，本行不命中。
     excludes: Vec<String>,
 }
@@ -166,7 +164,6 @@ impl RouteRow {
             return Err(format!("key {key:?} 不像域名（至少一个点）"));
         }
         Ok(Self {
-            rank: bare.len(),
             key,
             content,
             bare,
@@ -175,18 +172,22 @@ impl RouteRow {
         })
     }
 
-    /// host 命中要求点分隔边界（evilgithub.com 不命中 github.com），且不在括号排除里。
+    /// 裸键只认自身，`*.` 认子域且要求点分隔边界；命中子域时再看括号排除。
     #[inline]
     fn hits(&self, host_lower: &str) -> bool {
-        let base_hit = if host_lower.len() > self.bare.len() && host_lower.ends_with(&self.bare) {
-            host_lower.as_bytes()[host_lower.len() - self.bare.len() - 1] == b'.'
+        if self.sub_only {
+            // 通配只认子域：比裸域长、以裸域结尾、边界是点，且不在括号排除里。
+            if host_lower.len() <= self.bare.len()
+                || !host_lower.ends_with(&self.bare)
+                || host_lower.as_bytes()[host_lower.len() - self.bare.len() - 1] != b'.'
+            {
+                return false;
+            }
+            !excluded_by(&self.excludes, host_lower, &self.bare)
         } else {
-            !self.sub_only && host_lower == self.bare
-        };
-        if !base_hit || host_lower == self.bare {
-            return base_hit;
+            // 裸键只认精确相等，不再向下覆盖子域。
+            host_lower == self.bare
         }
-        !excluded_by(&self.excludes, host_lower, &self.bare)
     }
 }
 
@@ -339,24 +340,9 @@ pub fn route_for(host: &str) -> Option<Hit> {
         Some(v) => *v,
         None => {
             // 转小写；每个 host 只算一次，结果进 memo。
+            // 括号排除已把子域分干净，一个 host 至多命中一行，取首个即可。
             let lower = host.to_ascii_lowercase();
-            let mut best: Option<usize> = None;
-            for (i, r) in topo.rows.iter().enumerate() {
-                if !r.hits(&lower) {
-                    continue;
-                }
-                // 同 rank 时更具体的声明胜（避免靠表内顺序）。
-                let better = match best {
-                    None => true,
-                    Some(b) => {
-                        let cur = &topo.rows[b];
-                        r.rank > cur.rank || (r.rank == cur.rank && r.sub_only && !cur.sub_only)
-                    }
-                };
-                if better {
-                    best = Some(i);
-                }
-            }
+            let best = topo.rows.iter().position(|r| r.hits(&lower));
             if memo.len() < 4096 {
                 memo.insert(host.to_string(), best);
             }
