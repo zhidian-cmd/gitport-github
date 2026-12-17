@@ -115,6 +115,7 @@ pub(crate) fn default_rows() -> Vec<IntentRow> {
                 "codeload.github.com",
                 "objects.githubusercontent.com",
                 "release-assets.githubusercontent.com",
+                "github.com/*/releases/download/*",
             ],
         ),
         row(

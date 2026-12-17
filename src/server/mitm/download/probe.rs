@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 /// 探测 Range 请求大小（与服务端肯推多少有关，与首片大小无关——首片=第一帧，多大记多大）。
 pub const PROBE_LEN: u64 = 256 * 1024;
-/// 首帧等待预算（首帧迟迟不来的兜底）。
+/// 首帧等待预算（单条流的兜底）。
 const BODY_BUDGET: Duration = Duration::from_secs(30);
 /// 跟跳上限，防环。
 const MAX_HOPS: u8 = 6;
@@ -142,6 +142,7 @@ pub async fn first_head(
     drop(tx);
 
     // 等所有通道给出终态（各自取到首帧就掐流，不会为等满试探片拖时间）。
+    // 慢镜像服务端跟跳后才吐首帧，必须等它——提前发车等于把镜像全踢出局。
     let mut rows: Vec<(u32, u64, u64, Vec<u8>, Option<String>, String, String, H2Upstream)> =
         Vec::new();
     while let Some(r) = rx.recv().await {

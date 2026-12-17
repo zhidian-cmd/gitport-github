@@ -360,7 +360,7 @@
   },
   "intentTable": {
     "intercept": ["collector.github.com", "alive.github.com", "ads.pixiv.net", "api.github.com/_private/browser/*"],
-    "download": ["codeload.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"],
+    "download": ["codeload.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "github.com/*/releases/download/*"],
     "cache": ["github.com/", "github.com/assets-cdn/worker/*", "viewscreen.githubusercontent.com/*.{asset}", "github.githubassets.com", "camo.githubusercontent.com", "avatars.githubusercontent.com", "user-images.githubusercontent.com", "private-user-images.githubusercontent.com", "media.githubusercontent.com", "raw.githubusercontent.com", "*.{media}"],
     "shard": ["*.pximg.net/*", "www.pixiv.net/*.{media}", "www.pixiv.net/*.{asset}", "embed.pixiv.net/*.{media}", "embed.pixiv.net/*.{asset}"]
   }

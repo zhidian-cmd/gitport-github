@@ -233,9 +233,11 @@ function renderDl(s) {
   $('dlSize').textContent = fmtBytes(s.done || 0) + ' / ' + fmtBytes(s.total || 0)
     + (s.speed ? ' · ' + fmtBytes(s.speed) + '/s' : '');
   const chans = s.channels || [];
-  $('dlChannels').innerHTML = chans.map(c =>
-    '<div class="meta">' + esc(c.label) + ' — ' + fmtBytes(c.done || 0) + (c.alive ? ' · 进行中' : ' · 已停') + '</div>'
-  ).join('');
+  $('dlChannels').innerHTML = chans.map(c => {
+    // 段下完退役 ≠ 镜像死了：有产出但没在跑显示"段完"，零产出才显示"出局"。
+    const state = c.alive ? '进行中' : ((c.done || 0) > 0 ? '段完' : '出局');
+    return '<div class="meta">' + esc(c.label) + ' — ' + fmtBytes(c.done || 0) + ' · ' + state + '</div>';
+  }).join('');
 }
 // 选择保存文件夹：后端弹系统目录选择框，回填绝对路径。
 $('dlPick').onclick = async () => {

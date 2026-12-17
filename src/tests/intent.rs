@@ -124,9 +124,14 @@ fn intent_follows_loaded_table() {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     use crate::robot::route_store::IntentRow;
-    // 默认表：collector 归拦截。
+    // 默认表：collector 归拦截；release 下载第一跳就转交，先于 github.com/ 缓存键命中。
     crate::intent::install_rows(crate::intent::default_rows());
     assert_eq!(intent_of("collector.github.com", "/x"), Some(Intent::Intercept));
+    assert_eq!(
+        intent_of("github.com", "/owner/repo/releases/download/v1/file.zip"),
+        Some(Intent::Download),
+        "release 下载须先于 github.com/ 缓存键命中"
+    );
     // 换成一张把 collector 归缓存的表。
     crate::intent::install_rows(vec![IntentRow {
         intent: "cache".into(),
