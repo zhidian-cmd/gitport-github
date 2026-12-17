@@ -26,9 +26,9 @@ pub fn set_webui_port(p: u16) {
 }
 
 pub const HEAD_TIMEOUT_SECS: u64 = 30;
-/// 拨号上限：TCP 1.15s、TLS 1.35s（合计 2.5s）。
-pub const TCP_CONNECT_TIMEOUT_MS: u64 = 1150;
-pub const TLS_HANDSHAKE_TIMEOUT_MS: u64 = 1350;
+/// 拨号上限：TCP 3s、TLS 3s。跨境 RTT 抖动下 1.15s/1.35s 概率性割活 IP（同 IP 隔 2s 翻案实证）。
+pub const TCP_CONNECT_TIMEOUT_MS: u64 = 3000;
+pub const TLS_HANDSHAKE_TIMEOUT_MS: u64 = 3000;
 /// h2 SETTINGS 握手限时：防对端装死永久持有 per-host 拨号锁。
 pub const H2_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
 

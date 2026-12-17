@@ -326,6 +326,16 @@ pub async fn dial_host_h1(host: &str) -> std::io::Result<BoringTls> {
     Ok(tls)
 }
 
+/// 表内 IP 拨一条纯 h1（表内直连防干扰配方 3b0bef8：无SNI，干扰入口不存在；ALPN 只报
+/// http/1.1，服务器无视 ALPN 时按 HTTP 默认即 h1.1，故不硬校验）。证书不校验。
+pub async fn dial_ip_h1(ip: &str) -> std::io::Result<Dialed> {
+    let _permit = gate_acquire().await;
+    let tcp = tcp_connect(ip).await?;
+    let ssl = client_ssl_h1()?;
+    let tls = tls_handshake(ssl, tcp, "直连 ", TLS_HANDSHAKE_TIMEOUT_MS).await?;
+    Ok(Dialed::Tls(tls))
+}
+
 // ---------- 公共拨号簿记：游标 / 拨号认领 / 候选表（h2 机器人与 h1.1 通道架共用） ----------
 
 use crate::robot::route;

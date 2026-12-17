@@ -489,6 +489,7 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         crate::robot::DialSkip {
             host: "github.com",
             tls_handshake: false,
+            h1: false,
         },
         None,
     )
@@ -507,6 +508,7 @@ async fn serial_dial_rotates_on_failure_and_parks_on_success() {
         crate::robot::DialSkip {
             host: "github.com",
             tls_handshake: false,
+            h1: false,
         },
         None,
     )

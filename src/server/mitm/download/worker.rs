@@ -2,7 +2,7 @@
 //! 不进连接池、不做副本、不测速、不扩容。片数=通道数，按通道数平均分，每个通道只领一片下到底。
 
 use super::*;
-use crate::pool::ledger::H2Upstream;
+use crate::robot::hands::Dialed;
 use crate::server::upstream::{self};
 use http_body_util::BodyExt;
 use std::io::Write as _;
@@ -142,16 +142,62 @@ fn collect_sources(url: &str) -> Vec<(String, SourceKind)> {
     out
 }
 
+/// 分段下载 h1 腿：表内走无SNI 串发（游标/候选照旧，3b0bef8 配方），表外走 SNI=host 现成 h1 拨号。
+/// 返回 (裸 TLS 连接, 端点描述)；hyper http1 握手交给 h1_stream。
+async fn dial_h1(host: &str, log: &LogFn) -> Result<(Dialed, String), String> {
+    if crate::robot::route::dial_targets(host).is_some() {
+        let (d, ip) = crate::robot::serial_dial_skip(
+            crate::robot::DialSkip {
+                host,
+                tls_handshake: true,
+                h1: true,
+            },
+            Some(log),
+        )
+        .await?;
+        Ok((d, ip))
+    } else {
+        let tls = crate::robot::hands::dial_host_h1(host)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((Dialed::Tls(tls), host.to_string()))
+    }
+}
+
+/// h1 单发：一条连接一个请求（连接随响应体用完即弃），响应头预算内未到即超时。
+async fn h1_stream(
+    dialed: Dialed,
+    req: hyper::Request<upstream::BoxBody>,
+    budget: Duration,
+) -> Result<(hyper::Response<upstream::BoxBody>, u64), String> {
+    let t0 = Instant::now();
+    match tokio::time::timeout(budget, upstream::h1_send(dialed, req)).await {
+        Ok(r) => r.map(|resp| (resp, t0.elapsed().as_millis() as u64)),
+        Err(_) => Err(upstream::ERR_BUDGET_TIMEOUT.to_string()),
+    }
+}
+
 /// 探大小：用本任务独占连接发 256KB Range，遇真 3xx 才重拨重跑，拿到 total + 文件名即掐流（数据不写盘）。
 async fn probe_size(
-    up: &mut H2Upstream,
+    up: &mut Option<Dialed>,
     url: &mut String,
     log: &LogFn,
 ) -> Result<(u64, Option<String>), String> {
     for _ in 0..MAX_HOPS {
         let req = range_req(url, 0, super::probe::PROBE_LEN)
             .map_err(|e| format!("请求构造失败: {e}"))?;
-        let (resp, _ms) = upstream::stream_on(up, &req, &None, HEAD_BUDGET)
+        // h1 一条连接一个请求：首跳用建连现成连接，跳转后每跳新拨，用完即弃。
+        let dialed = match up.take() {
+            Some(d) => d,
+            None => {
+                let h = host_of(url);
+                dial_h1(&h, log)
+                    .await
+                    .map_err(|e| format!("重拨 {h} 失败: {e}"))?
+                    .0
+            }
+        };
+        let (resp, _ms) = h1_stream(dialed, req, HEAD_BUDGET)
             .await
             .map_err(|e| format!("取响应头失败: {e}"))?;
         if resp.status().is_redirection() {
@@ -164,9 +210,6 @@ async fn probe_size(
             let new_url = resolve_location(url, &loc);
             let new_host = host_of(&new_url);
             (log)(&format!("[探路] 跳转 → {new_host}, 重拨重跑试探"));
-            *up = dial_detached(&new_host, log)
-                .await
-                .map_err(|e| format!("重拨 {new_host} 失败: {e}"))?;
             *url = new_url;
             continue;
         }
@@ -199,7 +242,7 @@ enum SpanErr {
 
 /// 用本任务独占连接下一片：从分片文件已有长度续传，逐帧顺序写盘。
 async fn download_span(
-    up: &mut H2Upstream,
+    up: &mut Option<Dialed>,
     url: &str,
     start: u64,
     end: u64,
@@ -215,7 +258,15 @@ async fn download_span(
     }
     let req = range_req(url, start + written, end)
         .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
-    let (resp, _ms) = upstream::stream_on(up, &req, &None, HEAD_BUDGET)
+    // 每片独占一条 h1 连接：建连阶段剩下的现成连接优先，否则新拨，跑完即弃。
+    let dialed = match up.take() {
+        Some(d) => d,
+        None => dial_h1(&host_of(url), log)
+            .await
+            .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?
+            .0,
+    };
+    let (resp, _ms) = h1_stream(dialed, req, HEAD_BUDGET)
         .await
         .map_err(|e| SpanErr::Net(format!("取响应头失败: {e}")))?;
     let status = resp.status();
@@ -300,18 +351,20 @@ async fn source_worker(
 
     let mut url = kind.initial_url();
     let host = host_of(&url);
-    let mut up = match dial_detached(&host, &log).await {
-        Ok(u) => u,
+    let (conn, endpoint) = match dial_h1(&host, &log).await {
+        Ok((d, ep)) => (d, ep),
         Err(e) => {
-            (log)(&format!("[来源] {label0} 建连失败: {e}"));
+            (log)(&format!("[建连] {label0} ❌ {e}"));
             return;
         }
     };
+    (log)(&format!("[建连] {label0} ✅h1 {endpoint}"));
     let label = if label0 == "直连" {
-        format!("直连 {}", up.ip)
+        format!("直连 {endpoint}")
     } else {
         label0
     };
+    let mut up = Some(conn);
     {
         let mut t = table.lock().unwrap();
         t.sources[idx].label = label.clone();
@@ -385,7 +438,6 @@ async fn source_worker(
         tokio::time::sleep(POLL).await;
     }
     if table.lock().unwrap().cancel {
-        up.close.notify_one();
         return;
     }
 
@@ -399,12 +451,10 @@ async fn source_worker(
         })
     };
     let Some((start, end)) = got else {
-        up.close.notify_one();
         return;
     };
     // 一次下到底：成功标记完成；任何失败就地退出本来源（不重拨、不退还、不重试）。
     if table.lock().unwrap().cancel {
-        up.close.notify_one();
         return;
     }
     match download_span(&mut up, &url, start, end, &table, idx, &log).await {
@@ -426,7 +476,6 @@ async fn source_worker(
             (log)(&format!("[来源] {label} 片中断: {e}, 出局"));
         }
     }
-    up.close.notify_one();
 }
 
 /// run() 存活期间挂着所有来源任务，返回即 abort，不留后台。

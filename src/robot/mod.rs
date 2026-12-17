@@ -52,6 +52,8 @@ fn dial_order(circle: &[route::NodeIp]) -> Vec<usize> {
 pub struct DialSkip<'a> {
     pub host: &'a str,
     pub tls_handshake: bool,
+    /// h1 腿（download 专用）：表内无SNI + ALPN 只报 http/1.1（3b0bef8 配方），不选 ECH。
+    pub h1: bool,
 }
 
 /// 串发日志限速：每 host 每 60s 最多 12 行。
@@ -96,6 +98,7 @@ pub async fn serial_dial_skip(
     let DialSkip {
         host,
         tls_handshake,
+        h1,
     } = req;
     let Some(row) = route::route_for(host) else {
         return Err(format!("域名不在路由表({host})"));
@@ -111,7 +114,11 @@ pub async fn serial_dial_skip(
             let claim = tls_handshake;
             if !claim || claim_dial(&cursor_ip) {
                 let t0 = Instant::now();
-                let result = dial_one(&cursor_ip, tls_handshake).await;
+                let result = if h1 {
+                    hands::dial_ip_h1(&cursor_ip).await
+                } else {
+                    dial_one(&cursor_ip, tls_handshake).await
+                };
                 if claim {
                     release_dial(&cursor_ip);
                 }
@@ -155,10 +162,14 @@ pub async fn serial_dial_skip(
         }
         tried += 1;
         let t0 = Instant::now();
-        // ech 行走双信封拨号（真名锁内层）；仅 TLS 腿触发。
-        let result = match (tls_handshake, &p.ech) {
-            (true, Some(ech_name)) => dial_one_ech(&p.ip, host, ech_name).await,
-            _ => dial_one(&p.ip, tls_handshake).await,
+        // ech 行走双信封拨号（真名锁内层）；仅 TLS 腿触发。h1 腿走无SNI 配方，不选 ECH。
+        let result = if h1 {
+            hands::dial_ip_h1(&p.ip).await
+        } else {
+            match (tls_handshake, &p.ech) {
+                (true, Some(ech_name)) => dial_one_ech(&p.ip, host, ech_name).await,
+                _ => dial_one(&p.ip, tls_handshake).await,
+            }
         };
         if claim {
             release_dial(&p.ip);
@@ -311,6 +322,7 @@ pub(crate) async fn h2_dial(host: &str, log: &LogFn, detach: bool) -> Result<H2U
         DialSkip {
             host,
             tls_handshake: true,
+            h1: false,
         },
         Some(log),
     )
