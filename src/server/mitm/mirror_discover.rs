@@ -26,9 +26,13 @@ pub(crate) fn fill_template(tpl: String, mirror: &str, orig_url: &str) -> String
     } else {
         String::new()
     };
+    // {url_noscheme}：去掉 scheme 的裸路径（gh.meali.top 这类只认 mirror/github.com/...，
+    // 带 https:// 会被 307 到编码路径、Range 被 CF 缓存吞掉）。其余镜像不受影响。
+    let url_noscheme = after_scheme;
     let mut out = tpl
         .replace("{mirror}", mirror)
         .replace("{url}", orig_url)
+        .replace("{url_noscheme}", url_noscheme)
         .replace("{owner}", owner)
         .replace("{repo}", repo)
         .replace("{ref}", reference)
@@ -48,6 +52,7 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
         "https://raw.githubusercontent.com/zhidian-cmd/gitport-github/main/README.md";
     const USAGE_TEMPLATES: &[&str] = &[
         "{mirror}/{url}",
+        "{mirror}/{url_noscheme}",
         "{mirror}/{url_enc}",
         "{mirror}/?url={url}",
         "{mirror}/?url={url_enc}",
@@ -137,4 +142,32 @@ pub(crate) async fn discover_template(mirror: &str, log: &LogFn) -> Result<Strin
         (log)(&format!("[镜像] {mirror} 模式 {tpl} 不符: {verdict}"));
     }
     Err("试遍已知用法都不匹配".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fill_template, UNRESERVED_SET};
+    use percent_encoding::utf8_percent_encode;
+
+    const ORIG: &str = "https://github.com/owner/repo/releases/download/v1/f.zip";
+
+    #[test]
+    fn url_noscheme_drops_scheme_but_keeps_full_path() {
+        assert_eq!(
+            fill_template("{mirror}/{url_noscheme}".to_string(), "https://gh.meali.top", ORIG),
+            "https://gh.meali.top/github.com/owner/repo/releases/download/v1/f.zip"
+        );
+    }
+
+    #[test]
+    fn legacy_templates_unchanged() {
+        assert_eq!(
+            fill_template("{mirror}/{url}".to_string(), "https://gh-proxy.org", ORIG),
+            format!("https://gh-proxy.org/{ORIG}")
+        );
+        assert_eq!(
+            fill_template("{mirror}/{url_enc}".to_string(), "https://m", ORIG),
+            format!("https://m/{}", utf8_percent_encode(ORIG, UNRESERVED_SET))
+        );
+    }
 }

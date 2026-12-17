@@ -71,7 +71,7 @@ fn default_worker_mirrors() -> Vec<WorkerMirror> {
         ("https://gh-proxy.org", ""),
         ("https://gh-proxy.com", ""),
         ("https://ghgo.de5.net", ""),
-        ("https://gh.meali.top", ""),
+        ("https://gh.meali.top", "{mirror}/{url_noscheme}"),
         ("https://gh.dpik.top", ""),
         ("https://ghproxy.icu", ""),
         ("https://v4.gh-proxy.org", "{mirror}/{url}"),
