@@ -167,8 +167,8 @@ fn run() {
     }
 
     let on_quit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        // 路由表平时只在内存，退出时立即落盘。
-        crate::robot::route_store::save_routes_now();
+        // 路由表不整表回写：磁盘为准，手改才不会被冲掉。
+        // 只有 IP 测速(latency)与 memo 记忆变化时按需落盘，见 probe.rs / route_store.rs。
         // 系统代理还原失败必须留痕（PAC 死端口会整机断网）。
         let note = settings::remove_system_proxy();
         if note.contains("失败") {

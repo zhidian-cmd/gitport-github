@@ -102,7 +102,7 @@ sequenceDiagram
     else 正常
         M->>D: run() 起 tao 窗口 + wry(WebView2) + 托盘
     end
-    Note over M: 退出时：save_routes_now() → remove_system_proxy() → stop_proxy()
+    Note over M: 退出时：remove_system_proxy() → stop_proxy()（路由表不整表回写，磁盘为准）
 ```
 
 启动打一行分段耗时（配置 / 路由表 / CA / 代理）落 `.cache/tray.log`，排障用。主线程 panic 有护栏：catch_unwind 补一次系统代理还原再退出（PAC 死端口会整机断网）。
