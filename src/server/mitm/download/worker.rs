@@ -348,8 +348,9 @@ async fn download_span(
     let _ = file.flush();
     meter.seal();
     if let Some((first_ms, total_b, frames, total_ms)) = meter.summary() {
+        let (rate, _iqr) = meter.robust_rate();
         (log)(&format!(
-            "[meter] 通道#{} {meter_label}: 首帧 {first_ms}ms, {frames} 帧 {total_b}B / {total_ms}ms",
+            "[meter] 通道#{} {meter_label}: 首帧 {first_ms}ms, {frames} 帧 {total_b}B / {total_ms}ms, 中位速率 {rate:.0}B/ms",
             meter.id
         ));
     }

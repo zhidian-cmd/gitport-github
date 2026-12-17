@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -57,6 +57,53 @@ impl Meter {
         let total: u64 = s.iter().map(|(_, n)| n).sum();
         let total_ms = (s[s.len() - 1].0 - self.t0).as_millis() as u64;
         Some((first_ms, total, s.len(), total_ms))
+    }
+
+    /// 间隙序列：相邻采样的 (间隔, 该间隔交付的字节)。停顿原样显形——合并不藏间隙。
+    pub(crate) fn gaps(&self) -> Vec<(Duration, u64)> {
+        self.samples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .windows(2)
+            .map(|w| (w[1].0 - w[0].0, w[1].1))
+            .collect()
+    }
+
+    /// 鲁棒速率 (B/ms)：逐帧速率（帧字节÷前置间隙）的中位数 + IQR——特大数据包/长间隙撬不动中位数；
+    /// 有效速率样本 < 3 退化为 总字节÷总时长（IQR 记 0）。
+    pub(crate) fn robust_rate(&self) -> (f64, f64) {
+        let s = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        if s.len() < 2 {
+            return (0.0, 0.0);
+        }
+        let mut rates: Vec<f64> = s
+            .windows(2)
+            .filter_map(|w| {
+                let ms = (w[1].0 - w[0].0).as_secs_f64() * 1000.0;
+                (ms > 0.0).then_some(w[1].1 as f64 / ms)
+            })
+            .collect();
+        if rates.len() >= 3 {
+            rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let q = |p: f64| rates[((rates.len() - 1) as f64 * p).round() as usize];
+            let med = q(0.5);
+            return (med, q(0.75) - q(0.25));
+        }
+        let total: u64 = s.iter().map(|(_, n)| n).sum();
+        let ms = (s[s.len() - 1].0 - s[0].0).as_secs_f64() * 1000.0;
+        (if ms > 0.0 { total as f64 / ms } else { 0.0 }, 0.0)
+    }
+
+    /// 超时未交付：now − 最后采样 > max(中位间隙×k, 硬下限)。自校准基线——慢通道中位间隙大，不误杀。
+    pub(crate) fn overdue(&self, now: Instant, k: f64, floor: Duration) -> bool {
+        let s = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        let last = s.last().map(|(t, _)| *t).unwrap_or(self.t0);
+        let silence = now.saturating_duration_since(last);
+        let mut g: Vec<Duration> = s.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        g.sort();
+        let baseline = if g.is_empty() { None } else { Some(g[g.len() / 2]) };
+        let limit = baseline.map_or(floor, |b| b.mul_f64(k).max(floor));
+        silence > limit
     }
 }
 
@@ -133,5 +180,75 @@ mod tests {
         let (_, _, s_a) = a.timeline();
         let (_, _, s_b) = b.timeline();
         assert!(s_a.is_empty() && s_b.len() == 1, "同标签两条轴的数据必须隔离");
+    }
+
+    #[test]
+    fn robust_rate_resists_outlier_frames() {
+        let base = Instant::now();
+        let at = |ms_ago: u64| base - Duration::from_millis(ms_ago);
+        let m = Meter {
+            id: 99,
+            label: "离群测试".into(),
+            t0: at(600),
+            samples: Mutex::new(vec![
+                (at(600), 100),
+                (at(590), 100),
+                (at(90), 100),   // 500ms 停顿（离群间隙）
+                (at(80), 100),
+                (at(79), 50000), // 特大包（离群速率 50000B/ms）
+                (at(69), 100),
+            ]),
+            done: AtomicBool::new(false),
+        };
+        let (med, _iqr) = m.robust_rate();
+        assert!(
+            (med - 10.0).abs() < 2.0,
+            "中位速率应锚在 100B/10ms=10B/ms, 得 {med}（离群 50000B/ms 不得撬动）"
+        );
+        let g = m.gaps();
+        assert_eq!(g.len(), 5);
+        assert_eq!(g[1].0, Duration::from_millis(500), "停顿间隙原样显形");
+    }
+
+    #[test]
+    fn overdue_uses_selfcalibrated_baseline_with_floor() {
+        let base = Instant::now();
+        let at = |ms_ago: u64| base - Duration::from_millis(ms_ago);
+        // 慢通道：600ms 间隙是它的正常节奏
+        let slow = Meter {
+            id: 98,
+            label: "慢".into(),
+            t0: at(2400),
+            samples: Mutex::new(vec![
+                (at(2400), 100),
+                (at(1800), 100),
+                (at(1200), 100),
+                (at(600), 100),
+            ]),
+            done: AtomicBool::new(false),
+        };
+        assert!(
+            !slow.overdue(base, 2.0, Duration::from_millis(50)),
+            "600ms < 中位600ms×2, 正常节奏不误杀"
+        );
+        assert!(slow.overdue(base, 0.5, Duration::from_millis(50)), "k 收紧后超限");
+        // 快通道：10ms 节奏，硬下限兜底
+        let fast = Meter {
+            id: 97,
+            label: "快".into(),
+            t0: at(60),
+            samples: Mutex::new(vec![
+                (at(60), 100),
+                (at(50), 100),
+                (at(40), 100),
+                (at(30), 100),
+            ]),
+            done: AtomicBool::new(false),
+        };
+        assert!(!fast.overdue(base, 2.0, Duration::from_millis(50)));
+        assert!(
+            fast.overdue(base, 2.0, Duration::from_millis(20)),
+            "沉默 30ms > max(中位10×2, 下限20)"
+        );
     }
 }
