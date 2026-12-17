@@ -19,6 +19,8 @@ pub(crate) struct Meter {
     pub(crate) t0: Instant,
     samples: Mutex<Vec<(Instant, u64)>>,
     done: AtomicBool,
+    /// 火警烙印：触发原因（首个生效）。外部线程可查，时间轴死后有据。
+    alarm: Mutex<Option<String>>,
 }
 
 impl Meter {
@@ -105,6 +107,30 @@ impl Meter {
         let limit = baseline.map_or(floor, |b| b.mul_f64(k).max(floor));
         silence > limit
     }
+
+    /// 自适应读帧预算：max(中位间隙×k, 下限)，封顶 cap；无节奏样本（TTFB 期）按 cap 给足耐心。
+    pub(crate) fn read_budget(&self, k: f64, floor: Duration, cap: Duration) -> Duration {
+        let s = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        if s.len() < 2 {
+            return cap;
+        }
+        let mut g: Vec<Duration> = s.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        g.sort();
+        g[g.len() / 2].mul_f64(k).clamp(floor, cap)
+    }
+
+    /// 火警：烙下触发原因（首个生效）。调用方随即自毁处理。
+    pub(crate) fn fire_alarm(&self, reason: &str) {
+        let mut a = self.alarm.lock().unwrap_or_else(|e| e.into_inner());
+        if a.is_none() {
+            *a = Some(reason.to_string());
+        }
+    }
+
+    /// 外部线程查警报：Some(原因) = 该通道异常已定案。
+    pub(crate) fn alarm_reason(&self) -> Option<String> {
+        self.alarm.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 static METERS: OnceLock<Mutex<HashMap<u64, Arc<Meter>>>> = OnceLock::new();
@@ -122,6 +148,7 @@ pub(crate) fn open(label: &str) -> Arc<Meter> {
         t0: Instant::now(),
         samples: Mutex::new(Vec::new()),
         done: AtomicBool::new(false),
+        alarm: Mutex::new(None),
     });
     meters()
         .lock()
@@ -199,6 +226,7 @@ mod tests {
                 (at(69), 100),
             ]),
             done: AtomicBool::new(false),
+            alarm: Mutex::new(None),
         };
         let (med, _iqr) = m.robust_rate();
         assert!(
@@ -208,6 +236,46 @@ mod tests {
         let g = m.gaps();
         assert_eq!(g.len(), 5);
         assert_eq!(g[1].0, Duration::from_millis(500), "停顿间隙原样显形");
+    }
+
+    #[test]
+    fn read_budget_scales_with_rhythm_and_caps() {
+        let base = Instant::now();
+        let at = |ms_ago: u64| base - Duration::from_millis(ms_ago);
+        // 无样本（TTFB 期）→ 按 cap 给足耐心
+        let cold = Meter {
+            id: 96,
+            label: "冷".into(),
+            t0: base,
+            samples: Mutex::new(Vec::new()),
+            done: AtomicBool::new(false),
+            alarm: Mutex::new(None),
+        };
+        assert_eq!(cold.read_budget(8.0, Duration::from_secs(2), Duration::from_secs(30)), Duration::from_secs(30));
+        // 慢节奏 600ms → 600×8=4800ms（夹在下限 2s 与上限 30s 之间）
+        let slow = Meter {
+            id: 95,
+            label: "慢".into(),
+            t0: at(2400),
+            samples: Mutex::new(vec![
+                (at(2400), 100),
+                (at(1800), 100),
+                (at(1200), 100),
+                (at(600), 100),
+            ]),
+            done: AtomicBool::new(false),
+            alarm: Mutex::new(None),
+        };
+        assert_eq!(slow.read_budget(8.0, Duration::from_secs(2), Duration::from_secs(30)), Duration::from_millis(4800));
+    }
+
+    #[test]
+    fn fire_alarm_records_first_reason_only() {
+        let m = open("警报测试");
+        assert_eq!(m.alarm_reason(), None);
+        m.fire_alarm("第一次原因");
+        m.fire_alarm("第二次不应覆盖");
+        assert_eq!(m.alarm_reason().as_deref(), Some("第一次原因"));
     }
 
     #[test]
@@ -226,6 +294,7 @@ mod tests {
                 (at(600), 100),
             ]),
             done: AtomicBool::new(false),
+            alarm: Mutex::new(None),
         };
         assert!(
             !slow.overdue(base, 2.0, Duration::from_millis(50)),
@@ -244,6 +313,7 @@ mod tests {
                 (at(30), 100),
             ]),
             done: AtomicBool::new(false),
+            alarm: Mutex::new(None),
         };
         assert!(!fast.overdue(base, 2.0, Duration::from_millis(50)));
         assert!(

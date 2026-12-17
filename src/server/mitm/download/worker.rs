@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 const PROBE_FRAME_BUDGET: Duration = Duration::from_secs(12);
 /// 下载读单帧预算（服务端间歇给字节也算，别太激进）。
 const FRAME_BUDGET: Duration = Duration::from_secs(30);
+/// 火警阈值：静默 > max(中位间隙×k, 下限) 即触警下架。自校准基线——慢通道中位间隙大，不误杀；
+/// 四轮实测健康帧间隙全在毫秒级，2s 下限 = 百倍裕度。
+const READ_GAP_K: f64 = 8.0;
+const READ_GAP_FLOOR: Duration = Duration::from_secs(2);
 /// 等 total / 等片的轮询间隔。
 const POLL: Duration = Duration::from_millis(80);
 /// 跟跳上限，防环。
@@ -59,6 +63,9 @@ struct TaskTable {
     alive_workers: usize,
     /// 取消/收尾信号。
     cancel: bool,
+    /// 警报钟：异常来源自毁、片回队时敲响，挂起的领片线程醒来抢片。
+    /// Arc 化：锁内克隆出句柄再挂起等待，避免 std 锁守卫跨 await（!Send）。
+    bell: Arc<tokio::sync::Notify>,
 }
 
 impl TaskTable {
@@ -73,6 +80,7 @@ impl TaskTable {
             sources: Vec::new(),
             alive_workers: 0,
             cancel: false,
+            bell: Arc::new(tokio::sync::Notify::new()),
         }
     }
     fn all_done(&self) -> bool {
@@ -311,7 +319,9 @@ async fn download_span(
         if table.lock().unwrap().cancel {
             return Err(SpanErr::Net("取消".to_string()));
         }
-        let frame = tokio::time::timeout(FRAME_BUDGET, body.frame()).await;
+        // 自适应预算：静默 > max(中位间隙×k, 下限) 即触警（TTFB 期无样本按上限给足耐心）。
+        let budget = meter.read_budget(READ_GAP_K, READ_GAP_FLOOR, FRAME_BUDGET);
+        let frame = tokio::time::timeout(budget, body.frame()).await;
         match frame {
             Ok(Some(Ok(f))) => {
                 let d = match f.into_data() {
@@ -339,7 +349,24 @@ async fn download_span(
                 }
                 return Err(SpanErr::Net("流提前结束".to_string()));
             }
-            Err(_) => return Err(SpanErr::Net("读帧超时".to_string())),
+            Err(_) => {
+                // 火警：静默超预算 = 异常定案。烙警报、封板、片回队、敲钟、自毁。
+                let reason = format!("静默超预算 {}ms", budget.as_millis());
+                meter.fire_alarm(&reason);
+                meter.seal();
+                {
+                    let mut t = table.lock().unwrap();
+                    if let Some(s) = t.spans.iter_mut().find(|s| s.start == start) {
+                        s.state = SpanState::Free; // 未完成片回队，交给最快通道
+                    }
+                }
+                table.lock().unwrap().bell.notify_waiters(); // 钟声：挂起的领片线程醒来抢回队片
+                (log)(&format!(
+                    "[警报] 通道#{} {meter_label} {reason}, 片 [{start}, {end}) 回队, 来源下架",
+                    meter.id
+                ));
+                return Err(SpanErr::Net("静默超预算, 片已回队".to_string()));
+            }
         }
         if written >= end - start {
             break;
@@ -474,32 +501,60 @@ async fn source_worker(
         return;
     }
 
-    // 领唯一一片：Free → Busy。片已按通道数分好，每个通道恰好领一片。
-    let got = {
-        let mut t = table.lock().unwrap();
-        let s = t.spans.iter_mut().find(|s| s.state == SpanState::Free);
-        s.map(|s| {
-            s.state = SpanState::Busy;
-            (s.start, s.end)
-        })
-    };
-    let Some((start, end)) = got else {
-        return;
-    };
-    // 一次下到底：成功标记完成；任何失败就地退出本来源（不重拨、不退还、不重试）。
-    if table.lock().unwrap().cancel {
-        return;
-    }
-    match download_span(&url, start, end, &table, idx, &log).await {
-        Ok(()) => {
-            let mut t = table.lock().unwrap();
-            if let Some(s) = t.spans.iter_mut().find(|s| s.start == start) {
-                s.state = SpanState::Done;
-            }
-            (log)(&format!("[来源] {label} 片完成 [{start}, {end})"));
+    // 领片循环：领到就下到底；完成后回队领下一片；无片可领就挂起等钟声——
+    // 异常来源自毁、片回队时敲钟（Notify），挂起线程醒来抢片（先抢先得，精确“最快优先”后置）。
+    loop {
+        if table.lock().unwrap().cancel {
+            return;
         }
-        Err(SpanErr::Net(e)) => {
-            (log)(&format!("[来源] {label} 片中断: {e}, 出局"));
+        let got = {
+            let mut t = table.lock().unwrap();
+            let s = t.spans.iter_mut().find(|s| s.state == SpanState::Free);
+            s.map(|s| {
+                s.state = SpanState::Busy;
+                (s.start, s.end)
+            })
+        };
+        let Some((start, end)) = got else {
+            // 无片：挂钟声（5s 兜底重查，防错过 notify 的竞态）；完成/失败由主循环 abort。
+            let bell = table.lock().unwrap().bell.clone();
+            tokio::select! {
+                _ = bell.notified() => continue,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+            }
+        };
+        match download_span(&url, start, end, &table, idx, &log).await {
+            Ok(()) => {
+                let mut t = table.lock().unwrap();
+                if let Some(s) = t.spans.iter_mut().find(|s| s.start == start) {
+                    s.state = SpanState::Done;
+                }
+                (log)(&format!("[来源] {label} 片完成 [{start}, {end})"));
+                // 完成不退场：回队领下一片（快通道闲着就是浪费）。
+            }
+            Err(SpanErr::Net(e)) => {
+                // 片未完成即回队（用户语义：异常来源下架，活片交给其他通道）。
+                // 守卫：仍 Busy 才回队——Free 说明警报路径已回队（可能已被领走），不动，防两个写者。
+                let requeued = {
+                    let mut t = table.lock().unwrap();
+                    match t.spans.iter_mut().find(|s| s.start == start) {
+                        Some(s) if s.state == SpanState::Busy => {
+                            s.state = SpanState::Free;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if requeued {
+                    table.lock().unwrap().bell.notify_waiters();
+                    (log)(&format!(
+                        "[来源] {label} 片中断: {e}, 来源下架, 片 [{start}, {end}) 回队"
+                    ));
+                } else {
+                    (log)(&format!("[来源] {label} 片中断: {e}, 出局"));
+                }
+                return; // 自毁
+            }
         }
     }
 }
