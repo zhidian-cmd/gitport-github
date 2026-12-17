@@ -197,13 +197,13 @@
         // 显式 tee 成两支：缓存支完整写入不受切片支 cancel 影响，切片支随便 cancel。
         const [cacheBody, clientBody] = upstream.body.tee();
         ctx.waitUntil(
-          caches.default.put(target.toString(), new Response(cacheBody, { status: 200, headers: upstream.headers }))
+          caches.default.put(target.toString(), new Response(cacheBody, { status: 200, headers: storeHeaders(upstream) }))
             .catch(() => {})
         );
         return sliceResponse(new Response(clientBody, { status: 200, headers: upstream.headers }), range, false);
       }
       ctx.waitUntil(
-        caches.default.put(target.toString(), upstream.clone())
+        caches.default.put(target.toString(), new Response(upstream.clone().body, { status: 200, headers: storeHeaders(upstream) }))
           .catch(() => {})
       );
     }
@@ -212,6 +212,13 @@
     }
     return upstream;
   }
+}
+
+// 入库响应头：TTL 由代码定死（本 worker 只跑 release 下载，内容不可变），全量一个月；其余头透传上游。
+function storeHeaders(upstream) {
+  const h = new Headers(upstream.headers);
+  h.set("cache-control", "public, max-age=2592000"); // 30 天
+  return h;
 }
 
 // 从【完整文件】流里跳到 start、吐到 end（闭区间），输出 206 流。跳过用流式丢弃，内存恒定；到末端即 cancel 上游，不再白拉。
