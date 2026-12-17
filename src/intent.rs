@@ -1,9 +1,9 @@
-//! 分诊表：从 settings.json 读回的四键表，按"剥掉查询串的精确网址"查表定去向。
+//! 分诊表：从 routes.json 读回的四键表，按"剥掉查询串的精确网址"查表定去向。
 //!
-//! 四个键：拦截 / 下载 / 缓存 / 通用分片；键的值是一批网址模式，写在 settings.json 的 intentTable。
+//! 四个键：拦截 / 下载 / 缓存 / 通用分片；键的值是一批网址模式，写在 routes.json 的 intentTable。
 //! 请求网址先剥掉 `?` 及其后全部内容——token、签名、过期时间这些凭据都在这一段，剥掉后同一资源恒得同一网址。
 //! 命中哪键走哪类：拦截→本地 204，下载→下载器转交，缓存→缓存机构，通用分片→分片拉取器；
-//! 四键都不中→直连。表缺键/坏损由 settings 层回代码默认表。
+//! 四键都不中→直连。表缺段/坏损由装载层回代码默认表。
 //!
 //! 表项写法：
 //!   `域名`                 —— 全域：该域任意路径都算命中
@@ -73,17 +73,89 @@ fn expand(rows: Vec<(String, Vec<String>)>) -> Vec<(Intent, Vec<String>)> {
         .collect()
 }
 
-/// 展开后的表缓存：随 settings 代际重建，表在 settings.json 里改了即时生效。
-/// 读多写极少（代际不变直接命中），用 Mutex 包住 (代际, 表)。
+use crate::robot::route_store::IntentRow;
+
+/// 分诊表真源（原始行，未展开）：由 routes.json 装载时 install，人手改磁盘重启生效。
+/// 生产运行中不变；测试可替换。展开结果按代际缓存，读多写极少。
+static ROWS: LazyLock<Mutex<Vec<IntentRow>>> = LazyLock::new(|| Mutex::new(default_rows()));
+static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CACHE: LazyLock<Mutex<(u64, Vec<(Intent, Vec<String>)>)>> =
     LazyLock::new(|| Mutex::new((u64::MAX, Vec::new())));
 
+/// 装载分诊表（routes.json 解析后调用），代际自增让展开缓存失效。
+pub(crate) fn install_rows(rows: Vec<IntentRow>) {
+    *ROWS.lock().unwrap_or_else(|p| p.into_inner()) = rows;
+    GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 当前分诊表原始行快照（供 routes.json 写回；人手可编辑）。
+pub(crate) fn rows_snapshot() -> Vec<IntentRow> {
+    ROWS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// 代码默认分诊表：routes.json 缺 intentTable 段或全坏时兜底。
+pub(crate) fn default_rows() -> Vec<IntentRow> {
+    let row = |intent: &str, pats: &[&str]| IntentRow {
+        intent: intent.to_string(),
+        patterns: pats.iter().map(|s| s.to_string()).collect(),
+    };
+    vec![
+        row(
+            "intercept",
+            &[
+                "collector.github.com",
+                "alive.github.com",
+                "ads.pixiv.net",
+                "api.github.com/_private/browser/*",
+            ],
+        ),
+        row(
+            "download",
+            &[
+                "codeload.github.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com",
+            ],
+        ),
+        row(
+            "cache",
+            &[
+                "github.com/",
+                "github.com/assets-cdn/worker/*",
+                "viewscreen.githubusercontent.com/*.{asset}",
+                "github.githubassets.com",
+                "camo.githubusercontent.com",
+                "avatars.githubusercontent.com",
+                "user-images.githubusercontent.com",
+                "private-user-images.githubusercontent.com",
+                "media.githubusercontent.com",
+                "raw.githubusercontent.com",
+                "*.{media}",
+            ],
+        ),
+        row(
+            "shard",
+            &[
+                "*.pximg.net/*",
+                "www.pixiv.net/*.{media}",
+                "www.pixiv.net/*.{asset}",
+                "embed.pixiv.net/*.{media}",
+                "embed.pixiv.net/*.{asset}",
+            ],
+        ),
+    ]
+}
+
 fn expanded() -> std::sync::MutexGuard<'static, (u64, Vec<(Intent, Vec<String>)>)> {
-    let gen = crate::settings::intent_generation();
+    let gen = GEN.load(std::sync::atomic::Ordering::Relaxed);
     let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     if g.0 != gen {
         g.0 = gen;
-        g.1 = expand(crate::settings::intent_rows());
+        let rows = rows_snapshot()
+            .into_iter()
+            .map(|r| (r.intent, r.patterns))
+            .collect();
+        g.1 = expand(rows);
     }
     g
 }

@@ -187,6 +187,35 @@ fn unreadable_routes_triggers_rebuild_and_write() {
     assert!(!doc.ips.is_empty() && !doc.content.is_empty());
 }
 
+/// 分诊表真源在 routes.json：种子可解析、回写不丢，非法行丢弃不污染表。
+#[test]
+fn intent_table_lives_in_routes_json() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let seed = crate::robot::route_store::seed_db();
+    assert_eq!(seed.intent_table.len(), 4, "种子应带四键分诊表");
+    assert_eq!(seed.intent_table[0].intent, "intercept");
+
+    // 非法行（键名不对 / patterns 空）应被丢弃，合法行保留。
+    let raw = r#"{
+      "ips": [],
+      "intentTable": [
+        {"intent":"intercept","patterns":["collector.github.com"]},
+        {"intent":"bogus","patterns":["x.com"]},
+        {"intent":"cache","patterns":[]}
+      ]
+    }"#;
+    let (doc, _) = parse_routes_tolerant(raw, None).expect("坏行只丢该行, 整段仍可解析");
+    assert_eq!(doc.intent_table.len(), 1, "只保留合法行");
+    assert_eq!(doc.intent_table[0].intent, "intercept");
+
+    // 回写：装载种子表后写盘，intentTable 段应带出、且再解析回同样四行。
+    crate::robot::route_store::install_seed_routes();
+    let out = encode_routes();
+    assert!(out.contains("\"intentTable\""), "回写应带 intentTable 段: {out}");
+    let (re, _) = parse_routes_tolerant(&out, None).expect("回写表应可解析");
+    assert_eq!(re.intent_table, seed.intent_table, "回写往返分诊表应一致");
+}
+
 #[test]
 fn encode_routes_roundtrip() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());

@@ -2,7 +2,7 @@
 //! 归属机器人：路由表是拨号拓扑，实测延迟由这里读写。
 
 use crate::util::{lock, LogFn};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,11 +46,22 @@ fn recover_broken(log: Option<&LogFn>) -> (TopoDoc, bool) {
 static SERIAL_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SERIAL_LOG: Mutex<Option<LogFn>> = Mutex::new(None);
 
-/// 路由表文档：ips 实测数据 + content 名单 + memo 运行记忆（路由行由节点 hosts 并集自动派生）。
+/// 总机分诊表一行：去向键（intercept/download/cache/shard）+ 网址模式清单。
+/// 表的真源在 routes.json，人手可改；settings.json 不再持有此表。
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default)]
+pub(crate) struct IntentRow {
+    pub(crate) intent: String,
+    pub(crate) patterns: Vec<String>,
+}
+
+/// 路由表文档：ips 实测数据 + content 名单 + intentTable 分诊表 + memo 运行记忆（路由行由节点 hosts 并集自动派生）。
 #[derive(Default)]
 pub(crate) struct TopoDoc {
     pub(crate) ips: Vec<route::IpSpec>,
     pub(crate) content: Vec<String>,
+    /// 总机分诊表：四键去向各自的网址模式清单，随 routes.json 分发、人手可改。
+    pub(crate) intent_table: Vec<IntentRow>,
     /// 运行记忆：表外域名 → 候选 IP（DoH 解析结果落盘，拨号直用）。
     pub(crate) memo: Vec<(String, Vec<String>)>,
 }
@@ -105,6 +116,29 @@ pub(crate) fn parse_routes_tolerant(raw: &str, log: Option<&LogFn>) -> Option<(T
             } else {
                 say(format!("[串发] routes.json routes[{key}] 段已停读(行由 ips 段自动派生)"));
             }
+        }
+    }
+
+    // intentTable：总机分诊表，人手可改。坏行丢弃但不标 salvaged——绝不为清理手改表而写盘。
+    // 四键之一、patterns 非空才算有效行；整段坏/缺由 serial_load 用代码默认表兜底。
+    if let Some(value) = obj.get("intentTable") {
+        match serde_json::from_value::<Vec<IntentRow>>(value.clone()) {
+            Ok(rows) => {
+                for r in rows {
+                    let intent = r.intent.trim();
+                    if !matches!(intent, "intercept" | "download" | "cache" | "shard")
+                        || r.patterns.is_empty()
+                    {
+                        say("[串发] routes[intentTable] 非法行丢弃".into());
+                        continue;
+                    }
+                    doc.intent_table.push(IntentRow {
+                        intent: intent.to_string(),
+                        patterns: r.patterns,
+                    });
+                }
+            }
+            Err(e) => say(format!("[串发] routes[intentTable] 段写坏({e}), 回默认表")),
         }
     }
 
@@ -175,6 +209,23 @@ pub(crate) fn encode_routes() -> String {
     if !keys.is_empty() {
         let list: Vec<String> = keys.iter().map(json_of).collect();
         parts.push(format!("  \"routes\": {{\n    \"content\": [{}]\n  }}", list.join(", ")));
+    }
+
+    // intentTable 总机分诊表：从内存当前表写回，人手可编辑；空表不写键（缺键=回默认表）。
+    let intents = crate::intent::rows_snapshot();
+    if !intents.is_empty() {
+        let rows: Vec<String> = intents
+            .iter()
+            .map(|r| {
+                let pats: Vec<String> = r.patterns.iter().map(json_of).collect();
+                format!(
+                    "    {{\n      \"intent\": {},\n      \"patterns\": [{}]\n    }}",
+                    json_of(&r.intent),
+                    pats.join(", ")
+                )
+            })
+            .collect();
+        parts.push(format!("  \"intentTable\": [\n{}\n  ]", rows.join(",\n")));
     }
 
     // memo 运行记忆：host 为键一行一 host（与 ips 段逐字段排版区分），人手可编辑。
@@ -341,6 +392,13 @@ pub fn serial_load(data_dir: &Path, last_ip: Vec<(String, String)>, log: Option<
     }
     let need_write = seeded || dropped > 0;
     route::install(nodes, doc.content);
+    // 分诊表：磁盘读到就用，缺段/全坏回代码默认表；表在 intent 模块持有。
+    let intent_rows = if doc.intent_table.is_empty() {
+        crate::intent::default_rows()
+    } else {
+        doc.intent_table
+    };
+    crate::intent::install_rows(intent_rows);
     crate::robot::hands::serial_install(&last_ip);
     {
         let mut g = memo_lock();
@@ -394,4 +452,10 @@ pub(crate) fn install_seed_routes() {
         .filter_map(|s| build_node(s.clone()).ok())
         .collect();
     route::install(nodes, seeds.content);
+    let intent_rows = if seeds.intent_table.is_empty() {
+        crate::intent::default_rows()
+    } else {
+        seeds.intent_table
+    };
+    crate::intent::install_rows(intent_rows);
 }

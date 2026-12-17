@@ -126,7 +126,7 @@ flowchart TB
     G -- 其余 --> J[get_direct 直连<br/>421 换线 / 风控页 gh_defuse 换 IP]
 ```
 
-分诊的"谁去哪个科室"只写在 `server/mitm/switchboard.rs`（遥测/下载转交/缓存门/通用分片/直连），查的是 `settings.json` 的 intentTable 四键表（拦截/下载/缓存/通用分片，由 `intent.rs` 读回并按代际重建缓存；缺键/坏值回代码默认表）；缓存内部的取/存/管/拉在 `server/mitm/cache/`（总机只调 `cache::take::get` 一句）。缓存门的行限定（github.com 要恰好 `/`、viewscreen 要资产后缀、其余行全域）也判在总机——注定不缓存的请求直接去直连，不进缓存绕一圈。
+分诊的"谁去哪个科室"只写在 `server/mitm/switchboard.rs`（遥测/下载转交/缓存门/通用分片/直连），查的是 `routes.json` 的 intentTable 四键表（拦截/下载/缓存/通用分片，人手可改，由 `intent.rs` 从路由表读回；缺段/坏值回代码默认表）；缓存内部的取/存/管/拉在 `server/mitm/cache/`（总机只调 `cache::take::get` 一句）。缓存门的行限定（github.com 要恰好 `/`、viewscreen 要资产后缀、其余行全域）也判在总机——注定不缓存的请求直接去直连，不进缓存绕一圈。
 
 **通用分片**（`intent.rs` 表项：`*.pximg.net/*`、`www.pixiv.net`/`embed.pixiv.net` 的图片与资产后缀）由总机直接调 `cache/fetch.rs` 拉整包回出去——不查库存、不登记在途、不落盘，走的是和缓存内表外媒体同一台分片拉取器，只是不进缓存那道门。这一支不盖库存承接标记，出口不写 no-store，浏览器按上游策略缓存。
 

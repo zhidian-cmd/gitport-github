@@ -225,7 +225,6 @@ fn save_emits_full_schema_in_canonical_order() {
             template: String::new(),
             invalid: false,
         }],
-        intent_table: crate::settings::default_intent_rows(),
         encoding_table: std::collections::HashMap::new(),
     };
     let json = serde_json::to_string_pretty(&f).unwrap();

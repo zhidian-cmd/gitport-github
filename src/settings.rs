@@ -46,14 +46,6 @@ impl Encoding {
     }
 }
 
-/// 总机分诊表一行：去向键（intercept/download/cache/shard）+ 网址模式清单。
-#[derive(Serialize, Deserialize, Clone, Default)]
-#[serde(default)]
-pub struct IntentRow {
-    pub intent: String,
-    pub patterns: Vec<String>,
-}
-
 /// 自定义镜像：url 反代地址、on 是否进链、template 用法模板（空=前缀拼接）。
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
@@ -71,59 +63,6 @@ pub struct WorkerMirror {
 
 fn on_by_default() -> bool {
     true
-}
-
-/// 分诊表默认行：与代码内建分诊一致，用于全新安装落盘与坏值兜底。
-fn default_intent_rows() -> Vec<IntentRow> {
-    let row = |intent: &str, pats: &[&str]| IntentRow {
-        intent: intent.to_string(),
-        patterns: pats.iter().map(|s| s.to_string()).collect(),
-    };
-    vec![
-        row(
-            "intercept",
-            &[
-                "collector.github.com",
-                "alive.github.com",
-                "ads.pixiv.net",
-                "api.github.com/_private/browser/*",
-            ],
-        ),
-        row(
-            "download",
-            &[
-                "codeload.github.com",
-                "objects.githubusercontent.com",
-                "release-assets.githubusercontent.com",
-            ],
-        ),
-        row(
-            "cache",
-            &[
-                "github.com/",
-                "github.com/assets-cdn/worker/*",
-                "viewscreen.githubusercontent.com/*.{asset}",
-                "github.githubassets.com",
-                "camo.githubusercontent.com",
-                "avatars.githubusercontent.com",
-                "user-images.githubusercontent.com",
-                "private-user-images.githubusercontent.com",
-                "media.githubusercontent.com",
-                "raw.githubusercontent.com",
-                "*.{media}",
-            ],
-        ),
-        row(
-            "shard",
-            &[
-                "*.pximg.net/*",
-                "www.pixiv.net/*.{media}",
-                "www.pixiv.net/*.{asset}",
-                "embed.pixiv.net/*.{media}",
-                "embed.pixiv.net/*.{asset}",
-            ],
-        ),
-    ]
 }
 
 /// 首启内置镜像默认表：失败顺延，用户删后不再出现。
@@ -155,8 +94,6 @@ static SETTINGS: OnceLock<Mutex<SettingsFile>> = OnceLock::new();
 static EXE_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// 启动读 settings.json 失败即置位：本会话设置层拒绝写入，宁可不保存也不拿缺省值覆盖用户文件。
 static LOAD_FAILED: AtomicBool = AtomicBool::new(false);
-/// 分诊表代际：表内容变更时自增，供 intent 缓存判断是否需要重建。
-static INTENT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn state() -> std::sync::MutexGuard<'static, SettingsFile> {
     // load 前的兜底初值：downloadPopup 默认开、镜像表铺内置默认。
@@ -165,7 +102,6 @@ fn state() -> std::sync::MutexGuard<'static, SettingsFile> {
             Mutex::new(SettingsFile {
                 download_popup: true,
                 worker_mirrors: default_worker_mirrors(),
-                intent_table: default_intent_rows(),
                 ..SettingsFile::default()
             })
         })
@@ -745,35 +681,9 @@ struct SettingsFile {
     /// 镜像注册表：settings.json 永久记录。
     #[serde(deserialize_with = "lenient_mirrors")]
     worker_mirrors: Vec<WorkerMirror>,
-    /// 总机分诊表：四键（intercept/download/cache/shard）各自的网址模式清单。漏键/坏值回默认表。
-    #[serde(default = "default_intent_rows", deserialize_with = "lenient_intents")]
-    intent_table: Vec<IntentRow>,
     /// 域名压缩能力实测记忆："br"/"gzip"/"none"；查不到即"不知道"=全发后观察记下。
     #[serde(deserialize_with = "lenient")]
     encoding_table: HashMap<String, String>,
-}
-
-/// 分诊表容错：数组坏损/缺键回默认表；单行 intent 名非法或模式空则丢该行，全坏回默认表。
-fn lenient_intents<'de, D>(d: D) -> Result<Vec<IntentRow>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = serde_json::Value::deserialize(d).unwrap_or(serde_json::Value::Null);
-    let rows: Vec<IntentRow> = serde_json::from_value(raw).unwrap_or_default();
-    let valid: Vec<IntentRow> = rows
-        .into_iter()
-        .filter(|r| {
-            matches!(
-                r.intent.as_str(),
-                "intercept" | "download" | "cache" | "shard"
-            ) && !r.patterns.is_empty()
-        })
-        .collect();
-    Ok(if valid.is_empty() {
-        default_intent_rows()
-    } else {
-        valid
-    })
 }
 
 fn settings_path() -> PathBuf {
@@ -865,8 +775,6 @@ fn parse(raw: &str) -> SettingsFile {
 
 fn apply(v: SettingsFile) {
     *state() = v;
-    // 表已换，通知 intent 缓存丢弃旧展开。
-    INTENT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 保存互斥：快照与写盘全程持锁，防旧快照覆写。
@@ -1610,20 +1518,6 @@ fn update_mirror(url: &str, f: impl FnOnce(&mut WorkerMirror)) {
     save_logged();
 }
 
-/// 分诊表当前代际（供 intent 缓存判断重建）。
-pub fn intent_generation() -> u64 {
-    INTENT_GEN.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// 总机分诊表：读回四键模式清单（供 intent 匹配）。
-pub fn intent_rows() -> Vec<(String, Vec<String>)> {
-    state()
-        .intent_table
-        .iter()
-        .map(|r| (r.intent.clone(), r.patterns.clone()))
-        .collect()
-}
-
 /// 查域名压缩能力："br"/"gzip"/"none" 三态；查不到即"不知道"（Any）。
 pub fn encoding_of(host: &str) -> Encoding {
     let h = host.to_ascii_lowercase();
@@ -1666,19 +1560,6 @@ pub fn note_encoding(host: &str, enc: Encoding) -> bool {
 #[cfg(test)]
 pub fn note_encoding_in_memory(host: &str, enc: Encoding) -> bool {
     record_encoding(host, enc)
-}
-
-/// 测试专用：取默认分诊表行（跨模块测试用）。
-#[cfg(test)]
-pub fn default_intent_rows_for_test() -> Vec<IntentRow> {
-    default_intent_rows()
-}
-
-/// 测试专用：整体替换分诊表（隔离用，不落盘）。
-#[cfg(test)]
-pub fn set_intent_rows(rows: Vec<IntentRow>) {
-    state().intent_table = rows;
-    INTENT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 测试专用：清空压缩能力表（隔离用，不落盘）。
