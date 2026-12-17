@@ -6,6 +6,7 @@ pub(crate) mod dialpool;
 pub(crate) mod drive;
 pub(crate) mod first_win;
 pub(crate) mod ledger;
+pub(crate) mod meter;
 pub(crate) mod probe;
 pub(crate) mod schedule;
 pub(crate) mod worker;

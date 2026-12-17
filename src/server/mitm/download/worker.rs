@@ -221,12 +221,20 @@ async fn probe_size(
             return Err("总长为 0（缺 Content-Range/Content-Length）".to_string());
         }
         let name = disposition_name(resp.headers());
-        // 确认这条流真能吐首帧（拿完丢弃、掐流），数据不写盘。
+        // 确认这条流真能吐首帧；首帧写入 part(0)（span0 从已有长度续传），数据不浪费。
         let (frame, _) =
             first_win::first_data_frame(resp.into_body(), Instant::now() + PROBE_FRAME_BUDGET)
                 .await;
-        if !matches!(frame, first_win::FirstFrame::Got(_)) {
-            return Err("探测首帧未到".to_string());
+        let head = match frame {
+            first_win::FirstFrame::Got(b) => b,
+            _ => return Err("探测首帧未到".to_string()),
+        };
+        {
+            let (mut f, _) = cache::open_part_append(0)
+                .map_err(|e| format!("首包落盘失败: {e}"))?;
+            f.write_all(&head)
+                .map_err(|e| format!("首包写盘失败: {e}"))?;
+            (log)(&format!("[探路] 首包 {}B 已落盘", head.len()));
         }
         return Ok((total, name));
     }
@@ -262,6 +270,9 @@ async fn download_span(
     let (dialed, _) = dial_h1(&host_of(url), log)
         .await
         .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?;
+    // 通道测速：本条连接开始跑数据即开表，帧到达即记，片终封板。
+    let meter_label = table.lock().unwrap().sources[idx].label.clone();
+    let meter = meter::open(&meter_label);
     let (resp, _ms) = h1_stream(dialed, req, HEAD_BUDGET)
         .await
         .map_err(|e| SpanErr::Net(format!("取响应头失败: {e}")))?;
@@ -296,6 +307,7 @@ async fn download_span(
                 let n = (d.len() as u64).min(end - start - written) as usize;
                 file.write_all(&d[..n])
                     .map_err(|e| SpanErr::Net(format!("写盘失败: {e}")))?;
+                meter.record(d.len() as u64); // 数据包到达：大小+时刻入轴
                 written += n as u64;
                 {
                     let mut t = table.lock().unwrap();
@@ -317,6 +329,13 @@ async fn download_span(
         }
     }
     let _ = file.flush();
+    meter.seal();
+    if let Some((first_ms, total_b, frames, total_ms)) = meter.summary() {
+        (log)(&format!(
+            "[meter] 通道#{} {meter_label}: 首帧 {first_ms}ms, {frames} 帧 {total_b}B / {total_ms}ms",
+            meter.id
+        ));
+    }
     Ok(())
 }
 
@@ -407,7 +426,7 @@ async fn source_worker(
                         t.total = Some(total);
                         t.name = name;
                         (log)(&format!(
-                            "[来源] {label} 探得 total={total}B (首片数据不写盘)"
+                            "[来源] {label} 探得 total={total}B (首包已落盘)"
                         ));
                         break;
                     }
