@@ -313,37 +313,37 @@ async fn probe_size(
     log: &LogFn,
 ) -> Result<ProbeOutcome, String> {
     for _ in 0..MAX_HOPS {
-        // 首跳复用待机连接；跳转换 host 必弃旧连接。
-        let resp = match conn.as_mut() {
-            Some(s) => {
-                let req = range_req(url, 0, super::probe::PROBE_LEN)
-                    .map_err(|e| format!("请求构造失败: {e}"))?;
-                match upstream::h1_send_on(s, req, HEAD_BUDGET).await {
-                    Ok(pair) => pair,
-                    Err(_) => {
-                        // 待机连接已死（服务端回收）：弃之新拨一次
-                        *conn = None;
-                        let h = host_of(url);
-                        let (dialed, _) = dial_h1(&h, log)
-                            .await
-                            .map_err(|e| format!("重拨 {h} 失败: {e}"))?;
-                        let mut s = upstream::h1_connect(dialed).await?;
-                        let req = range_req(url, 0, super::probe::PROBE_LEN)
-                            .map_err(|e| format!("请求构造失败: {e}"))?;
-                        upstream::h1_send_on(&mut s, req, HEAD_BUDGET).await?
-                    }
+        // 首跳复用待机连接；连接失效只降级新拨一次，且新连接存回 conn 供后续复用。
+        let resp = if let Some(s) = conn.as_mut() {
+            let req = range_req(url, 0, super::probe::PROBE_LEN)
+                .map_err(|e| format!("请求构造失败: {e}"))?;
+            match upstream::h1_send_on(s, req, HEAD_BUDGET).await {
+                Ok(pair) => pair,
+                Err(_) => {
+                    *conn = None;
+                    let h = host_of(url);
+                    let (dialed, _) = dial_h1(&h, log)
+                        .await
+                        .map_err(|e| format!("重拨 {h} 失败: {e}"))?;
+                    let mut fresh = upstream::h1_connect(dialed).await?;
+                    let req = range_req(url, 0, super::probe::PROBE_LEN)
+                        .map_err(|e| format!("请求构造失败: {e}"))?;
+                    let pair = upstream::h1_send_on(&mut fresh, req, HEAD_BUDGET).await?;
+                    *conn = Some(fresh);
+                    pair
                 }
             }
-            None => {
-                let h = host_of(url);
-                let (dialed, _) = dial_h1(&h, log)
-                    .await
-                    .map_err(|e| format!("重拨 {h} 失败: {e}"))?;
-                let mut s = upstream::h1_connect(dialed).await?;
-                let req = range_req(url, 0, super::probe::PROBE_LEN)
-                    .map_err(|e| format!("请求构造失败: {e}"))?;
-                upstream::h1_send_on(&mut s, req, HEAD_BUDGET).await?
-            }
+        } else {
+            let h = host_of(url);
+            let (dialed, _) = dial_h1(&h, log)
+                .await
+                .map_err(|e| format!("重拨 {h} 失败: {e}"))?;
+            let mut fresh = upstream::h1_connect(dialed).await?;
+            let req = range_req(url, 0, super::probe::PROBE_LEN)
+                .map_err(|e| format!("请求构造失败: {e}"))?;
+            let pair = upstream::h1_send_on(&mut fresh, req, HEAD_BUDGET).await?;
+            *conn = Some(fresh);
+            pair
         };
         if resp.status().is_redirection() {
             let loc = resp
@@ -388,6 +388,8 @@ async fn probe_size(
                     TOTAL_DONE.fetch_add(head_len as u64, Ordering::Relaxed);
                     (log)(&format!("[探路] 首包 {head_len}B 已落盘"));
                 }
+                // 探路响应体只读了首帧，连接不能安全复用；置空让第 0 条通道启动时显式新拨。
+                *conn = None;
                 return Ok(ProbeOutcome::Segmented {
                     total,
                     name,
@@ -500,7 +502,8 @@ enum SpanErr {
     Net(String),
 }
 
-/// 在来源的常驻通道上跑一片：待机连接复用优先（零 T1），复用失败降级新拨；
+/// 在来源的常驻通道上跑一片：已有连接直接复用；发送失败按片失败上报（来源下架），不隐式重拨；
+/// 只有通道无连接或跟跳换 host 时才拨号，拨好的连接与跟跳新址写回通道供下一片复用。
 /// 逐帧顺序写盘，meter 时间轴全程记录，片完回写 T2/速度档案。
 async fn download_span(
     conn: &mut Option<upstream::H1Sender>,
@@ -518,53 +521,29 @@ async fn download_span(
     if start + written >= end {
         return Ok(0.0);
     }
-    // 万金油线程：发 → 对方让找别人就记新址、弃旧连接、新拨再发（上限 MAX_HOPS 防环）；
-    // 镜像 200 直出不触发分支，零开销。跟跳与探测同款。
-    // 连接策略：常驻通道待机复用优先（零 T1）；复用失败（服务端已回收）降级新拨；跳转换 host 必弃。
-    let mut url = url.to_string();
+    let mut cur_url = url.to_string();
     let meter_label = table.lock().unwrap().sources[idx].label.clone();
     let (resp, meter) = 'ok: {
         let m;
         for _ in 0..MAX_HOPS {
             let cur = meter::open(&meter_label); // 每条腿开表；跳转腿零采样即弃
-            let r = match conn.as_mut() {
-                Some(s) => {
-                    let req = range_req(&url, start + written, end)
-                        .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
-                    match upstream::h1_send_on(s, req, HEAD_BUDGET).await {
-                        Ok(r) => r,
-                        Err(_) => {
-                            // 待机连接已死（服务端回收）：弃之新拨，只降级一次
-                            (log)(&format!("[片路] 待机连接失效, 新拨重发"));
-                            *conn = None;
-                            let (dialed, _) = dial_h1(&host_of(&url), log)
-                                .await
-                                .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?;
-                            let mut s = upstream::h1_connect(dialed)
-                                .await
-                                .map_err(|e| SpanErr::Net(format!("h1 握手失败: {e}")))?;
-                            let req = range_req(&url, start + written, end)
-                                .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
-                            upstream::h1_send_on(&mut s, req, HEAD_BUDGET)
-                                .await
-                                .map_err(|e| SpanErr::Net(format!("取响应头失败: {e}")))?
-                        }
-                    }
-                }
-                None => {
-                    let (dialed, _) = dial_h1(&host_of(&url), log)
+            if conn.is_none() {
+                let host = host_of(&cur_url);
+                let (dialed, _) = dial_h1(&host, log)
+                    .await
+                    .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?;
+                *conn = Some(
+                    upstream::h1_connect(dialed)
                         .await
-                        .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?;
-                    let mut s = upstream::h1_connect(dialed)
-                        .await
-                        .map_err(|e| SpanErr::Net(format!("h1 握手失败: {e}")))?;
-                    let req = range_req(&url, start + written, end)
-                        .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
-                    upstream::h1_send_on(&mut s, req, HEAD_BUDGET)
-                        .await
-                        .map_err(|e| SpanErr::Net(format!("取响应头失败: {e}")))?
-                }
-            };
+                        .map_err(|e| SpanErr::Net(format!("h1 握手失败: {e}")))?,
+                );
+            }
+            let req = range_req(&cur_url, start + written, end)
+                .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
+            let s = conn.as_mut().expect("上面已确保连接存在");
+            let r = upstream::h1_send_on(s, req, HEAD_BUDGET)
+                .await
+                .map_err(|e| SpanErr::Net(format!("取响应头失败: {e}")))?;
             if r.status().is_redirection() {
                 let loc = r
                     .headers()
@@ -572,14 +551,15 @@ async fn download_span(
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string)
                     .ok_or_else(|| SpanErr::Net("跳转无 Location".to_string()))?;
-                let new_url = resolve_location(&url, &loc);
+                let new_url = resolve_location(&cur_url, &loc);
                 (log)(&format!(
-                    "[片路] 跳转 {} → {}, 重拨再发",
-                    host_of(&url),
+                    "[片路] 跳转 {} → {}",
+                    host_of(&cur_url),
                     host_of(&new_url)
                 ));
-                url = new_url;
-                *conn = None; // 换 host：旧连接必弃
+                cur_url = new_url;
+                *url = cur_url.clone(); // 新址写回通道，下一片不再重复跟跳
+                *conn = None; // 跳转响应体未读、连接不可复用：下一轮按新址新拨并保存
                 meter::discard(&cur);
                 continue;
             }
@@ -595,7 +575,6 @@ async fn download_span(
         )));
     }
     let mut body = resp.into_body();
-    let mut natural_eof = false;
     loop {
         // 每帧:取消 + 本通道是否仍在（区间固定，终点直接用传入的 end）。
         let (cancelled, alive) = {
@@ -647,7 +626,6 @@ async fn download_span(
             }
             Ok(Some(Err(e))) => return Err(SpanErr::Net(format!("流错误: {e}"))),
             Ok(None) => {
-                natural_eof = true;
                 if written >= end - start {
                     break;
                 }
@@ -658,7 +636,10 @@ async fn download_span(
                 let reason = format!("静默超预算 {}ms", budget.as_millis());
                 meter.fire_alarm(&reason);
                 meter.seal();
-                (log)(&format!("[警报] 通道#{} {meter_label} {reason}", meter.id));
+                (log)(&format!(
+                    "[警报] 通道#{chan_id} 测速轴#{} {meter_label} {reason}",
+                    meter.id
+                ));
                 return Err(SpanErr::Net(reason));
             }
         }
@@ -666,10 +647,7 @@ async fn download_span(
             break;
         }
     }
-    // 未自然读到体尽：响应体中途弃读，连接已死——通道不再复用，下次新拨。
-    if !natural_eof {
-        *conn = None;
-    }
+    // 区间读满即片完成：连接保持复用，错误路径已在上方直接返回。
     let _ = file.flush();
     meter.seal();
     // 事件写档案：T2 爬坡 + 鲁棒速度（近期片中位速率，离群剔除后取中位）；在途清零。
