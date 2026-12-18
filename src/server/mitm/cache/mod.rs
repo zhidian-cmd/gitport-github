@@ -2,6 +2,7 @@
 //! 调用方向只有一条：总机 → 取(take) → 存(store) → 拉取器(fetch) → 通道池/上游；管无常驻任务，过期与清扫按需唤起。
 
 pub(in crate::server::mitm) mod entry;
+pub(in crate::server::mitm) mod index;
 pub(in crate::server::mitm) mod manage;
 pub(in crate::server::mitm) mod take;
 pub(crate) mod store;
@@ -32,7 +33,8 @@ static CACHE_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock
 
 /// 启动时装根目录，不 spawn 任何任务（过期/清扫都在请求路径上按需唤起，启动期零异步依赖）。
 pub(crate) fn init(root: std::path::PathBuf, log: crate::util::LogFn) {
-    let _ = CACHE_ROOT.set(root);
+    let _ = CACHE_ROOT.set(root.clone());
+    index::init(&root, log.clone());
     log("[缓存] 实例就绪");
 }
 

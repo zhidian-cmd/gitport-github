@@ -1,8 +1,14 @@
-//! 管：按需唤起的维修包（无常驻任务）——过期处理由取命中唤起（见 take.rs）。
-//! 清扫按节流唤起：距上次超 10 分钟，原子抢占只赢一个，闲时不空转。
+//! 管：按需唤起的维修包（无常驻任务）——过期处理由取命中唤起（见 take.rs），
+//! 超限淘汰由存函数通知唤起。清扫按节流唤起：距上次超 10 分钟，原子抢占只赢一个，闲时不空转。
+//! 时间戳与淘汰/过期判定一律读索引表（见 index.rs），删缓存文件时同步删索引记录。
 
 use super::store;
 use crate::util::LogFn;
+
+/// 存函数通知超限 → 管按索引时间戳删最旧，删文件同时删索引记录，删到留 1/8 余量。
+pub(in crate::server::mitm) fn evict_over(host: &str, path: &str, cap: u64) {
+    store::evict_if_over(host, path, cap);
+}
 
 /// 清扫周期 10 分钟：距上次超这个数才真跑一轮。
 const SWEEP_INTERVAL_MS: u64 = 600_000;

@@ -32,18 +32,18 @@ pub(in crate::server::mitm) async fn get(
         let url = format!("https://{host}{path}");
         // 表内行统一先查库存：旧版先交回顶上（不管新旧），过期再唤起对应处理。
         if let Some((cached, ts)) = store::take(&url) {
+            // ts 来自索引表（不是文件 mtime）；过期判定同样读索引时间戳。
             let expired = store::is_expired(host, ts, crate::util::now_ms());
             match kind {
                 store::Kind::Home => {
-                    // 首页：时间戳超 7 天 = 过期 → 删条目（仅删除，下次随请求拿新），旧版交回。
+                    // 首页：索引时间戳超 7 天 = 过期 → 通知管删条目（下次随请求存新），旧版交回。
                     if expired {
                         store::remove(&url, "github.com");
                         (log)("[缓存] 首页快照过期, 删除条目, 下次访问随请求存新");
                     }
-                    // 没过期：纯交回（固定 7 天换新，命中不刷新时间戳）。
                 }
                 store::Kind::Content => {
-                    // 图库：过期 → 旧版交回 + 唤起管问 GitHub（没失效重置时间戳 / 失效覆盖 / 没了仅删）；没过期纯交回。
+                    // 图库：过期 → 旧版交回 + 通知管问 GitHub（没失效刷新索引时间戳 / 失效覆盖 / 没了仅删）。
                     if expired {
                         store::revalidate(
                             &url,
@@ -55,11 +55,13 @@ pub(in crate::server::mitm) async fn get(
                     }
                 }
                 store::Kind::Media => {
-                    // githubassets 的 immutable 图片：命中即刷新时间戳（保鲜期重新起算），永不问 GitHub、永不删。
-                    store::touch(&url, host);
+                    // githubassets 的 immutable 图片：命中即就地刷新索引时间戳（保鲜期重新起算），永不问 GitHub、永不删。
+                    super::index::touch(&url);
                 }
-                // 资产（Assets/Whole）：纯交回——不过期不核对，时间戳归入库与超量淘汰。
-                _ => {}
+                // 资产（Assets/Whole）：命中就地刷新索引时间戳（改内存、不写盘），供超量淘汰按最近使用排序。
+                super::store::Kind::Assets | super::store::Kind::Whole => {
+                    super::index::touch(&url);
+                }
             }
             let resp =
                 store::response_from_strings(cached.status, &cached.hdrs, cached.body, None);

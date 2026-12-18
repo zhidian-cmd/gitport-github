@@ -12,6 +12,7 @@ fn own_dir(tag: &str) -> (std::path::PathBuf, MutexGuard<'static, ()>) {
     let guard = tmpdir::dir_guard();
     let dir = tmpdir::fresh_dir("gitport_store_", tag);
     *STORE_DIR_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.clone());
+    super::index::init_test(&dir);
     (dir, guard)
 }
 
@@ -131,6 +132,8 @@ fn collision_never_serves_wrong_url() {
     let foreign = entry::encode("https://evil/other.js", &js_hdrs(), b"wrong");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&path, &foreign).unwrap();
+    // 索引登记 victim → 该文件名，取时才能走到键校验并自愈。
+    super::index::put(victim, "images", crate::util::stable_hash16(victim), crate::util::now_ms());
     assert!(take(victim).is_none(), "键不符必须当 miss");
     assert!(!path.exists(), "坏条目应被删（自愈）");
     let _ = std::fs::remove_dir_all(&dir);
@@ -218,22 +221,17 @@ fn ttl_boundaries() {
 fn take_returns_file_timestamp_and_serves_stale() {
     let (dir, _g) = own_dir("ttl");
     let url = "https://avatars.githubusercontent.com/u/1?s=40&v=4";
-    let path = dir.join(crate::util::stable_hash16(url));
+    let name = crate::util::stable_hash16(url);
+    let path = dir.join(&name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&path, entry::encode(url, &js_hdrs(), b"img")).unwrap();
-    // 拨旧 25h（头像保鲜期 24h，已过期）。
-    let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(stale))
-        .unwrap();
+    // 索引时间戳拨旧 25h（头像保鲜期 24h，已过期）。
+    let stale_ms = crate::util::now_ms().saturating_sub(25 * 3600 * 1000);
+    super::index::put(url, "images", name, stale_ms);
     let (hit, ts) = take(url).expect("过期条目照样交旧（先顶上）");
     assert_eq!(hit.body, &b"img"[..]);
     let ts_ms = ts as i64;
-    let stale_ms = stale.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
-    assert!((ts_ms - stale_ms).abs() < 5000, "返回的时间戳应等于文件修改时间");
+    assert!((ts_ms - stale_ms as i64).abs() < 5000, "返回的时间戳应等于索引时间戳");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

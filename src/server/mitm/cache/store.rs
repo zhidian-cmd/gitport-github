@@ -1,6 +1,7 @@
 //! 库存层：磁盘夹层 + 后台拉取合并，资产（githubassets/viewscreen）/图库/首页各一个夹层；同 URL 并发只拉一份（在途合并）。
-//! 时间戳唯一载体 = 条目文件自身的修改时间：入库自然生成，只有管"没失效"确认后重置，取只读它判过期。
+//! 时间戳唯一载体 = 索引表（见 index.rs）：入库登记、命中资产就地刷新、管"没失效"确认后刷新，淘汰/过期读它；文件 mtime 不再作权威。
 use super::entry;
+use super::index;
 use crate::fsx;
 use crate::server::mitm::{plain_502, UpstreamInfo};
 use crate::server::upstream::{BoxBody, Incoming};
@@ -10,9 +11,6 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
-#[cfg(test)]
-use std::time::Duration;
-use std::time::SystemTime;
 
 /// 资产夹层总量上限（各自独立记账淘汰，互不挤占）：githubassets 15MB，viewscreen 1.5MB，主站 worker 1MB。
 const GITHUB_ASSETS_CAP_BYTES: u64 = 15 * 1024 * 1024;
@@ -199,58 +197,51 @@ fn set_total(dir: &std::path::Path, n: u64) {
     *lock(&TOTALS) = Some((dir.to_path_buf(), n));
 }
 
-/// 越界清点淘汰（存入库超量时事件驱动唤起）：按时间戳从旧到新删到留 1/8 余量，台账重算。
-pub(in crate::server::mitm) fn evict_if_over(dir: &std::path::Path, cap: u64) {
-    let mut total = total_of(dir);
+/// 越界清点淘汰（管函数执行）：按索引时间戳从旧到新删到留 1/8 余量，删文件的同时删索引记录，台账重算。
+pub(in crate::server::mitm) fn evict_if_over(host: &str, path: &str, cap: u64) {
+    let dir = dir_for(host, path);
+    let mut total = total_of(&dir);
     if total <= cap {
         return;
     }
     let floor = cap.saturating_sub(cap / 8);
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(SystemTime, std::path::PathBuf, u64)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let m = e.metadata().ok()?;
-            Some((m.modified().ok()?, e.path(), m.len()))
-        })
-        .collect();
-    files.sort_by_key(|(t, _, _)| *t);
-    for (_, p, len) in files {
+    // 从索引拿本板块全部条目，按时间戳升序（最旧先删）。
+    let mut rows = index::entries(shelf_of(host, path));
+    rows.sort_by_key(|(_, e)| e.ts);
+    for (url, ent) in rows {
         if total <= floor {
             break;
         }
+        let p = dir.join(&ent.name);
+        let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         if std::fs::remove_file(&p).is_ok() {
             total = total.saturating_sub(len);
+            index::remove(&url);
         }
     }
-    set_total(dir, total);
+    set_total(&dir, total);
 }
 
 // ---------- 读：秒回 ----------
 
-/// 命中 = ((状态, 头快照, 体), 条目文件 mtime 毫秒)；键不符（碰撞）/损坏当 miss，坏条目删文件自愈。
-/// 取不判过期不摸新——判定与唤起在 take.rs，刷新只在管 304 确认"没失效"之后。
+/// 命中 = ((状态, 头快照, 体), 索引时间戳毫秒)；取统一查索引拿缓存名，不再算 hash。
+/// 键不符（碰撞）/损坏/索引缺失当 miss，坏条目删文件+删索引自愈。取不判过期不摸新——判定与唤起在 take.rs。
 pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
     let host = url
         .parse::<http::Uri>()
         .ok()
         .and_then(|u| u.host().map(str::to_ascii_lowercase))
         .unwrap_or_default();
+    // 查索引拿缓存名和时间戳（索引只存在于内存，取是纯读、不写盘）。
+    let ent = index::get(url)?;
     let dir = dir_for(&host, &path_of_url(url));
-    let path = dir.join(crate::util::stable_hash16(url));
-    let ts_ms = std::fs::metadata(&path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let path = dir.join(&ent.name);
     let raw = std::fs::read(&path).ok()?;
     let e = match entry::decode(&raw, url) {
         Ok(e) => e,
         Err(_) => {
             let _ = std::fs::remove_file(&path);
+            index::remove(url);
             return None;
         }
     };
@@ -267,18 +258,13 @@ pub(crate) fn take(url: &str) -> Option<(Cached, u64)> {
             hdrs,
             body: e.body,
         },
-        ts_ms,
+        ent.ts,
     ))
 }
 
-/// 刷新时间戳为现在（管向 GitHub 确认"没失效"（304）之后调——全缓存唯一的刷新点）。
-pub(crate) fn touch(url: &str, host: &str) {
-    let dir = dir_for(host, &path_of_url(url));
-    let path = dir.join(crate::util::stable_hash16(url));
-    let _ = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .and_then(|f| f.set_times(std::fs::FileTimes::new().set_modified(SystemTime::now())));
+/// 刷新索引时间戳为现在（管向 GitHub 确认"没失效"（304）之后调）。只改内存，不写文件 mtime。
+pub(crate) fn touch(url: &str, _host: &str) {
+    index::touch(url);
 }
 
 // ---------- 写：入库 + 越界淘汰 ----------
@@ -327,45 +313,39 @@ pub(crate) fn put(
     if !ensure_dir(&dir) {
         return Err("缓存目录创建失败".to_string());
     }
-    let path = dir.join(crate::util::stable_hash16(url));
+    let name = crate::util::stable_hash16(url);
+    let path = dir.join(&name);
     let pre = total_of(&dir);
     let existed = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let buf = entry::encode(url, hdrs, body);
     fsx::write_atomic(&path, &buf).map_err(|e| e.to_string())?;
     set_total(&dir, pre.saturating_sub(existed) + buf.len() as u64);
-    // 资产夹层超量：当场唤起淘汰（事件驱动，不等工作轮）。
+    // 登记索引（时间戳=现在，板块按 host/path 定死）；重名覆盖即刷新。
+    index::put(url, shelf_of(host, &url_path), name, crate::util::now_ms());
+    // 资产夹层超量：通知管函数按索引时间戳淘汰（事件驱动，不等工作轮）。
     if is_assets_line(host, &url_path) {
         let limit = cap(asset_cap(host, &url_path));
         if total_of(&dir) > limit {
-            evict_if_over(&dir, limit);
+            super::manage::evict_over(host, &url_path, limit);
         }
     }
     Ok(())
 }
 
 /// 图库夹层清扫兜底（节流轮调）：只删 31 天无人访问的冷条目（不问 GitHub），过期条目归命中路径管。
+/// 图库板块在索引里是 images 一张表，取全板块条目按索引时间戳判。
 pub(in crate::server::mitm) fn sweep_images() {
-    sweep_dir_by_age(&dir_for("camo.githubusercontent.com", ""), 31 * 24 * 60 * 60 * 1000);
+    sweep_bucket_by_age("camo.githubusercontent.com", "", 31 * 24 * 60 * 60 * 1000);
 }
 
-/// mtime 超龄清扫：扫一目录，修改时间超 max_age_ms 的条目删。
-/// 用 Duration 原生比较：毫秒截断会把"刚超龄"误判成没超。
-fn sweep_dir_by_age(dir: &std::path::Path, max_age_ms: u64) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    let max = std::time::Duration::from_millis(max_age_ms);
-    for e in rd.flatten() {
-        let expired = e
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| now.duration_since(t).ok())
-            .map(|d| d > max)
-            .unwrap_or(false);
-        if expired {
-            let _ = std::fs::remove_file(e.path());
+/// 索引时间戳超龄清扫：取该板块索引全部条目，ts 距今超 max_age_ms 的删文件+删索引。
+fn sweep_bucket_by_age(host: &str, path: &str, max_age_ms: u64) {
+    let dir = dir_for(host, path);
+    let now = crate::util::now_ms();
+    for (url, ent) in index::entries(shelf_of(host, path)) {
+        if ent.ts != 0 && now.saturating_sub(ent.ts) > max_age_ms {
+            let _ = std::fs::remove_file(dir.join(&ent.name));
+            index::remove(&url);
         }
     }
 }
@@ -777,14 +757,17 @@ pub(in crate::server::mitm) async fn store_home_response(
     hyper::Response::from_parts(parts, crate::server::upstream::full_body(collected))
 }
 
-/// 删条目（管的随请求行过期处理）：直接删，下一次请求未命中随请求存新。
+/// 删条目（管的随请求行过期处理）：删文件的同时删索引记录，下一次请求未命中随请求存新。
 pub(crate) fn remove(url: &str, host: &str) {
-    let _ = std::fs::remove_file(dir_for(host, &path_of_url(url)).join(crate::util::stable_hash16(url)));
+    let ent = index::get(url);
+    let name = ent.map(|e| e.name).unwrap_or_else(|| crate::util::stable_hash16(url));
+    let _ = std::fs::remove_file(dir_for(host, &path_of_url(url)).join(name));
+    index::remove(url);
 }
 
-/// keep 夹层定时清扫（定时轮调）：mtime 超 7 天的清掉。
+/// keep 夹层定时清扫（定时轮调）：索引时间戳超 7 天的清掉。
 pub(in crate::server::mitm) fn sweep_keep() {
-    sweep_dir_by_age(&dir_for("github.com", ""), 7 * 24 * 60 * 60 * 1000);
+    sweep_bucket_by_age("github.com", "", 7 * 24 * 60 * 60 * 1000);
 }
 
 // ---------- 资产行叫存：在途合并 + 独立任务分片拉取入库 ----------
@@ -911,12 +894,10 @@ pub(crate) async fn wait(
 }
 
 #[cfg(test)]
-pub(crate) fn backdate(dir: &std::path::Path, url: &str) {
-    let past = SystemTime::now() - Duration::from_secs(3600);
-    let _ = std::fs::OpenOptions::new()
-        .write(true)
-        .open(dir.join(crate::util::stable_hash16(url)))
-        .and_then(|f| f.set_times(std::fs::FileTimes::new().set_modified(past)));
+pub(crate) fn backdate(_dir: &std::path::Path, url: &str) {
+    // 时间戳权威已挪到索引表：把索引里该条改成一小时前，不再动文件 mtime。
+    let past = crate::util::now_ms().saturating_sub(3600 * 1000);
+    index::set_ts(url, past);
 }
 
 #[cfg(test)]

@@ -63,3 +63,18 @@ pub(in crate::server::mitm) fn decode(
         body: Bytes::copy_from_slice(&raw[end..]),
     })
 }
+
+/// 只读文件头的 key(url)：索引重建用；坏文件返回 None。
+pub(in crate::server::mitm) fn key_of_file(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read(path).ok()?;
+    if raw.len() < 4 {
+        return None;
+    }
+    let hlen = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    let end = 4usize.checked_add(hlen)?;
+    if raw.len() < end {
+        return None;
+    }
+    let header: serde_json::Value = serde_json::from_slice(&raw[4..end]).ok()?;
+    header.get("key")?.as_str().map(str::to_string)
+}

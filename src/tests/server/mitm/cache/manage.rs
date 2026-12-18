@@ -10,22 +10,19 @@ fn own_dir(tag: &str) -> (std::path::PathBuf, MutexGuard<'static, ()>) {
     let guard = tmpdir::dir_guard();
     let dir = tmpdir::fresh_dir("gitport_manage_", tag);
     *store::STORE_DIR_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir.clone());
+    super::super::index::init_test(&dir);
     (dir, guard)
 }
 
 fn put_avatar(dir: &std::path::Path, url: &str, stale_hours_ago: u64) {
-    let path = dir.join(crate::util::stable_hash16(url));
+    let name = crate::util::stable_hash16(url);
+    let path = dir.join(&name);
     std::fs::create_dir_all(dir).unwrap();
     let hdrs = vec![vec!["content-type".to_string(), "image/png".to_string()]];
     std::fs::write(&path, super::super::entry::encode(url, &hdrs, b"img")).unwrap();
-    // 时间戳拨旧：入库时刻 = 文件修改时间。
-    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(stale_hours_ago * 3600);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(past))
-        .unwrap();
+    // 时间戳权威在索引：登记条目，ts 拨到 stale_hours_ago 小时前。
+    let past = crate::util::now_ms().saturating_sub(stale_hours_ago * 3600 * 1000);
+    super::super::index::put(url, "images", name, past);
 }
 
 // ---------- 清扫节流 ----------
@@ -83,10 +80,12 @@ fn sweep_images_grace_window() {
 }
 
 fn put_home(dir: &std::path::Path, url: &str) -> std::path::PathBuf {
-    let path = dir.join(crate::util::stable_hash16(url));
+    let name = crate::util::stable_hash16(url);
+    let path = dir.join(&name);
     std::fs::create_dir_all(dir).unwrap();
     let hdrs = vec![vec!["content-type".to_string(), "text/html".to_string()]];
     std::fs::write(&path, super::super::entry::encode(url, &hdrs, b"<html></html>")).unwrap();
+    super::super::index::put(url, "keep", name, crate::util::now_ms());
     path
 }
 
@@ -105,24 +104,22 @@ fn remove_deletes_entry_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// keep 清扫钉子：mtime 超 7 天的清掉，新近的不动；目录覆盖下文件直接写在覆盖根。
+/// keep 清扫钉子：索引时间戳超 7 天的清掉，新近的不动；目录覆盖下文件直接写在覆盖根。
 #[test]
 fn sweep_keep_deletes_only_old_mtime() {
     let (dir, _g) = own_dir("keep-sweep");
-    let old = dir.join(crate::util::stable_hash16("https://github.com/old"));
-    let fresh = dir.join(crate::util::stable_hash16("https://github.com/fresh"));
+    let old_url = "https://github.com/old";
+    let fresh_url = "https://github.com/fresh";
+    let old = dir.join(crate::util::stable_hash16(old_url));
+    let fresh = dir.join(crate::util::stable_hash16(fresh_url));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&old, b"x").unwrap();
     std::fs::write(&fresh, b"x").unwrap();
-    let past = std::time::SystemTime::now() - std::time::Duration::from_millis(8 * 24 * 3600 * 1000);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&old)
-        .unwrap()
-        .set_times(std::fs::FileTimes::new().set_modified(past))
-        .unwrap();
+    let past = crate::util::now_ms().saturating_sub(8 * 24 * 3600 * 1000);
+    super::super::index::put(old_url, "keep", crate::util::stable_hash16(old_url), past);
+    super::super::index::put(fresh_url, "keep", crate::util::stable_hash16(fresh_url), crate::util::now_ms());
     store::sweep_keep();
-    assert!(!old.exists(), "mtime 超 7 天的 keep 条目应被清扫");
+    assert!(!old.exists(), "索引时间戳超 7 天的 keep 条目应被清扫");
     assert!(fresh.exists(), "新近的 keep 条目必须保留");
     let _ = std::fs::remove_dir_all(&dir);
 }
