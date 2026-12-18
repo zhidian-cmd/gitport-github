@@ -38,7 +38,9 @@ async fn is_gh_block_page(resp: &mut hyper::Response<BoxBody>) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !enc.is_empty() && enc != "identity" && enc != "gzip" && enc != "br" {
+    if !enc.is_empty()
+        && !matches!(enc.as_str(), "identity" | "gzip" | "br" | "zstd" | "deflate")
+    {
         return false;
     }
     let compressed = !enc.is_empty() && enc != "identity";
@@ -88,7 +90,8 @@ fn defuse_retry(ip_empty: bool, empty_retries: u8, tried: usize) -> bool {
     tried < DEFUSE_MAX_TRIES
 }
 
-/// 解压缩前 max 字节：gzip→GzDecoder，br→BrotliDecoder，其余原样截取。
+/// 解压缩前 max 字节：gzip→GzDecoder，br→BrotliDecoder，zstd→ruzstd 流式解码，
+/// deflate→先按 zlib 包裹解、解不动退裸 deflate；其余原样截取。
 pub(super) fn decompress_partial(data: &[u8], enc: &str, max: usize) -> Vec<u8> {
     use std::io::Read;
     let mut out = Vec::new();
@@ -101,6 +104,24 @@ pub(super) fn decompress_partial(data: &[u8], enc: &str, max: usize) -> Vec<u8> 
         "br" => {
             let dec = brotli_decompressor::Decompressor::new(data, 4096);
             let _ = dec.take(max as u64).read_to_end(&mut out);
+        }
+        "zstd" => {
+            let dec = match ruzstd::decoding::StreamingDecoder::new(std::io::Cursor::new(data)) {
+                Ok(d) => d,
+                Err(_) => return out,
+            };
+            let _ = dec.take(max as u64).read_to_end(&mut out);
+        }
+        "deflate" => {
+            // HTTP deflate 规范是 zlib 包裹；个别服务器裸 deflate，zlib 解不动再试裸。
+            let _ = flate2::read::ZlibDecoder::new(data)
+                .take(max as u64)
+                .read_to_end(&mut out);
+            if out.is_empty() {
+                let _ = flate2::read::DeflateDecoder::new(data)
+                    .take(max as u64)
+                    .read_to_end(&mut out);
+            }
         }
         _ => out.extend_from_slice(&data[..data.len().min(max)]),
     }

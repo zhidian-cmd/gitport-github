@@ -20,6 +20,8 @@ h2 = "0.4"
 flate2 = "1"
 # br 解码（defuse 风控页窥探 / page_cache 门检）：纯 Rust 只解压，无 C 依赖链。
 brotli-decompressor = "4"
+# zstd 解压（同 br 选型：纯 Rust 只解压，无 C 依赖链；编码样本测试走 dev-dep zstd）。
+ruzstd = "0.8"
 tokio-util = "0.7"
 bytes = "1"
 futures-util = "0.3"
@@ -62,6 +64,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 # 仅测试用 br 编码器造样本（解码走 brotli-decompressor），不进发布二进制。
 brotli = "7"
+# 仅测试用 zstd 编码器造样本（解码走 ruzstd），不进发布二进制。
+zstd = "0.13"
 
 [build-dependencies]
 embed-resource = "3.0"

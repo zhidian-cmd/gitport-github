@@ -601,13 +601,17 @@ pub(crate) fn response_from_strings(
     resp
 }
 
-/// 正文压缩编码：gzip/br，其余 identity。
+/// 正文压缩编码：gzip/br/zstd/deflate，其余 identity。
 fn body_encoding(v: &str) -> &'static str {
     let t = v.trim();
     if t.eq_ignore_ascii_case("gzip") {
         "gzip"
     } else if t.eq_ignore_ascii_case("br") {
         "br"
+    } else if t.eq_ignore_ascii_case("zstd") {
+        "zstd"
+    } else if t.eq_ignore_ascii_case("deflate") {
+        "deflate"
     } else {
         "identity"
     }

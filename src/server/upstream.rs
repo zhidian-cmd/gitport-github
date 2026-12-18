@@ -357,9 +357,19 @@ pub fn accepts_brotli<B>(req: &hyper::Request<B>) -> bool {
     accepts_token(req, "br")
 }
 
+/// 客户端是否接受 zstd（Zstandard，解压最快）。
+pub fn accepts_zstd<B>(req: &hyper::Request<B>) -> bool {
+    accepts_token(req, "zstd")
+}
+
+/// 客户端是否接受 deflate（HTTP 传统 zlib 包裹档）。
+pub fn accepts_deflate<B>(req: &hyper::Request<B>) -> bool {
+    accepts_token(req, "deflate")
+}
+
 /// 重写上游请求：绝对 URL 化 + 剥代理头；按域名压缩标记强制协商。
-/// 标记来自总机查表：查到 br/gzip/none 就按标记申请（与客户端解压能力取交集）；
-/// 查不到（Any）则全发 br,gzip 让服务器自选，下游拿到响应后观察记表。
+/// 标记来自总机查表：查到 br/zstd/gzip/deflate/none 就按标记申请（与客户端解压能力取交集）；
+/// 查不到（Any）则全发 br,zstd,gzip,deflate 让服务器自选，下游拿到响应后观察记表。
 pub fn upstream_request<B>(
     req: &hyper::Request<B>,
     host: &str,
@@ -383,27 +393,57 @@ pub fn upstream_request<B>(
         out = out.header(k, v);
     }
     let mark = crate::settings::encoding_of(host);
-    if let Some(enc) = mark.accept_value(accepts_brotli(req), accepts_gzip(req)) {
+    if let Some(enc) = mark.accept_value(
+        accepts_brotli(req),
+        accepts_zstd(req),
+        accepts_gzip(req),
+        accepts_deflate(req),
+    ) {
         out = out.header("accept-encoding", enc);
     }
     out.body(empty_body()).map_err(|e| e.to_string())
 }
 
-/// 从一次请求/响应推断域名压缩能力：只有发过 br 申请时才有结论（只发 gzip 时上游回 gzip
-/// 不能证明它不吃 br）。发过 br 却没回压缩头 = 上游不提供压缩（裸奔）。
-pub fn infer_encoding(sent_accept: Option<&str>, got_encoding: Option<&str>) -> Option<crate::settings::Encoding> {
-    let sent_br = sent_accept.is_some_and(|v| {
-        v.split(',')
-            .any(|t| t.trim().eq_ignore_ascii_case("br"))
-    });
-    if !sent_br {
+/// 从一次请求/响应推断域名压缩能力：只有发过 br（全档清单必有 br）申请时才有结论
+/// （只发部分档时，上游回的编码不能证明它不吃其他档）。发过 br 却没回压缩头 / 回
+/// identity = 上游不提供压缩（裸奔）；回的编码必须在我们发出去的清单里，清单外
+/// （上游违反协商）不下结论、不记表。
+pub fn infer_encoding(
+    sent_accept: Option<&str>,
+    got_encoding: Option<&str>,
+) -> Option<crate::settings::Encoding> {
+    let sent = sent_accept?;
+    if !sent
+        .split(',')
+        .any(|t| t.trim().eq_ignore_ascii_case("br"))
+    {
         return None;
     }
-    Some(match got_encoding {
-        Some(v) if v.trim().eq_ignore_ascii_case("br") => crate::settings::Encoding::Br,
-        Some(v) if v.trim().eq_ignore_ascii_case("gzip") => crate::settings::Encoding::Gzip,
-        _ => crate::settings::Encoding::None,
-    })
+    let Some(got) = got_encoding else {
+        return Some(crate::settings::Encoding::None);
+    };
+    let got = got.trim();
+    if got.eq_ignore_ascii_case("identity") {
+        return Some(crate::settings::Encoding::None);
+    }
+    // 回的编码必须在我们发过的清单里（上游违反协商不下结论）。
+    if !sent
+        .split(',')
+        .any(|t| t.trim().eq_ignore_ascii_case(got))
+    {
+        return None;
+    }
+    if got.eq_ignore_ascii_case("br") {
+        Some(crate::settings::Encoding::Br)
+    } else if got.eq_ignore_ascii_case("zstd") {
+        Some(crate::settings::Encoding::Zstd)
+    } else if got.eq_ignore_ascii_case("gzip") {
+        Some(crate::settings::Encoding::Gzip)
+    } else if got.eq_ignore_ascii_case("deflate") {
+        Some(crate::settings::Encoding::Deflate)
+    } else {
+        None
+    }
 }
 
 /// 观察上游实际用的压缩编码并记表：有结论才写。返回是否新记了一条。

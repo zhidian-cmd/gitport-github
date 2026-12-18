@@ -99,3 +99,55 @@ async fn github_block_wording_still_detected() {
         "has been restricted 应判拦截"
     );
 }
+
+/// zstd 压缩的风控页仍须嗅探识别（解码走 ruzstd）。
+#[tokio::test]
+async fn zstd_sniff_detects_block() {
+    fn zstd(data: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(data, 3).unwrap()
+    }
+    let html = b"<html><body><h1>Whoa there!</h1><p>You have exceeded a secondary rate limit.</p></body></html>";
+    let compressed = zstd(html);
+    let (parts, _) = hyper::Response::builder()
+        .header("content-type", "text/html; charset=utf-8")
+        .header("content-encoding", "zstd")
+        .body(())
+        .unwrap()
+        .into_parts();
+    let mut resp =
+        hyper::Response::from_parts(parts, upstream::full_body(Bytes::from(compressed)));
+    assert!(is_gh_block_page(&mut resp).await, "zstd 压缩的拦截页应被判定");
+}
+
+/// deflate 两种形态（zlib 包裹 / 裸流）都要能解出来嗅探。
+#[tokio::test]
+async fn deflate_sniff_detects_block_in_both_shapes() {
+    use std::io::Write;
+    let html = b"<html><body><h1>Access to this repository has been restricted.</h1></body></html>";
+    let zlib_wrapped = {
+        let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(html).unwrap();
+        e.finish().unwrap()
+    };
+    let raw = {
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(html).unwrap();
+        e.finish().unwrap()
+    };
+    for (name, enc, data) in [
+        ("zlib 包裹", "deflate", zlib_wrapped),
+        ("裸 deflate", "deflate", raw),
+    ] {
+        let (parts, _) = hyper::Response::builder()
+            .header("content-type", "text/html; charset=utf-8")
+            .header("content-encoding", enc)
+            .body(())
+            .unwrap()
+            .into_parts();
+        let mut resp = hyper::Response::from_parts(parts, upstream::full_body(Bytes::from(data)));
+        assert!(
+            is_gh_block_page(&mut resp).await,
+            "{name} 的拦截页应被判定"
+        );
+    }
+}

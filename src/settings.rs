@@ -18,30 +18,51 @@ const CONNECTIONS_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Internet Settings\Connections";
 const CONN_SETTINGS_VALUE: &str = "DefaultConnectionSettings";
 
-/// 域名压缩能力：查表三种取值 + 未知(Any)。Any 不落盘，表示"没测过，全发 br,gzip 后观察"。
+/// 域名压缩能力：查表四档取值 + 未知(Any)。Any 不落盘，表示"没测过，全发 br,zstd,gzip,deflate 后观察"。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Encoding {
     Br,
+    Zstd,
     Gzip,
+    Deflate,
     /// 上游不提供压缩（裸奔）。
     None,
-    /// 未知：全发 br,gzip，拿到响应后观察记下。
+    /// 未知：全发 br,zstd,gzip,deflate，拿到响应后观察记下。
     Any,
 }
 
 impl Encoding {
     /// 按标记与客户端解压能力取交集得 accept-encoding；无交集则不写头（上游回明文）。
-    pub fn accept_value(self, client_br: bool, client_gzip: bool) -> Option<&'static str> {
+    /// 未知（Any）按 br, zstd, gzip, deflate 顺序拼出客户端支持的档位。
+    pub fn accept_value(
+        self,
+        client_br: bool,
+        client_zstd: bool,
+        client_gzip: bool,
+        client_deflate: bool,
+    ) -> Option<String> {
         match self {
-            Encoding::Br => client_br.then_some("br"),
-            Encoding::Gzip => client_gzip.then_some("gzip"),
+            Encoding::Br => client_br.then(|| "br".to_string()),
+            Encoding::Zstd => client_zstd.then(|| "zstd".to_string()),
+            Encoding::Gzip => client_gzip.then(|| "gzip".to_string()),
+            Encoding::Deflate => client_deflate.then(|| "deflate".to_string()),
             Encoding::None => None,
-            Encoding::Any => match (client_br, client_gzip) {
-                (true, true) => Some("br, gzip"),
-                (true, false) => Some("br"),
-                (false, true) => Some("gzip"),
-                (false, false) => None,
-            },
+            Encoding::Any => {
+                let mut got = Vec::new();
+                if client_br {
+                    got.push("br");
+                }
+                if client_zstd {
+                    got.push("zstd");
+                }
+                if client_gzip {
+                    got.push("gzip");
+                }
+                if client_deflate {
+                    got.push("deflate");
+                }
+                (!got.is_empty()).then(|| got.join(", "))
+            }
         }
     }
 }
@@ -665,7 +686,7 @@ struct SettingsFile {
     /// 镜像注册表：settings.json 永久记录。
     #[serde(deserialize_with = "lenient_mirrors")]
     worker_mirrors: Vec<WorkerMirror>,
-    /// 域名压缩能力实测记忆："br"/"gzip"/"none"；查不到即"不知道"=全发后观察记下。
+    /// 域名压缩能力实测记忆："br"/"zstd"/"gzip"/"deflate"/"none"；查不到即"不知道"=全发后观察记下。
     #[serde(deserialize_with = "lenient")]
     encoding_table: HashMap<String, String>,
 }
@@ -1502,12 +1523,14 @@ fn update_mirror(url: &str, f: impl FnOnce(&mut WorkerMirror)) {
     save_logged();
 }
 
-/// 查域名压缩能力："br"/"gzip"/"none" 三态；查不到即"不知道"（Any）。
+/// 查域名压缩能力："br"/"zstd"/"gzip"/"deflate"/"none" 五态；查不到即"不知道"（Any）。
 pub fn encoding_of(host: &str) -> Encoding {
     let h = host.to_ascii_lowercase();
     match state().encoding_table.get(&h).map(|s| s.as_str()) {
         Some("br") => Encoding::Br,
+        Some("zstd") => Encoding::Zstd,
         Some("gzip") => Encoding::Gzip,
+        Some("deflate") => Encoding::Deflate,
         Some("none") => Encoding::None,
         _ => Encoding::Any,
     }
@@ -1517,7 +1540,9 @@ pub fn encoding_of(host: &str) -> Encoding {
 fn record_encoding(host: &str, enc: Encoding) -> bool {
     let value = match enc {
         Encoding::Br => "br",
+        Encoding::Zstd => "zstd",
         Encoding::Gzip => "gzip",
+        Encoding::Deflate => "deflate",
         Encoding::None => "none",
         Encoding::Any => return false, // 没有结论不记
     };

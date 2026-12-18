@@ -269,3 +269,14 @@ fn header_of_case_insensitive() {
     let hdrs = vec![vec!["ETag".to_string(), "\"x\"".to_string()]];
     assert_eq!(super::header_of(&hdrs, "etag").as_deref(), Some("\"x\""));
 }
+
+/// 正文编码识别：四档压缩各归各位，其余（含 identity/bogus）当明文。
+#[test]
+fn body_encoding_maps_four_codecs() {
+    assert_eq!(super::body_encoding("gzip"), "gzip");
+    assert_eq!(super::body_encoding("BR"), "br");
+    assert_eq!(super::body_encoding(" zstd "), "zstd");
+    assert_eq!(super::body_encoding("Deflate"), "deflate");
+    assert_eq!(super::body_encoding("identity"), "identity");
+    assert_eq!(super::body_encoding("bogus"), "identity");
+}

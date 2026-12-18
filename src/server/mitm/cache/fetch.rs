@@ -81,7 +81,7 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     )
     .await?;
     let (parts, body) = resp.into_parts();
-    observe(host, background_accept(host), &parts.headers, log);
+    observe(host, background_accept(host).as_deref(), &parts.headers, log);
     let collected = collect_stall_bounded(body, std::time::Duration::from_secs(BODY_STALL_SECS))
         .await
         .map_err(|e| format!("收体失败({e})"))?;
@@ -89,10 +89,10 @@ pub(in crate::server::mitm) async fn pull_whole_plain(
     Ok((parts.status.as_u16(), hdrs, collected))
 }
 
-/// 后台拉取的申请编码：按域名压缩标记申请，未知（Any）全发 br,gzip 让服务器自选；
+/// 后台拉取的申请编码：按域名压缩标记申请，未知（Any）全发 br,zstd,gzip,deflate 让服务器自选；
 /// 后台无客户端头可交集，按浏览器全能力申请，拿到响应后由 observe 记表。
-fn background_accept(host: &str) -> Option<&'static str> {
-    crate::settings::encoding_of(host).accept_value(true, true)
+fn background_accept(host: &str) -> Option<String> {
+    crate::settings::encoding_of(host).accept_value(true, true, true, true)
 }
 
 /// 带 accept-encoding 的 builder：后台拉取统一入口，有值才写头（none/未知且不支持时不写）。
@@ -211,7 +211,7 @@ async fn fetch_bytes(
     let (parts, body) = resp.into_parts();
     observe(
         host,
-        background_accept(host),
+        background_accept(host).as_deref(),
         &parts.headers,
         log,
     );
@@ -348,10 +348,9 @@ fn probe_request(
         hyper::header::HeaderValue::from_static("*/*"),
     )];
     if let Some(enc) = background_accept(host) {
-        extra.push((
-            "accept-encoding",
-            hyper::header::HeaderValue::from_static(enc),
-        ));
+        let value = hyper::header::HeaderValue::from_str(&enc)
+            .map_err(|e| format!("段压缩头构造失败: {e}"))?;
+        extra.push(("accept-encoding", value));
     }
     for (k, v) in conds {
         // 名字回映到 'static 字面量（conds 只会来自这两个固定头名）。
