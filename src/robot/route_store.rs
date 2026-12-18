@@ -307,22 +307,6 @@ pub(crate) fn memo_put(host: &str, ips: Vec<String>) {
     save_routes_now();
 }
 
-/// 淘汰一个拨败 IP；剔空整条移除（变化才写盘）。
-pub(crate) fn memo_evict(host: &str, ip: &str) {
-    let mut g = memo_lock();
-    let Some(list) = g.get_mut(host) else { return };
-    let before = list.len();
-    list.retain(|x| x != ip);
-    if list.len() == before {
-        return;
-    }
-    if list.is_empty() {
-        g.remove(host);
-    }
-    drop(g);
-    save_routes_now();
-}
-
 fn write_routes_file(path: &Path) {
     let _guard = ROUTES_SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let data = encode_routes();

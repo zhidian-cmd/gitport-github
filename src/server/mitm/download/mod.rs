@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 const UI_TICK: Duration = Duration::from_millis(100);
 /// 单请求响应头预算。
 pub(crate) const HEAD_BUDGET: Duration = Duration::from_secs(20);
-/// K 缺省自动时的硬上限（settings.downloadThreads 可压到 ≤32）。
+/// 全任务并发通道硬上限。
 pub(crate) const MAX_K: usize = 32;
 /// 单个来源的对外状态（UI 只显示在用的镜像，一个镜像一行；内部条目不外显）。
 #[derive(Clone, Serialize)]
@@ -42,8 +42,6 @@ pub struct DownloadStatus {
     pub speed: u64,
     pub channels: Vec<ChannelInfo>,
     pub error: String,
-    /// 浏览器转交 = true（完成后按开关收窗）；UI 手输 = false。
-    pub from_browser: bool,
 }
 
 impl Default for DownloadStatus {
@@ -59,7 +57,6 @@ impl Default for DownloadStatus {
             speed: 0,
             channels: Vec::new(),
             error: String::new(),
-            from_browser: false,
         }
     }
 }
@@ -268,7 +265,6 @@ pub fn start(url: String, path: String, log: LogFn, from_browser: bool) -> Resul
             stage: "探测大小".to_string(),
             url: url.clone(),
             path: path.clone(),
-            from_browser,
             ..DownloadStatus::default()
         };
     }

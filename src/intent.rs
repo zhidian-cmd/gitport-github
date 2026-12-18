@@ -12,6 +12,7 @@
 //!   `域名/路径.{字典名}`   —— 后缀字典：一条展开成多条（见 DICTS，字典仍在代码）
 //!   `*.{字典名}`           —— 通配后缀字典：任意域，路径以此后缀结尾
 
+use crate::robot::route_store::IntentRow;
 use std::sync::{LazyLock, Mutex};
 
 /// 去向（表的三个键）。
@@ -46,13 +47,13 @@ fn intent_from_name(name: &str) -> Option<Intent> {
     }
 }
 
-/// 把 settings 表行展开后缀字典成 (去向, 模式清单)；字典名不认识的模式原样保留。
-fn expand(rows: Vec<(String, Vec<String>)>) -> Vec<(Intent, Vec<String>)> {
-    rows.into_iter()
-        .filter_map(|(name, items)| {
-            let intent = intent_from_name(&name)?;
+/// 把表行展开后缀字典成 (去向, 模式清单)；字典名不认识的模式原样保留。
+fn expand(rows: &[IntentRow]) -> Vec<(Intent, Vec<String>)> {
+    rows.iter()
+        .filter_map(|r| {
+            let intent = intent_from_name(&r.intent)?;
             let mut out = Vec::new();
-            for item in items {
+            for item in &r.patterns {
                 if let (Some(open), Some(close)) = (item.find(".{"), item.find('}')) {
                     let dict_name = &item[open + 2..close];
                     let dict = DICTS
@@ -66,31 +67,34 @@ fn expand(rows: Vec<(String, Vec<String>)>) -> Vec<(Intent, Vec<String>)> {
                         continue;
                     }
                 }
-                out.push(item);
+                out.push(item.clone());
             }
             Some((intent, out))
         })
         .collect()
 }
 
-use crate::robot::route_store::IntentRow;
+struct Table {
+    rows: Vec<IntentRow>,
+    expanded: Vec<(Intent, Vec<String>)>,
+}
 
-/// 分诊表真源（原始行，未展开）：由 routes.json 装载时 install，人手改磁盘重启生效。
-/// 生产运行中不变；测试可替换。展开结果按代际缓存，读多写极少。
-static ROWS: LazyLock<Mutex<Vec<IntentRow>>> = LazyLock::new(|| Mutex::new(default_rows()));
-static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static CACHE: LazyLock<Mutex<(u64, Vec<(Intent, Vec<String>)>)>> =
-    LazyLock::new(|| Mutex::new((u64::MAX, Vec::new())));
+/// 分诊表真源（原始行 + 展开结果同一把锁）：由 routes.json 装载时 install，人手改磁盘重启生效。
+static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| {
+    let rows = default_rows();
+    let expanded = expand(&rows);
+    Mutex::new(Table { rows, expanded })
+});
 
-/// 装载分诊表（routes.json 解析后调用），代际自增让展开缓存失效。
+/// 装载分诊表（routes.json 解析后调用）。
 pub(crate) fn install_rows(rows: Vec<IntentRow>) {
-    *ROWS.lock().unwrap_or_else(|p| p.into_inner()) = rows;
-    GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let expanded = expand(&rows);
+    *TABLE.lock().unwrap_or_else(|p| p.into_inner()) = Table { rows, expanded };
 }
 
 /// 当前分诊表原始行快照（供 routes.json 写回；人手可编辑）。
 pub(crate) fn rows_snapshot() -> Vec<IntentRow> {
-    ROWS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    TABLE.lock().unwrap_or_else(|p| p.into_inner()).rows.clone()
 }
 
 /// 代码默认分诊表：routes.json 缺 intentTable 段或全坏时兜底。
@@ -147,20 +151,6 @@ pub(crate) fn default_rows() -> Vec<IntentRow> {
     ]
 }
 
-fn expanded() -> std::sync::MutexGuard<'static, (u64, Vec<(Intent, Vec<String>)>)> {
-    let gen = GEN.load(std::sync::atomic::Ordering::Relaxed);
-    let mut g = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-    if g.0 != gen {
-        g.0 = gen;
-        let rows = rows_snapshot()
-            .into_iter()
-            .map(|r| (r.intent, r.patterns))
-            .collect();
-        g.1 = expand(rows);
-    }
-    g
-}
-
 /// 通配匹配：`*` 匹配任意串，其余字节按序相等。
 fn glob_match(pat: &str, text: &str) -> bool {
     let p = pat.as_bytes();
@@ -200,8 +190,8 @@ pub(crate) fn intent_of(host: &str, path: &str) -> Option<Intent> {
         clean.push('/');
     }
     let url = format!("{h}{clean}");
-    let cache = expanded();
-    for (intent, pats) in cache.1.iter() {
+    let table = TABLE.lock().unwrap_or_else(|p| p.into_inner());
+    for (intent, pats) in table.expanded.iter() {
         for pat in pats {
             let hit = if pat.contains('/') {
                 glob_match(pat, &url)

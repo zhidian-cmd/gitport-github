@@ -465,10 +465,6 @@ async fn dial_h2_race(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
 
 /// 建连统一入口：表内候选试完全败才报错，调用方走兜底。
 pub async fn dial_upstream(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
-    dial_upstream_ex(host, log).await
-}
-
-async fn dial_upstream_ex(host: &str, log: &LogFn) -> Result<H2Upstream, String> {
     let targets =
         route::dial_targets(host).ok_or_else(|| format!("域名不在路由表({host})"))?;
     if targets.is_empty() {
@@ -478,92 +474,6 @@ async fn dial_upstream_ex(host: &str, log: &LogFn) -> Result<H2Upstream, String>
         return race_build(host, log).await;
     }
     dial_h2_race(host, log).await
-}
-
-/// 表外镜像站建通道：真 SNI + 证书不校验 + 固定 h2，先拨 memo 候选，全灭 DoH 现取重拨一轮。
-/// 返回 (入池通道, 实际参拨候选, 拨败 IP)，记忆簿记归池子。
-pub(crate) async fn dial_by_name(
-    host: &str,
-    ips: &[String],
-    log: &LogFn,
-) -> Result<(H2Upstream, Vec<String>, Vec<String>), String> {
-    dial_by_name_ex(host, ips, log).await
-}
-
-async fn dial_by_name_ex(
-    host: &str,
-    ips: &[String],
-    log: &LogFn,
-) -> Result<(H2Upstream, Vec<String>, Vec<String>), String> {
-    if !ips.is_empty() {
-        match dial_name_race(host, ips, log).await {
-            Ok((up, failed)) => return Ok((up, ips.to_vec(), failed)),
-            Err((failed, e)) => {
-                (log)(&format!("[建连] {host} 候选 {failed:?} 全灭: {e}"));
-            }
-        }
-    }
-    // 全灭 → 点名要 IP（系统 DNS + 三家 DoH 四路并发现取），封顶 8 个重拨一轮。
-    let fresh: Vec<String> = resolve::ips(host)
-        .await
-        .into_iter()
-        .map(|a| a.ip().to_string())
-        .take(8)
-        .collect();
-    if fresh.is_empty() {
-        return Err(format!("{host} 系统 DNS 与 DoH 均未给出可用地址"));
-    }
-    (log)(&format!("[建连] {host} DoH 现取 {} 个候选", fresh.len()));
-    match dial_name_race(host, &fresh, log).await {
-        Ok((up, failed)) => Ok((up, fresh, failed)),
-        Err((failed, e)) => {
-            (log)(&format!("[建连] {host} 候选 {failed:?} 全灭: {e}"));
-            Err(e)
-        }
-    }
-}
-
-/// 会话域式串发拨一组候选（真 SNI）：按表序从第一个开始，通了就停、不通才下一个；
-/// 不并发、不竞速。首个建成的即交付，之前拨败的 IP 收集返回供 memo 簿记。
-async fn dial_name_race(
-    host: &str,
-    ips: &[String],
-    log: &LogFn,
-) -> Result<(H2Upstream, Vec<String>), (Vec<String>, String)> {
-    let mut failed: Vec<String> = Vec::new();
-    let mut last_err = String::new();
-    for ip in ips {
-        let tls = match hands::dial_one_sni(ip, host).await {
-            Ok(t) => t,
-            Err(e) => {
-                last_err = format!("{ip} 拨号失败({e})");
-                (log)(&format!("[建连] {host} 候选 {ip} 拨号失败: {e}"));
-                failed.push(ip.clone());
-                continue;
-            }
-        };
-        if let Err(e) = hands::require_alpn_h2(&tls, ip) {
-            last_err = e.clone();
-            (log)(&format!("[建连] {host} 候选 {ip} {e}"));
-            failed.push(ip.clone());
-            continue;
-        }
-        let up = match h2_from_dialed(host, hands::Dialed::Tls(tls), ip, log).await {
-            Ok(u) => u,
-            Err(e) => {
-                last_err = format!("{ip} h2 失败({e})");
-                (log)(&format!("[建连] {host} 候选 {ip} h2 失败: {e}"));
-                failed.push(ip.clone());
-                continue;
-            }
-        };
-        let up = {
-            (log)(&format!("[建连] {host} by-name 首胜 {ip}, 入池"));
-            ledger::store_h2(up)
-        };
-        return Ok((up, failed));
-    }
-    Err((failed, last_err))
 }
 
 #[cfg(test)]

@@ -260,12 +260,10 @@ $('dlStart').onclick = async () => {
   }
   const url = $('dlUrl').value.trim();
   const path = $('dlPath').value.trim();
-  const thr = parseInt($('dlThreads') && $('dlThreads').value, 10);
   const msg = $('dlMsg');
   if (!url || !path) { msg.textContent = '请填写 URL 和保存文件夹'; return; }
   msg.textContent = '启动中…';
   const body = {url, path};
-  if (thr > 0) body.threads = thr; // 留空 = 自动，不覆盖已存值
   let r;
   try { r = await postJSON('/api/download', body); } catch (e) { msg.textContent = '请求失败: ' + e; return; }
   if (!r.ok) { msg.textContent = '失败: ' + (r.error || ''); return; }
@@ -275,17 +273,6 @@ $('dlStart').onclick = async () => {
 
 /* URL 框悬停 ×：一键清空并聚焦，方便贴下一条。 */
 $('dlUrlClear').onclick = () => { $('dlUrl').value = ''; $('dlUrl').focus(); };
-
-/* 线程数下拉（8/16/32，禁手输）：选中即保存；旧档缺值或不在档位上落成 16。 */
-{
-  const sel = $('dlThreads');
-  for (const v of [8, 16, 32]) sel.add(new Option(String(v), String(v)));
-  sel.onchange = async () => {
-    const threads = parseInt(sel.value, 10) || 16;
-    try { await postJSON('/api/settings/downloadThreads', {threads}); }
-    catch (e) { toast('线程数保存失败: ' + e); }
-  };
-}
 
 async function toggleMitm(on) {
   const r = await postJSON('/api/mitm', {on});
@@ -305,18 +292,8 @@ function applySettings(s) {
 }
 function applyMirrors(s) {
   MIRRORS = (s.workerMirrors || []).map(w => ({url: w.url, on: !!w.on, invalid: !!w.invalid}));
-  // 下载区回填上次的保存目录与线程数。
+  // 下载区回填上次的保存目录。
   if ($('dlPath') && s.downloadPath) $('dlPath').value = s.downloadPath;
-  if ($('dlThreads')) {
-    const allowed = ['8', '16', '32'];
-    if (allowed.includes(String(s.downloadThreads))) {
-      $('dlThreads').value = String(s.downloadThreads);
-    } else {
-      // 旧档 0(自动) 或档位外的值：落成 16 并存盘，一次性迁移。
-      $('dlThreads').value = '16';
-      postJSON('/api/settings/downloadThreads', {threads: 16});
-    }
-  }
   renderMirrors();
 }
 /* 一次 /api/settings 喂两边：开关回显 + 镜像列表 */

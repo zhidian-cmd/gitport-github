@@ -134,11 +134,6 @@ pub fn set_github_pac(on: bool) -> Result<(), String> {
     save_with_rollback(|| state().github_pac, |v| state().github_pac = v, on)
 }
 
-/// 下载器通道数上限（0=按文件大小自动，UI 档位封顶 32）；settings.json 手改生效。
-pub fn download_threads() -> u32 {
-    state().download_threads
-}
-
 pub fn download_path() -> String {
     state().download_path.clone()
 }
@@ -193,15 +188,6 @@ pub fn set_download_done_hide_window(on: bool) -> Result<(), String> {
         || state().download_done_hide_window,
         |v| state().download_done_hide_window = v,
         on,
-    )
-}
-
-/// 线程数写入（0=自动）。
-pub fn set_download_threads(n: u32) -> Result<(), String> {
-    save_with_rollback(
-        || state().download_threads,
-        |v| state().download_threads = v,
-        n,
     )
 }
 
@@ -658,8 +644,6 @@ struct SettingsFile {
     win_rect: [i32; 4],
     #[serde(rename = "githubPAC", deserialize_with = "lenient")]
     github_pac: bool,
-    #[serde(deserialize_with = "lenient")]
-    download_threads: u32,
     /// 上次使用的下载保存目录。
     #[serde(deserialize_with = "lenient")]
     download_path: String,

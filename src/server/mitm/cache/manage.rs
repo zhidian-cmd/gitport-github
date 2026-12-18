@@ -5,11 +5,6 @@
 use super::store;
 use crate::util::LogFn;
 
-/// 存函数通知超限 → 管按索引时间戳删最旧，删文件同时删索引记录，删到留 1/8 余量。
-pub(in crate::server::mitm) fn evict_over(host: &str, path: &str, cap: u64) {
-    store::evict_if_over(host, path, cap);
-}
-
 /// 清扫周期 10 分钟：距上次超这个数才真跑一轮。
 const SWEEP_INTERVAL_MS: u64 = 600_000;
 

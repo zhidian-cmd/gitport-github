@@ -497,11 +497,6 @@ async fn stream_to_file(
     Ok(written)
 }
 
-enum SpanErr {
-    /// 断流/写盘/超时：本片失败退出（不重拨、不退还）。
-    Net(String),
-}
-
 /// 在来源的常驻通道上跑一片：已有连接直接复用；发送失败按片失败上报（来源下架），不隐式重拨；
 /// 只有通道无连接或跟跳换 host 时才拨号，拨好的连接与跟跳新址写回通道供下一片复用。
 /// 逐帧顺序写盘，meter 时间轴全程记录，片完回写 T2/速度档案。
@@ -514,9 +509,9 @@ async fn download_span(
     idx: usize,
     chan_id: u64,
     log: &LogFn,
-) -> Result<f64, SpanErr> {
+) -> Result<f64, String> {
     let (mut file, have) =
-        cache::open_part_append(start).map_err(|e| SpanErr::Net(format!("开分片失败: {e}")))?;
+        cache::open_part_append(start).map_err(|e| format!("开分片失败: {e}"))?;
     let mut written = have;
     if start + written >= end {
         return Ok(0.0);
@@ -526,31 +521,31 @@ async fn download_span(
     let (resp, meter) = 'ok: {
         let m;
         for _ in 0..MAX_HOPS {
-            let cur = meter::open(&meter_label); // 每条腿开表；跳转腿零采样即弃
+            let cur = meter::open(); // 每条腿开表；跳转腿零采样即弃
             if conn.is_none() {
                 let host = host_of(&cur_url);
                 let (dialed, _) = dial_h1(&host, log)
                     .await
-                    .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?;
+                    .map_err(|e| format!("建连失败: {e}"))?;
                 *conn = Some(
                     upstream::h1_connect(dialed)
                         .await
-                        .map_err(|e| SpanErr::Net(format!("h1 握手失败: {e}")))?,
+                        .map_err(|e| format!("h1 握手失败: {e}"))?,
                 );
             }
             let req = range_req(&cur_url, start + written, end)
-                .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
+                .map_err(|e| format!("请求构造失败: {e}"))?;
             let s = conn.as_mut().expect("上面已确保连接存在");
             let r = upstream::h1_send_on(s, req, HEAD_BUDGET)
                 .await
-                .map_err(|e| SpanErr::Net(format!("取响应头失败: {e}")))?;
+                .map_err(|e| format!("取响应头失败: {e}"))?;
             if r.status().is_redirection() {
                 let loc = r
                     .headers()
                     .get(http::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string)
-                    .ok_or_else(|| SpanErr::Net("跳转无 Location".to_string()))?;
+                    .ok_or_else(|| "跳转无 Location".to_string())?;
                 let new_url = resolve_location(&cur_url, &loc);
                 (log)(&format!(
                     "[片路] 跳转 {} → {}",
@@ -560,19 +555,15 @@ async fn download_span(
                 cur_url = new_url;
                 *url = cur_url.clone(); // 新址写回通道，下一片不再重复跟跳
                 *conn = None; // 跳转响应体未读、连接不可复用：下一轮按新址新拨并保存
-                meter::discard(&cur);
                 continue;
             }
             m = Some(cur);
             break 'ok (r, m.expect("206 腿必已开表"));
         }
-        return Err(SpanErr::Net("跟跳次数超限".to_string()));
+        return Err("跟跳次数超限".to_string());
     };
     if resp.status() != http::StatusCode::PARTIAL_CONTENT {
-        return Err(SpanErr::Net(format!(
-            "期望 206 实得 {}",
-            resp.status()
-        )));
+        return Err(format!("期望 206 实得 {}", resp.status()));
     }
     let mut body = resp.into_body();
     loop {
@@ -582,10 +573,10 @@ async fn download_span(
             (t.cancel, chan_alive(&t, idx, chan_id))
         };
         if cancelled {
-            return Err(SpanErr::Net("取消".to_string()));
+            return Err("取消".to_string());
         }
         if !alive {
-            return Err(SpanErr::Net("通道已下架".to_string()));
+            return Err("通道已下架".to_string());
         }
         if written >= end - start {
             break;
@@ -611,10 +602,10 @@ async fn download_span(
                 {
                     let mut t = table.lock().unwrap();
                     if !chan_alive(&t, idx, chan_id) {
-                        return Err(SpanErr::Net("通道已下架".to_string()));
+                        return Err("通道已下架".to_string());
                     }
                     file.write_all(&d[..n])
-                        .map_err(|e| SpanErr::Net(format!("写盘失败: {e}")))?;
+                        .map_err(|e| format!("写盘失败: {e}"))?;
                     t.sources[idx].done += n as u64;
                     if let Some(c) = chan_mut(&mut t, idx, chan_id) {
                         c.in_flight = end.saturating_sub(start + written + n as u64); // 在途字节：事件写
@@ -624,23 +615,22 @@ async fn download_span(
                 written += n as u64;
                 TOTAL_DONE.fetch_add(n as u64, Ordering::Relaxed);
             }
-            Ok(Some(Err(e))) => return Err(SpanErr::Net(format!("流错误: {e}"))),
+            Ok(Some(Err(e))) => return Err(format!("流错误: {e}")),
             Ok(None) => {
                 if written >= end - start {
                     break;
                 }
-                return Err(SpanErr::Net("流提前结束".to_string()));
+                return Err("流提前结束".to_string());
             }
             Err(_) => {
                 // 火警：静默超预算 = 异常定案。meter 烙警报+封板；片回队统一在调用方（单点，防二次回队抢别人的片）。
                 let reason = format!("静默超预算 {}ms", budget.as_millis());
-                meter.fire_alarm(&reason);
                 meter.seal();
                 (log)(&format!(
                     "[警报] 通道#{chan_id} 测速轴#{} {meter_label} {reason}",
                     meter.id
                 ));
-                return Err(SpanErr::Net(reason));
+                return Err(reason);
             }
         }
         if written >= end - start {
@@ -1204,7 +1194,7 @@ async fn channel_task(
                 ));
                 t.bell.notify_waiters();
             }
-            Err(SpanErr::Net(e)) => return (chan_id, ChanExit::DownloadFailed(e)),
+            Err(e) => return (chan_id, ChanExit::DownloadFailed(e)),
         }
     }
 }

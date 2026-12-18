@@ -8,15 +8,14 @@ fn normalize_dir_collapses_separators() {
     assert_eq!(normalize_dir("  "), "");
 }
 
-/// 旧档 parse 往返不得丢 downloadThreads 与 workerMirrors。
+/// 旧档 parse 往返不得丢 workerMirrors 与其余字段。
 #[test]
-fn parse_keeps_download_threads_and_mirrors() {
+fn parse_keeps_mirrors() {
     let raw = r#"{
   "closeToTray": true,
   "mitm": true,
   "winRect": [523, 388, 1784, 1271],
   "githubPAC": true,
-  "downloadThreads": 32,
   "downloadPath": "D:\\下载\\Programs",
   "downloadPopup": true,
   "downloadDoneHideWindow": true,
@@ -30,7 +29,6 @@ fn parse_keeps_download_threads_and_mirrors() {
   ]
 }"#;
     let f = parse(raw);
-    assert_eq!(f.download_threads, 32, "线程数不得在解析中丢失");
     assert_eq!(f.worker_mirrors.len(), 2, "镜像条目不得丢失");
     assert!(f.worker_mirrors.iter().any(|m| m.url.contains("187920")));
 }
@@ -211,7 +209,6 @@ fn save_emits_full_schema_in_canonical_order() {
         mitm: false,
         win_rect: [1, 2, 3, 4],
         github_pac: false,
-        download_threads: 0,
         download_path: String::new(),
         download_popup: true,
         download_done_hide_window: false,

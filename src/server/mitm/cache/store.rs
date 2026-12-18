@@ -326,7 +326,7 @@ pub(crate) fn put(
     if is_assets_line(host, &url_path) {
         let limit = cap(asset_cap(host, &url_path));
         if total_of(&dir) > limit {
-            super::manage::evict_over(host, &url_path, limit);
+            evict_if_over(host, &url_path, limit);
         }
     }
     Ok(())

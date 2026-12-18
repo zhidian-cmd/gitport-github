@@ -1,10 +1,10 @@
-//! 点名解析：ips() 要 IP（系统 DNS+三家 DoH 并发、去重滤内网、端口恒 443），ech() 要 ECH 钥匙，system() 单独系统 DNS。
+//! 解析：ech() 要 ECH 钥匙（系统 DNS 与 DoH 共用底层查询），system() 单独系统 DNS。
 
 use crate::config::{TCP_CONNECT_TIMEOUT_MS, TLS_HANDSHAKE_TIMEOUT_MS};
 use boring::base64::decode_block;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
@@ -14,30 +14,6 @@ use tokio::net::TcpStream;
 use super::hands::{client_ssl, tls_handshake};
 
 // ---- 入口 ----
-
-/// 点名要 IP：系统 DNS + 三家 DoH 四路并发，去重合并为 SocketAddr 列表，端口恒 443。
-pub(crate) async fn ips(host: &str) -> Vec<SocketAddr> {
-    // 源清单固定 4 路（系统 DNS + DOH_PROVIDERS），join! 直排免装箱。
-    let doh = |i: usize| async move {
-        doh_json(DOH_PROVIDERS[i].0, DOH_PROVIDERS[i].1, DOH_PROVIDERS[i].2, host).await
-    };
-    let (sys, d0, d1, d2) = tokio::join!(
-        async {
-            system(host, 443)
-                .await
-                .map_err(|e| format!("系统 DNS: {e}"))
-                .map(|list| list.into_iter().map(|a| a.ip()).collect())
-        },
-        doh(0),
-        doh(1),
-        doh(2),
-    );
-    let merged = merge_addrs([sys, d0, d1, d2].into_iter().filter_map(|r| r.ok()).collect());
-    merged
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, 443))
-        .collect()
-}
 
 /// 点名要 ECH 公钥：缓存命中直接还；未命中 DoH 实拉（阿里失败退 DNSPod）。
 pub(crate) async fn ech(name: &str) -> std::io::Result<Vec<u8>> {
@@ -132,13 +108,6 @@ pub(crate) fn bogon_addr(ip: std::net::IpAddr) -> bool {
 
 // ---- DoH（JSON API，serde_json 直解）----
 
-/// (直连 IP, SNI/Host, 查询路径)——直连 IP 免 DNS；SNI 用各家真域名。
-const DOH_PROVIDERS: &[(&str, &str, &str)] = &[
-    ("223.5.5.5", "dns.alidns.com", "/resolve"),
-    ("119.29.29.29", "dot.dnspod.cn", "/dns-query"),
-    ("1.1.1.1", "cloudflare-dns.com", "/resolve"),
-];
-
 /// DoH 查询/收体预算。
 const DOH_BUDGET: Duration = Duration::from_millis(2500);
 
@@ -204,18 +173,7 @@ async fn doh_json_query(
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// DoH JSON 单源查询：A 记录（type 1）→ IPv4 列表。
-async fn doh_json(
-    ip: &str,
-    sni: &str,
-    path: &str,
-    name: &str,
-) -> Result<Vec<IpAddr>, String> {
-    let body = doh_json_query(ip, sni, path, name, 1).await?;
-    parse_doh_json(&body)
-}
-
-/// DoH JSON 应答公共骨架：Status 非 0 报错，Answer[] 挑 rr 类型；ips() 侧错误静默丢弃。
+/// DoH JSON 应答公共骨架：Status 非 0 报错，Answer[] 挑 rr 类型。
 fn doh_answer_datas(body: &str, rr: u16) -> Result<Vec<String>, String> {
     let v: Value =
         serde_json::from_str(body).map_err(|e| format!("JSON 不完整({e})"))?;
@@ -231,24 +189,6 @@ fn doh_answer_datas(body: &str, rr: u16) -> Result<Vec<String>, String> {
         .filter(|a| a.get("type").and_then(|t| t.as_i64()) == Some(i64::from(rr)))
         .filter_map(|a| a.get("data").and_then(|d| d.as_str()).map(str::to_string))
         .collect())
-}
-
-/// 解析 DoH JSON 应答：A 记录（type 1）→ IPv4 列表。
-fn parse_doh_json(body: &str) -> Result<Vec<IpAddr>, String> {
-    Ok(doh_answer_datas(body, 1)?
-        .iter()
-        .filter_map(|s| s.parse::<IpAddr>().ok())
-        .collect())
-}
-
-/// 多源合并：bogon 过滤 + 按 IP 去重（顺序=来源先后）。
-fn merge_addrs(sources: Vec<Vec<IpAddr>>) -> Vec<IpAddr> {
-    let mut out: Vec<IpAddr> = Vec::new();
-    sources
-        .into_iter()
-        .flatten()
-        .for_each(|ip| if !bogon_addr(ip) && !out.contains(&ip) { out.push(ip) });
-    out
 }
 
 // ---- ECH 钥匙：问钥匙铺域名的 HTTPS(type65) 记录解析出 ech 公钥，按名缓存半小时 ----
