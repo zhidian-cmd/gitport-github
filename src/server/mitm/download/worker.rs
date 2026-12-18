@@ -439,7 +439,7 @@ async fn probe_size(
                 }
                 let head_len = head.len().min(total as usize);
                 {
-                    let (mut f, _) = cache::open_part_append(0)
+                    let (f, _) = cache::open_part_append(0)
                         .map_err(|e| format!("首包落盘失败: {e}"))?;
                     f.write_all(&head[..head_len])
                         .map_err(|e| format!("首包写盘失败: {e}"))?;
@@ -568,7 +568,7 @@ async fn download_span(
     chan_id: u64,
     log: &LogFn,
 ) -> Result<(), String> {
-    let (mut file, have) =
+    let (file, have) =
         cache::open_part_append(start).map_err(|e| format!("开分片失败: {e}"))?;
     let mut written = have;
     if start + written >= end {
@@ -663,20 +663,27 @@ async fn download_span(
                 if d.is_empty() {
                     continue;
                 }
-                // 持 robot 锁校验通道仍在再写盘；终点用本帧开头重读的 end_now 钳制，不越被切后的界。
+                // 持 robot 锁重读当前终点再写盘：切尾消息可能在 await frame() 期间生效，
+                // 用循环开头读的 end_now 会越过被切后的界、把字节写进已回队的区间。
                 let n = {
                     let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
                     if !chan_alive(&s, chan_id) {
                         return Err("通道已下架".to_string());
                     }
-                    let n = (d.len() as u64).min(end_now.saturating_sub(start + written)) as usize;
+                    let cur_end = s
+                        .chans
+                        .iter()
+                        .find(|c| c.id == chan_id)
+                        .and_then(|c| c.spans.iter().find(|(a, _)| *a == start).map(|(_, e)| *e))
+                        .unwrap_or(end_now);
+                    let n = (d.len() as u64).min(cur_end.saturating_sub(start + written)) as usize;
                     if n == 0 {
                         continue; // 切尾后已写满新终点：丢弃这帧多余字节
                     }
                     file.write_all(&d[..n]).map_err(|e| format!("写盘失败: {e}"))?;
                     s.done += n as u64;
                     if let Some(c) = chan_mut(&mut s, chan_id) {
-                        c.in_flight = end_now.saturating_sub(start + written + n as u64);
+                        c.in_flight = cur_end.saturating_sub(start + written + n as u64);
                     }
                     n
                 };

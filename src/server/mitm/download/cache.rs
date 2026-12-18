@@ -1,65 +1,58 @@
-//! 分片缓存：.cache/tmp 每片 {起点}.part 追加写，断点=文件长度；续传只在单次任务内成立（reset 清空 tmp）。
+//! 分片缓冲：进程内按片起点索引的内存块，断点=该块已下字节数；完成时一次性拼接写盘。
+//! 不再落 .part 临时文件——分片全程内存，只有最终目标文件写一次盘。
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
-/// 缓存目录：exe 同目录 `.cache/tmp`（跟 exe 走，不写死 dist）。
+/// 全局分片表：key=片起点，value=已下字节。进程级一份，reset 清空。
+static PARTS: OnceLock<Mutex<BTreeMap<u64, Vec<u8>>>> = OnceLock::new();
+
+fn parts() -> &'static Mutex<BTreeMap<u64, Vec<u8>>> {
+    PARTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// 缓存目录：仅流式临时文件与日志用；分片已不落盘。
 pub fn cache_dir() -> PathBuf {
     crate::settings::exe_dir().join(".cache").join("tmp")
 }
 
-/// 新任务开始前清空旧残留，保证断点只认本次。
+/// 新任务开始前清空旧缓冲，保证断点只认本次。
 pub fn reset() -> Result<(), String> {
-    let d = cache_dir();
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).map_err(|e| format!("建缓存目录失败: {e}"))
+    parts().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    Ok(())
 }
 
-/// 某片缓存文件：以片起点偏移命名 `{start}.part`。
-pub fn part_path(start: u64) -> PathBuf {
-    cache_dir().join(format!("{start}.part"))
+/// 某片的内存写句柄：只记起点，写时锁全局表往对应块追加。
+pub struct MemPart {
+    start: u64,
 }
 
-/// 打开某片缓存并定位到已有长度；返回 (文件, 已下字节)，调用方从片起点+已下续传。
-pub fn open_part_append(start: u64) -> Result<(File, u64), String> {
-    let p = part_path(start);
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&p)
-        .map_err(|e| format!("打开缓存 {} 失败: {e}", p.display()))?;
-    let have = f
-        .metadata()
-        .map_err(|e| format!("读缓存长度失败: {e}"))?
-        .len();
-    f.seek(SeekFrom::Start(have))
-        .map_err(|e| format!("缓存定位失败: {e}"))?;
-    Ok((f, have))
-}
-
-/// 扫缓存目录，返回已存在的片 (起点, 长度)，按起点升序。
-pub fn existing_parts() -> Vec<(u64, u64)> {
-    let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(cache_dir()) else {
-        return out;
-    };
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(stem) = name.strip_suffix(".part") else {
-            continue;
-        };
-        let Ok(start) = stem.parse::<u64>() else { continue };
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.is_file() {
-            out.push((start, meta.len()));
-        }
+impl MemPart {
+    pub fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+        let mut m = parts().lock().unwrap_or_else(|e| e.into_inner());
+        m.entry(self.start).or_default().extend_from_slice(buf);
+        Ok(())
     }
-    out.sort_by_key(|(s, _)| *s);
-    out
+
+    pub fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 打开某片内存缓冲并报告已有长度；调用方从 start+已下续传。
+pub fn open_part_append(start: u64) -> Result<(MemPart, u64), String> {
+    let m = parts().lock().unwrap_or_else(|e| e.into_inner());
+    let have = m.get(&start).map(|v| v.len() as u64).unwrap_or(0);
+    Ok((MemPart { start }, have))
+}
+
+/// 已存在的片 (起点, 长度)，按起点升序。（仅测试用；合并直接读全局表）
+#[cfg(test)]
+pub fn existing_parts() -> Vec<(u64, u64)> {
+    let m = parts().lock().unwrap_or_else(|e| e.into_inner());
+    m.iter().map(|(s, v)| (*s, v.len() as u64)).collect()
 }
 
 /// 起点推进校验：start 必须恰等于期望游标（缺口/重叠即 Err）。cache 与 shard_fetch 拼装共用。
@@ -74,36 +67,33 @@ pub(crate) fn check_sequential(start: u64, expect: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// 连续性检查（合并自检用）：分片必须从 0 起首尾相接；返回拼接总长。
-fn contiguous_len(parts: &[(u64, u64)]) -> Result<u64, String> {
-    let mut expect = 0u64;
-    for (start, len) in parts {
-        check_sequential(*start, expect)?;
-        expect += len;
-    }
-    Ok(expect)
-}
-
-/// 按起点排序拼进目标文件。动文件前先自检首尾相接+总长吻合，不符即报错，不写半个坏文件。
+/// 按起点排序拼进目标文件。动文件前先校验首尾相接+总长吻合，不符即报错，不写半个坏文件。
+/// 内存块按起点顺序一次性写盘——只有这一次磁盘写。
 pub fn merge(target: &Path, total: u64) -> Result<u64, String> {
-    let parts = existing_parts();
-    if parts.is_empty() {
+    let m = parts().lock().unwrap_or_else(|e| e.into_inner());
+    if m.is_empty() {
         return Err("没有可合并的分片".to_string());
     }
-    let got = contiguous_len(&parts).map_err(|e| format!("分片自检失败: {e}"))?;
-    if got != total {
+    let mut expect = 0u64;
+    for (start, v) in m.iter() {
+        check_sequential(*start, expect)?;
+        expect += v.len() as u64;
+    }
+    if expect != total {
         return Err(format!(
-            "分片自检失败: 拼接总长 {got}B != 文件总长 {total}B (差 {}B)",
-            total.abs_diff(got)
+            "分片自检失败: 拼接总长 {expect}B != 文件总长 {total}B (差 {}B)",
+            total.abs_diff(expect)
         ));
     }
-    let mut out = File::create(target).map_err(|e| format!("创建目标文件失败: {e}"))?;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("建目标目录失败: {e}"))?;
+    }
+    let mut out = std::fs::File::create(target).map_err(|e| format!("创建目标文件失败: {e}"))?;
     let mut written = 0u64;
-    for (start, _len) in parts {
-        let p = part_path(start);
-        let mut f = File::open(&p).map_err(|e| format!("打开分片 {} 失败: {e}", p.display()))?;
-        written += io::copy(&mut f, &mut out)
-            .map_err(|e| format!("合并 {} 失败: {e}", p.display()))?;
+    for v in m.values() {
+        out.write_all(v)
+            .map_err(|e| format!("合并写盘失败: {e}"))?;
+        written += v.len() as u64;
     }
     out.flush().map_err(|e| format!("刷盘失败: {e}"))?;
     Ok(written)

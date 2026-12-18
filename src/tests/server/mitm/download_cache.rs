@@ -1,4 +1,4 @@
-//! 下载缓存纯逻辑单测，不碰真实网络；缓存目录进程级全局（exe 同目录），并行互踩故全部串行。
+//! 下载缓存纯逻辑单测，不碰真实网络；分片缓冲进程级全局，并行互踩故全部串行。
 
 use super::*;
 
@@ -9,22 +9,22 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[test]
-fn part_path_uses_start_offset() {
+fn open_part_append_reports_existing_len() {
     let _g = lock();
-    let p = part_path(16 * 1024);
-    assert!(
-        p.to_string_lossy().ends_with("16384.part"),
-        "片文件名以起点偏移命名: {}",
-        p.display()
-    );
+    reset().expect("清缓冲");
+    let (p, have0) = open_part_append(100).expect("打开");
+    assert_eq!(have0, 0);
+    p.write_all(b"12345").unwrap();
+    let (_p, have) = open_part_append(100).expect("再开");
+    assert_eq!(have, 5, "已下字节 = 内存缓冲已有长度");
 }
 
 #[test]
 fn merge_concats_parts_in_start_order() {
     let _g = lock();
-    reset().expect("建缓存目录");
-    std::fs::write(part_path(0), b"AAAA").unwrap();
-    std::fs::write(part_path(4), b"BB").unwrap();
+    reset().expect("清缓冲");
+    open_part_append(0).unwrap().0.write_all(b"AAAA").unwrap();
+    open_part_append(4).unwrap().0.write_all(b"BB").unwrap();
     let target = cache_dir().join("merged.bin");
     let n = merge(&target, 6).expect("合并");
     assert_eq!(n, 6);
@@ -33,22 +33,32 @@ fn merge_concats_parts_in_start_order() {
 }
 
 #[test]
-fn open_part_append_reports_existing_len() {
+fn merge_rejects_gap() {
     let _g = lock();
-    reset().expect("建缓存目录");
-    std::fs::write(part_path(100), b"12345").unwrap();
-    let (_f, have) = open_part_append(100).expect("打开");
-    assert_eq!(have, 5, "已下字节 = 文件现有长度");
+    reset().expect("清缓冲");
+    open_part_append(0).unwrap().0.write_all(b"AA").unwrap();
+    open_part_append(4).unwrap().0.write_all(b"B").unwrap();
+    let target = cache_dir().join("gap.bin");
+    assert!(merge(&target, 3).is_err(), "起点有缺口必须报错");
     let _ = std::fs::remove_dir_all(cache_dir());
+}
+
+#[test]
+fn reset_clears_all_parts() {
+    let _g = lock();
+    reset().expect("清缓冲");
+    open_part_append(0).unwrap().0.write_all(b"AAAA").unwrap();
+    reset().unwrap();
+    let (_p, have) = open_part_append(0).unwrap();
+    assert_eq!(have, 0, "reset 后缓冲清空");
 }
 
 #[test]
 fn existing_parts_sorted_and_len() {
     let _g = lock();
-    reset().expect("建缓存目录");
-    std::fs::write(part_path(10), b"aa").unwrap();
-    std::fs::write(part_path(2), b"bbb").unwrap();
+    reset().expect("清缓冲");
+    open_part_append(10).unwrap().0.write_all(b"aa").unwrap();
+    open_part_append(2).unwrap().0.write_all(b"bbb").unwrap();
     let parts = existing_parts();
     assert_eq!(parts, vec![(2, 3), (10, 2)], "按起点升序、带长度");
-    let _ = std::fs::remove_dir_all(cache_dir());
 }
