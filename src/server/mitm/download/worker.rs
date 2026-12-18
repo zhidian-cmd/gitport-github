@@ -350,22 +350,12 @@ async fn download_span(
                 return Err(SpanErr::Net("流提前结束".to_string()));
             }
             Err(_) => {
-                // 火警：静默超预算 = 异常定案。烙警报、封板、片回队、敲钟、自毁。
+                // 火警：静默超预算 = 异常定案。meter 烙警报+封板；片回队统一在调用方（单点，防二次回队抢别人的片）。
                 let reason = format!("静默超预算 {}ms", budget.as_millis());
                 meter.fire_alarm(&reason);
                 meter.seal();
-                {
-                    let mut t = table.lock().unwrap();
-                    if let Some(s) = t.spans.iter_mut().find(|s| s.start == start) {
-                        s.state = SpanState::Free; // 未完成片回队，交给最快通道
-                    }
-                }
-                table.lock().unwrap().bell.notify_waiters(); // 钟声：挂起的领片线程醒来抢回队片
-                (log)(&format!(
-                    "[警报] 通道#{} {meter_label} {reason}, 片 [{start}, {end}) 回队, 来源下架",
-                    meter.id
-                ));
-                return Err(SpanErr::Net("静默超预算, 片已回队".to_string()));
+                (log)(&format!("[警报] 通道#{} {meter_label} {reason}", meter.id));
+                return Err(SpanErr::Net(reason));
             }
         }
         if written >= end - start {
@@ -533,26 +523,18 @@ async fn source_worker(
                 // 完成不退场：回队领下一片（快通道闲着就是浪费）。
             }
             Err(SpanErr::Net(e)) => {
-                // 片未完成即回队（用户语义：异常来源下架，活片交给其他通道）。
-                // 守卫：仍 Busy 才回队——Free 说明警报路径已回队（可能已被领走），不动，防两个写者。
-                let requeued = {
+                // 片未完成即回队（异常来源下架，活片交给其他通道）。片在手里必是 Busy，
+                // 回队单点在此——警报路径只烙印不回队，杜绝"二次回队把别人刚领的片又抢走"。
+                {
                     let mut t = table.lock().unwrap();
-                    match t.spans.iter_mut().find(|s| s.start == start) {
-                        Some(s) if s.state == SpanState::Busy => {
-                            s.state = SpanState::Free;
-                            true
-                        }
-                        _ => false,
+                    if let Some(s) = t.spans.iter_mut().find(|s| s.start == start) {
+                        s.state = SpanState::Free;
                     }
-                };
-                if requeued {
-                    table.lock().unwrap().bell.notify_waiters();
-                    (log)(&format!(
-                        "[来源] {label} 片中断: {e}, 来源下架, 片 [{start}, {end}) 回队"
-                    ));
-                } else {
-                    (log)(&format!("[来源] {label} 片中断: {e}, 出局"));
+                    t.bell.notify_waiters();
                 }
+                (log)(&format!(
+                    "[来源] {label} 片中断: {e}, 来源下架, 片 [{start}, {end}) 回队"
+                ));
                 return; // 自毁
             }
         }
