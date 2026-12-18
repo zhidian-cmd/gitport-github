@@ -111,6 +111,14 @@ struct TaskTable {
     bell: Arc<tokio::sync::Notify>,
     /// 起步任务表全领完 = true：表使命结束，后续片归派发器（结构上不可回到表时代）。
     dispatch_era: bool,
+    /// 流式模式：探路发现 200 不支持 Range，单源写到底；其他来源线程据此自毁。
+    streaming: bool,
+    /// 流式线程是否已收工（成功或失败）。
+    stream_done: bool,
+    /// 流式失败原因。
+    stream_error: Option<String>,
+    /// 流式成功落盘字节。
+    stream_written: u64,
 }
 
 impl TaskTable {
@@ -127,6 +135,10 @@ impl TaskTable {
             cancel: false,
             bell: Arc::new(tokio::sync::Notify::new()),
             dispatch_era: false,
+            streaming: false,
+            stream_done: false,
+            stream_error: None,
+            stream_written: 0,
         }
     }
     fn all_done(&self) -> bool {
@@ -176,22 +188,26 @@ impl SourceKind {
     }
 }
 
-/// 收集来源：镜像读 settings.json（on && !invalid），直连从原 URL 拨。
+/// 收集来源：镜像读 settings.json（on && !invalid），直连从原 URL 拨；带 token 的链接只走直连。
 fn collect_sources(url: &str) -> Vec<(String, SourceKind)> {
-    let mut out: Vec<(String, SourceKind)> = crate::settings::worker_mirrors()
-        .into_iter()
-        .filter(|w| w.on && !w.invalid)
-        .map(|w| {
-            (
-                host_of(&w.url),
-                SourceKind::Mirror {
-                    prefix: w.url.clone(),
-                    template: w.template.clone(),
-                    orig_url: url.to_string(),
-                },
-            )
-        })
-        .collect();
+    let mut out: Vec<(String, SourceKind)> = if probe::has_token(url) {
+        Vec::new()
+    } else {
+        crate::settings::worker_mirrors()
+            .into_iter()
+            .filter(|w| w.on && !w.invalid)
+            .map(|w| {
+                (
+                    host_of(&w.url),
+                    SourceKind::Mirror {
+                        prefix: w.url.clone(),
+                        template: w.template.clone(),
+                        orig_url: url.to_string(),
+                    },
+                )
+            })
+            .collect()
+    };
     out.push(("直连".to_string(), SourceKind::Direct { url: url.to_string() }));
     out
 }
@@ -232,12 +248,27 @@ fn span_end(table: &Arc<Mutex<TaskTable>>, start: u64) -> u64 {
         .unwrap_or(start)
 }
 
-/// 探大小：复用待机连接发 256KB Range（复用失败降级新拨），遇真 3xx 才重拨重跑，拿到 total + 文件名即掐流（首包落盘）。
+/// 探路结果：206 分段（total 必知）/ 200 流式（total=0 表示总长未知，保留响应体接着写）。
+enum ProbeOutcome {
+    Segmented {
+        total: u64,
+        name: Option<String>,
+    },
+    Stream {
+        body: upstream::BoxBody,
+        head: bytes::Bytes,
+        total: u64,
+        name: Option<String>,
+    },
+}
+
+/// 探大小：复用待机连接发 256KB Range（复用失败降级新拨），遇真 3xx 才重拨重跑。
+/// 206 记总长+文件名并把首帧落进 part(0)；200 表示不支持 Range，保留响应体与首帧走流式。
 async fn probe_size(
     conn: &mut Option<upstream::H1Sender>,
     url: &mut String,
     log: &LogFn,
-) -> Result<(u64, Option<String>), String> {
+) -> Result<ProbeOutcome, String> {
     for _ in 0..MAX_HOPS {
         // 首跳复用待机连接；跳转换 host 必弃旧连接。
         let resp = match conn.as_mut() {
@@ -285,32 +316,134 @@ async fn probe_size(
             *url = new_url;
             continue;
         }
-        if !resp.status().is_success() {
-            return Err(format!("非成功状态 {}", resp.status()));
+        if !probe::usable(&resp) {
+            return Err(format!("非文件响应 {}", resp.status()));
         }
-        let total = first_win::total_of(&resp);
-        if total == 0 {
-            return Err("总长为 0（缺 Content-Range/Content-Length）".to_string());
-        }
+        let kind = probe::classify_status(resp.status())?;
+        let total = probe::total_of(&resp);
         let name = disposition_name(resp.headers());
-        // 确认这条流真能吐首帧；首帧写入 part(0)（span0 从已有长度续传），数据不浪费。
-        let (frame, _) =
-            first_win::first_data_frame(resp.into_body(), Instant::now() + PROBE_FRAME_BUDGET)
-                .await;
+        // 确认这条流真能吐首帧；分段首帧写 part(0) 不浪费，流式保留 body 继续写。
+        let (frame, body) =
+            probe::first_data_frame(resp.into_body(), Instant::now() + PROBE_FRAME_BUDGET).await;
         let head = match frame {
-            first_win::FirstFrame::Got(b) => b,
-            _ => return Err("探测首帧未到".to_string()),
+            probe::FirstFrame::Got(b) => b,
+            probe::FirstFrame::FrameErr(e) => return Err(format!("探测首帧失败: {e}")),
+            probe::FirstFrame::Ended => return Err("探测首帧前流已结束".to_string()),
+            probe::FirstFrame::Timeout => return Err("探测首帧超时".to_string()),
         };
-        {
-            let (mut f, _) = cache::open_part_append(0)
-                .map_err(|e| format!("首包落盘失败: {e}"))?;
-            f.write_all(&head)
-                .map_err(|e| format!("首包写盘失败: {e}"))?;
-            (log)(&format!("[探路] 首包 {}B 已落盘", head.len()));
+        match kind {
+            probe::ProbeKind::Segmented => {
+                if total == 0 {
+                    return Err("总长为 0（缺 Content-Range/Content-Length）".to_string());
+                }
+                {
+                    let (mut f, _) = cache::open_part_append(0)
+                        .map_err(|e| format!("首包落盘失败: {e}"))?;
+                    f.write_all(&head)
+                        .map_err(|e| format!("首包写盘失败: {e}"))?;
+                    (log)(&format!("[探路] 首包 {}B 已落盘", head.len()));
+                }
+                return Ok(ProbeOutcome::Segmented { total, name });
+            }
+            probe::ProbeKind::Stream => {
+                return Ok(ProbeOutcome::Stream { body, head, total, name });
+            }
         }
-        return Ok((total, name));
     }
     Err("跟跳次数超限".to_string())
+}
+
+/// 流式临时文件守卫：异常/取消/任务被 abort 时删除半成品，成功后解除武装。
+/// 注意声明顺序要早于 File，确保 Windows 上先关文件再删。
+struct TempCleanup {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 200 单流写盘：首帧已到手，余下响应体逐帧写临时文件，写完改名；总长已知时校验长度。
+/// 取消只看任务表状态（全局取消标志由主循环消费）；读帧按 FRAME_BUDGET 兜底不无限等。
+async fn stream_to_file(
+    mut body: upstream::BoxBody,
+    head: bytes::Bytes,
+    total: u64,
+    name: Option<&str>,
+    orig_url: &str,
+    dir: &str,
+    table: &Arc<Mutex<TaskTable>>,
+    idx: usize,
+    log: &LogFn,
+) -> Result<u64, String> {
+    let full = target_path_named_or_url(dir, orig_url, name)?;
+    let fname = full
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let tmp = full.with_file_name(format!(".{fname}.gitport-part"));
+    let mut cleanup = TempCleanup {
+        path: tmp.clone(),
+        armed: true,
+    };
+    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("建档失败: {e}"))?;
+    let mut written = head.len() as u64;
+    {
+        let mut t = table.lock().unwrap();
+        if t.cancel {
+            return Err("取消".to_string());
+        }
+        t.sources[idx].done += written;
+        if let Some(c) = t.sources[idx].chans.first_mut() {
+            c.in_flight = total.saturating_sub(written);
+        }
+    }
+    file.write_all(&head)
+        .map_err(|e| format!("写首片失败: {e}"))?;
+    TOTAL_DONE.store(written, Ordering::Relaxed);
+    loop {
+        if table.lock().unwrap().cancel {
+            return Err("取消".to_string());
+        }
+        let frame = match tokio::time::timeout(FRAME_BUDGET, body.frame()).await {
+            Ok(Some(Ok(f))) => f,
+            Ok(Some(Err(e))) => return Err(format!("流式读流失败: {e}")),
+            Ok(None) => break,
+            Err(_) => {
+                return Err(format!("流式读帧超时 {}ms", FRAME_BUDGET.as_millis()));
+            }
+        };
+        if let Ok(d) = frame.into_data() {
+            if d.is_empty() {
+                continue;
+            }
+            file.write_all(&d).map_err(|e| format!("写盘失败: {e}"))?;
+            written += d.len() as u64;
+            TOTAL_DONE.store(written, Ordering::Relaxed);
+            let mut t = table.lock().unwrap();
+            t.sources[idx].done += d.len() as u64;
+            if let Some(c) = t.sources[idx].chans.first_mut() {
+                c.in_flight = total.saturating_sub(written);
+            }
+        }
+    }
+    if total > 0 && written != total {
+        return Err(format!(
+            "流式长度不符: 实收 {written}B != 服务器总长 {total}B"
+        ));
+    }
+    file.flush().map_err(|e| format!("刷盘失败: {e}"))?;
+    drop(file);
+    std::fs::rename(&tmp, &full).map_err(|e| format!("改名失败: {e}"))?;
+    cleanup.armed = false;
+    (log)(&format!("[下载器] 完成: {} ({written}B)", full.display()));
+    Ok(written)
 }
 
 enum SpanErr {
@@ -528,11 +661,12 @@ enum PhaseA {
     Go,
 }
 
-/// 一个来源的完整生命周期：拨独占连接 → 抢探大小 → 领唯一一片下到底。
+/// 一个来源的完整生命周期：拨独占连接 → 抢探大小 → 领唯一一片下到底（或 200 时独自流式写到底）。
 async fn source_worker(
     idx: usize,
     label0: String,
     kind: SourceKind,
+    save_dir: String,
     table: Arc<Mutex<TaskTable>>,
     log: LogFn,
 ) {
@@ -547,7 +681,8 @@ async fn source_worker(
     }
     let _alive = AliveGuard(table.clone(), idx);
 
-    let mut url = kind.initial_url();
+    let original_url = kind.initial_url();
+    let mut url = original_url.clone();
     let host = host_of(&url);
     let t1 = Instant::now();
     let (conn, endpoint) = match dial_h1(&host, &log).await {
@@ -574,6 +709,9 @@ async fn source_worker(
     };
     {
         let mut t = table.lock().unwrap();
+        if t.streaming {
+            return; // 别的来源已切流式：本线程自毁
+        }
         t.sources[idx].label = label.clone();
         t.sources[idx].alive = true;
         t.sources[idx].t1_ms = t1_ms;
@@ -592,7 +730,7 @@ async fn source_worker(
     loop {
         let act = {
             let t = table.lock().unwrap();
-            if t.cancel {
+            if t.cancel || t.streaming {
                 break;
             }
             if t.total.is_some() {
@@ -610,7 +748,9 @@ async fn source_worker(
                 // 二次确认：从判断到认领之间可能被别的任务抢走。
                 let claimed = {
                     let mut t = table.lock().unwrap();
-                    if !t.probe_claimed {
+                    if t.streaming {
+                        false
+                    } else if !t.probe_claimed {
                         t.probe_claimed = true;
                         true
                     } else {
@@ -618,10 +758,13 @@ async fn source_worker(
                     }
                 };
                 if !claimed {
+                    if table.lock().unwrap().streaming {
+                        return;
+                    }
                     continue;
                 }
                 match probe_size(&mut conn, &mut url, &log).await {
-                    Ok((total, name)) => {
+                    Ok(ProbeOutcome::Segmented { total, name }) => {
                         // 只记结果与文件名；分片由主循环在"建连全结束"后按通道数切。
                         let mut t = table.lock().unwrap();
                         t.total = Some(total);
@@ -630,6 +773,55 @@ async fn source_worker(
                             "[来源] {label} 探得 total={total}B (首包已落盘)"
                         ));
                         break;
+                    }
+                    Ok(ProbeOutcome::Stream {
+                        body,
+                        head,
+                        total,
+                        name,
+                    }) => {
+                        {
+                            let mut t = table.lock().unwrap();
+                            t.streaming = true;
+                            if total > 0 {
+                                t.total = Some(total);
+                            }
+                            t.name = name.clone();
+                            for s in &t.sources {
+                                s.waker.notify_one(); // 唤其他来源线程自毁
+                            }
+                        }
+                        (log)(&format!(
+                            "[探路] {label} 不支持 Range (200), 切换流式单源下载 (总长 {})",
+                            if total > 0 {
+                                format!("{total}B")
+                            } else {
+                                "未知".to_string()
+                            }
+                        ));
+                        let outcome = stream_to_file(
+                            body,
+                            head,
+                            total,
+                            name.as_deref(),
+                            &original_url,
+                            &save_dir,
+                            &table,
+                            idx,
+                            &log,
+                        )
+                        .await;
+                        if let Err(ref e) = outcome {
+                            (log)(&format!("[来源] {label} 流式下载失败: {e}"));
+                        }
+                        let mut t = table.lock().unwrap();
+                        match outcome {
+                            Ok(n) => t.stream_written = n,
+                            Err(e) => t.stream_error = Some(e),
+                        }
+                        t.stream_done = true;
+                        t.bell.notify_waiters();
+                        return;
                     }
                     Err(e) => {
                         (log)(&format!("[来源] {label} 探大小失败: {e}, 让位重试"));
@@ -646,22 +838,28 @@ async fn source_worker(
     loop {
         let ready = {
             let t = table.lock().unwrap();
-            (t.spans_ready, t.cancel)
+            (t.spans_ready, t.cancel || t.streaming)
         };
         if ready.0 || ready.1 {
             break;
         }
         tokio::time::sleep(POLL).await;
     }
-    if table.lock().unwrap().cancel {
-        return;
+    {
+        let t = table.lock().unwrap();
+        if t.cancel || t.streaming {
+            return; // 取消或已切流式：本线程自毁
+        }
     }
 
     // 领片/受派循环：起步任务表时代自领均分片；表全领完（派发器时代）后等主流程 ECT 指派。
     // 通道常驻：片完待机不销毁，只有 meter 警报才自毁线程。
     loop {
-        if table.lock().unwrap().cancel {
-            return;
+        {
+            let t = table.lock().unwrap();
+            if t.cancel || t.streaming {
+                return;
+            }
         }
         let got = {
             let mut t = table.lock().unwrap();
@@ -851,6 +1049,9 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
 
     let table = Arc::new(Mutex::new(TaskTable::new()));
     let sources = collect_sources(url);
+    if probe::has_token(url) {
+        (log)("[下载器] 链接带 token, 只走直连");
+    }
     {
         let mut t = table.lock().unwrap();
         t.sources = sources
@@ -880,8 +1081,9 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
     for (idx, (label, kind)) in sources.into_iter().enumerate() {
         let t = table.clone();
         let log = log.clone();
+        let save_dir = path.to_string();
         handles.push(tokio::spawn(async move {
-            source_worker(idx, label, kind, t, log).await;
+            source_worker(idx, label, kind, save_dir, t, log).await;
         }));
     }
     let _guard = WorkerGuard(handles);
@@ -906,29 +1108,40 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             });
             return Ok(());
         }
-        // total 定案 + 所有能建连的通道都建完 → 按现成通道数平均分，切一次。
-        {
-            let mut t = table.lock().unwrap();
-            if !t.spans_ready
-                && t.total.is_some()
-                && t.built_count > 0
-                && t.built_count == t.alive_workers
+        let streaming = table.lock().unwrap().streaming;
+        if !streaming {
+            // total 定案 + 所有能建连的通道都建完 → 按现成通道数平均分，切一次。
             {
-                let total = t.total.unwrap();
-                t.spans = plan_spans(total, t.built_count);
-                t.spans_ready = true;
-                (log)(&format!(
-                    "[下载器] 总 {total}B, {} 个通道按通道数均分 {} 片",
-                    t.built_count,
-                    t.spans.len()
-                ));
+                let mut t = table.lock().unwrap();
+                if !t.streaming
+                    && !t.spans_ready
+                    && t.total.is_some()
+                    && t.built_count > 0
+                    && t.built_count == t.alive_workers
+                {
+                    let total = t.total.unwrap();
+                    t.spans = plan_spans(total, t.built_count);
+                    t.spans_ready = true;
+                    (log)(&format!(
+                        "[下载器] 总 {total}B, {} 个通道按通道数均分 {} 片",
+                        t.built_count,
+                        t.spans.len()
+                    ));
+                }
             }
+            // 派发器（主流程）：表时代结束（起步片全领完）后，把回队/待派片按 ECT 派给最优来源。
+            dispatch_free(&table, &log);
         }
-        // 派发器（主流程）：表时代结束（起步片全领完）后，把回队/待派片按 ECT 派给最优来源。
-        dispatch_free(&table, &log);
-        let (all_done, alive, total) = {
+        let (stream_done, stream_error, stream_written, all_done, alive, total) = {
             let t = table.lock().unwrap();
-            (t.all_done(), t.alive_workers, t.total.unwrap_or(0))
+            (
+                t.stream_done,
+                t.stream_error.clone(),
+                t.stream_written,
+                t.all_done(),
+                t.alive_workers,
+                t.total.unwrap_or(0),
+            )
         };
         let done = TOTAL_DONE.load(Ordering::Relaxed);
         set_status(|s| {
@@ -937,7 +1150,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
             if total > 0 {
                 s.percent = done as f64 / total as f64 * 100.0;
             }
-            s.stage = if total == 0 { "探测大小" } else { "下载中" }.to_string();
+            s.stage = if streaming || total > 0 { "下载中" } else { "探测大小" }.to_string();
             s.channels = table
                 .lock()
                 .unwrap()
@@ -951,7 +1164,25 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                 })
                 .collect();
         });
-        if all_done {
+        if streaming {
+            if stream_done {
+                let _ = std::fs::remove_dir_all(cache::cache_dir());
+                if let Some(e) = stream_error {
+                    return Err(e);
+                }
+                set_status(|s| {
+                    s.running = false;
+                    s.stage = "完成".to_string();
+                    s.done = stream_written;
+                    s.total = if total > 0 { total } else { stream_written };
+                    s.percent = 100.0;
+                    for c in s.channels.iter_mut() {
+                        c.alive = false;
+                    }
+                });
+                return Ok(());
+            }
+        } else if all_done {
             break;
         }
         if done > last_done {

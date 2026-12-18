@@ -105,3 +105,89 @@ fn source_url_mirror_and_direct() {
     let direct = SourceKind::Direct { url: orig.to_string() };
     assert_eq!(direct.initial_url(), orig, "直连用原始 release 链接");
 }
+
+fn stream_test_table() -> Arc<Mutex<TaskTable>> {
+    let mut t = TaskTable::new();
+    t.sources.push(SourceStat {
+        label: "测试".to_string(),
+        done: 0,
+        alive: true,
+        t1_ms: 0,
+        t2_ms: 0,
+        speed: 0.0,
+        rates: Vec::new(),
+        chans: Vec::new(),
+        dying: false,
+        waker: Arc::new(tokio::sync::Notify::new()),
+    });
+    t.alive_workers = 1;
+    Arc::new(Mutex::new(t))
+}
+
+#[tokio::test]
+async fn stream_writes_unknown_total_and_renames() {
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+
+    let dir = std::env::temp_dir().join(format!("gitport-stream-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let table = stream_test_table();
+    let body = upstream::BoxBody::new(
+        http_body_util::Full::new(Bytes::from_static(b"tail")).map_err(std::io::Error::other),
+    );
+    let log: crate::util::LogFn = Arc::new(|_| {});
+    let n = stream_to_file(
+        body,
+        Bytes::from_static(b"head"),
+        0,
+        Some("a.bin"),
+        "https://example.com/fallback.zip",
+        &dir.to_string_lossy(),
+        &table,
+        0,
+        &log,
+    )
+    .await
+    .expect("总长未知也应流式写完");
+    assert_eq!(n, 8);
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"headtail");
+    assert!(
+        !dir.join(".a.bin.gitport-part").exists(),
+        "临时文件改名后不应残留"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stream_length_mismatch_fails_without_leaving_file() {
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+
+    let dir = std::env::temp_dir().join(format!("gitport-stream-bad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let table = stream_test_table();
+    let body = upstream::BoxBody::new(
+        http_body_util::Full::new(Bytes::from_static(b"tail")).map_err(std::io::Error::other),
+    );
+    let log: crate::util::LogFn = Arc::new(|_| {});
+    let err = stream_to_file(
+        body,
+        Bytes::from_static(b"head"),
+        999,
+        Some("b.bin"),
+        "https://example.com/fallback.zip",
+        &dir.to_string_lossy(),
+        &table,
+        0,
+        &log,
+    )
+    .await
+    .expect_err("实收与总长不符应失败");
+    assert!(err.contains("流式长度不符"), "错误应说明长度不符: {err}");
+    assert!(!dir.join("b.bin").exists(), "失败不应留下目标文件");
+    assert!(
+        !dir.join(".b.bin.gitport-part").exists(),
+        "失败应删掉临时文件"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2,12 +2,10 @@
 //! meter 时间轴驱动的自适应警报，异常来源自毁、未完成片回队交挂起通道抢。
 
 pub(crate) mod cache;
-pub(crate) mod first_win;
 pub(crate) mod meter;
 pub(crate) mod probe;
 pub(crate) mod worker;
 
-use crate::pool::ledger::H2Upstream;
 use crate::server::upstream::{self};
 use crate::util::LogFn;
 use serde::Serialize;
@@ -151,81 +149,6 @@ pub(crate) fn range_req(
     upstream::get_range(url, from, to.saturating_sub(1), std::iter::empty())
 }
 
-/// 来源清单+探路（首包胜出专用）：镜像注册表 → 直连跟跳 → 每源并发走公共池取通道。
-/// with_mirrors=false 只直连（带 token 的私有包不给镜像）；follow_log=false 不记跟跳行。
-pub(crate) async fn collect_sources(
-    url: &str,
-    with_mirrors: bool,
-    follow_log: bool,
-    log: &LogFn,
-) -> Vec<(String, String, String, Result<H2Upstream, String>)> {
-    let mut sources: Vec<(String, String)> = if with_mirrors {
-        crate::settings::worker_mirrors()
-            .into_iter()
-            .filter(|w| w.on && !w.invalid)
-            .map(|w| (host_of(&w.url), mirror_url(&w.url, &w.template, url)))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let direct_url = resolve_final(url, log).await;
-    if follow_log && direct_url != url {
-        (log)(&format!(
-            "[下载器] 直连跟跳: {} -> {}",
-            host_of(url),
-            host_of(&direct_url)
-        ));
-    }
-    sources.push(("直连".to_string(), direct_url));
-    // 各家并发取通道：10 家里有几家超时时，不再串行叠加等待。
-    futures_util::future::join_all(sources.iter().map(|(host, murl)| {
-        let host = host.clone();
-        let murl = murl.clone();
-        let dial_host = host_of(&murl);
-        let log = log.clone();
-        async move {
-            let up = probe::open_source(&dial_host, &log).await;
-            (host, murl, dial_host, up)
-        }
-    }))
-    .await
-}
-
-/// 直连先跟跳到最终地址（release 会 302 到 release-assets，死守原 host 只拿到 302）；镜像自身 3xx 不在这里处理。
-async fn resolve_final(url: &str, log: &LogFn) -> String {
-    let mut cur = url.to_string();
-    // 同 host 跳转复用同一条池通道；换 host 或首次才取。
-    let mut conn: Option<(String, H2Upstream)> = None;
-    for _ in 0..6 {
-        let host = host_of(&cur);
-        if conn.as_ref().map(|(h, _)| h != &host).unwrap_or(true) {
-            drop(conn.take());
-            match probe::open_source(&host, log).await {
-                Ok(ch) => conn = Some((host.clone(), ch)),
-                Err(_) => return cur,
-            }
-        }
-        let up = conn.as_ref().unwrap().1.clone();
-        let req = match range_req(&cur, 0, 1) {
-            Ok(r) => r,
-            Err(_) => return cur,
-        };
-        let Ok((resp, _ms)) = upstream::stream_on(&up, &req, &None, HEAD_BUDGET).await else {
-            return cur;
-        };
-        if resp.status().is_redirection() {
-            if let Some(loc) = resp.headers().get(http::header::LOCATION) {
-                if let Ok(loc) = loc.to_str() {
-                    cur = resolve_location(&cur, loc);
-                    continue;
-                }
-            }
-        }
-        return cur;
-    }
-    cur
-}
-
 /// 从 URL 取 host（authority 原样含端口；无 scheme 的裸串回退按 `/` 切首段）。
 fn host_of(url: &str) -> String {
     match http::Uri::try_from(url) {
@@ -320,12 +243,7 @@ pub(crate) fn disposition_name(headers: &hyper::HeaderMap) -> Option<String> {
     None
 }
 
-/// 分流唯一判据：codeload 不认 Range 走首包胜出，其余走分段；规则只写这一处。
-fn takes_first_win(url: &str) -> bool {
-    host_of(url).eq_ignore_ascii_case("codeload.github.com")
-}
-
-/// 取消标志：主循环巡检拍与 first_win 重试环各自认领，置位即停并清缓存。
+/// 取消标志：主循环巡检拍认领，置位即停并清缓存（流式循环只看任务表取消状态）。
 static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 中途取消当前下载：置标志即返，主循环在下一拍收尾（清 .cache/tmp、状态置已取消）。
@@ -353,13 +271,8 @@ pub fn start(url: String, path: String, log: LogFn, from_browser: bool) -> Resul
             ..DownloadStatus::default()
         };
     }
-    let first_win = takes_first_win(&url);
     tokio::spawn(async move {
-        let result = if first_win {
-            first_win::run(&url, &path, &log).await
-        } else {
-            worker::run(&url, &path, &log).await
-        };
+        let result = worker::run(&url, &path, &log).await;
         match result {
             Ok(()) => {
                 // 浏览器转交 + 开关开 + 真正下完（取消/失败不收）→ 收窗缩回托盘。
