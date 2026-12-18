@@ -15,6 +15,39 @@ use std::time::{Duration, Instant};
 /// 响应头预算超时错误码。
 pub const ERR_BUDGET_TIMEOUT: &str = "响应预算超时";
 
+/// h1 连接句柄（复用型）：同一连接顺序发多个请求（HTTP/1.1 keep-alive）。
+pub(crate) type H1Sender = hyper::client::conn::http1::SendRequest<BoxBody>;
+
+/// h1 握手：拨好的连接升级为可发送句柄，连接任务自管（随响应体读完自灭）。
+pub(crate) async fn h1_connect(dialed: Dialed) -> Result<H1Sender, String> {
+    let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(dialed))
+        .await
+        .map_err(|e| format!("h1 握手失败: {e}"))?;
+    tokio::spawn(conn);
+    Ok(sender)
+}
+
+/// 在既有 h1 连接上发一个请求（keep-alive 复用；响应头预算由调用方包）。
+pub(crate) async fn h1_send_on(
+    sender: &mut H1Sender,
+    req: Request<BoxBody>,
+    budget: Duration,
+) -> Result<Response<BoxBody>, String> {
+    let req = h1_origin_form(req)?;
+    match tokio::time::timeout(budget, async {
+        sender.ready().await.map_err(|e| format!("h1 就绪: {e}"))?;
+        sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("h1 发送: {e}"))
+    })
+    .await
+    {
+        Ok(r) => r.map(|resp| resp.map(|b| BoxBody::new(b.map_err(std::io::Error::other)))),
+        Err(_) => Err(ERR_BUDGET_TIMEOUT.to_string()),
+    }
+}
+
 /// 门房开流：字节由 hyper 直接搬运，本层不加跳；顺带刷新连接空闲期。
 pub async fn stream_on(
     up: &H2Upstream,

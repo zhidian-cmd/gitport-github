@@ -49,7 +49,19 @@ impl Meter {
         )
     }
 
+    /// 是否已有采样（首帧已到 = 过爬坡期，读预算切自适应档）。
+    pub(crate) fn has_samples(&self) -> bool {
+        !self.samples.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// 首帧延迟 ms（首采样时刻 − 开表时刻）；无采样 = None。
+    pub(crate) fn first_frame_ms(&self) -> Option<u64> {
+        let s = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        s.first().map(|(t, _)| (*t - self.t0).as_millis() as u64)
+    }
+
     /// 摘要：(首帧延迟 ms, 总字节, 帧数, 总耗时 ms)；无采样 = None。
+    #[allow(dead_code)] // 测速工具预留：时间轴摘要查询
     pub(crate) fn summary(&self) -> Option<(u64, u64, usize, u64)> {
         let s = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         if s.is_empty() {
@@ -128,6 +140,7 @@ impl Meter {
     }
 
     /// 外部线程查警报：Some(原因) = 该通道异常已定案。
+    #[allow(dead_code)] // 测速工具预留：警报查询
     pub(crate) fn alarm_reason(&self) -> Option<String> {
         self.alarm.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }

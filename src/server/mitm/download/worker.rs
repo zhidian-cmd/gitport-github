@@ -24,6 +24,8 @@ const POLL: Duration = Duration::from_millis(80);
 const MAX_HOPS: u8 = 6;
 /// 主循环无进展判失败的轮数（200ms × 300 = 60s）。
 const NO_PROGRESS_ROUNDS: u32 = 300;
+/// 爬坡预算：首帧未到的等待上限。实测健康首帧 ≤5.3s；12~26s 的滞留者 5s 割掉，片回队零损失。
+const TTFB_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpanState {
@@ -38,10 +40,36 @@ struct Span {
     state: SpanState,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SrcState {
+    /// 通道待机：连接健在，等派发。
+    Idle,
+    /// 忙碌：正在跑片。
+    Busy,
+    /// 出局：自毁/建连失败。
+    Dead,
+}
+
 struct SourceStat {
     label: String,
     done: u64,
     alive: bool,
+    /// 通道状态（派发器 ECT 判据）。
+    state: SrcState,
+    /// T1 建连耗时 ms（拨号完成事件写入）。
+    t1_ms: u64,
+    /// T2 爬坡耗时 ms（首帧到达事件写入）。
+    t2_ms: u64,
+    /// 鲁棒速度 B/ms（近期片中位速率，离群剔除后取中位）。
+    speed: f64,
+    /// 近期各片中位速率（≤3 条，算 speed 用）。
+    rates: Vec<f64>,
+    /// 忙碌通道在途字节（当前片剩余，帧循环事件写入）。
+    in_flight: u64,
+    /// 派发器指派的片。
+    assigned: Option<(u64, u64)>,
+    /// 派发唤醒钟（指派时敲，线程醒来跑片）。
+    waker: Arc<tokio::sync::Notify>,
 }
 
 struct TaskTable {
@@ -63,9 +91,11 @@ struct TaskTable {
     alive_workers: usize,
     /// 取消/收尾信号。
     cancel: bool,
-    /// 警报钟：异常来源自毁、片回队时敲响，挂起的领片线程醒来抢片。
+    /// 警报钟：异常来源自毁、片回队时敲响，主流程派发器醒来派片。
     /// Arc 化：锁内克隆出句柄再挂起等待，避免 std 锁守卫跨 await（!Send）。
     bell: Arc<tokio::sync::Notify>,
+    /// 起步任务表全领完 = true：表使命结束，后续片归派发器（结构上不可回到表时代）。
+    dispatch_era: bool,
 }
 
 impl TaskTable {
@@ -81,6 +111,7 @@ impl TaskTable {
             alive_workers: 0,
             cancel: false,
             bell: Arc::new(tokio::sync::Notify::new()),
+            dispatch_era: false,
         }
     }
     fn all_done(&self) -> bool {
@@ -172,42 +203,47 @@ async fn dial_h1(host: &str, log: &LogFn) -> Result<(Dialed, String), String> {
     }
 }
 
-/// h1 单发：一条连接一个请求（连接随响应体用完即弃），响应头预算内未到即超时。
-async fn h1_stream(
-    dialed: Dialed,
-    req: hyper::Request<upstream::BoxBody>,
-    budget: Duration,
-) -> Result<(hyper::Response<upstream::BoxBody>, u64), String> {
-    let t0 = Instant::now();
-    match tokio::time::timeout(budget, upstream::h1_send(dialed, req)).await {
-        Ok(r) => r.map(|resp| (resp, t0.elapsed().as_millis() as u64)),
-        Err(_) => Err(upstream::ERR_BUDGET_TIMEOUT.to_string()),
-    }
-}
+/// h1 单发已退役：常驻通道复用走 upstream::h1_send_on，新拨走 h1_connect + h1_send_on。
 
-/// 探大小：用本任务独占连接发 256KB Range，遇真 3xx 才重拨重跑，拿到 total + 文件名即掐流（数据不写盘）。
+/// 探大小：复用待机连接发 256KB Range（复用失败降级新拨），遇真 3xx 才重拨重跑，拿到 total + 文件名即掐流（首包落盘）。
 async fn probe_size(
-    up: &mut Option<Dialed>,
+    conn: &mut Option<upstream::H1Sender>,
     url: &mut String,
     log: &LogFn,
 ) -> Result<(u64, Option<String>), String> {
     for _ in 0..MAX_HOPS {
-        let req = range_req(url, 0, super::probe::PROBE_LEN)
-            .map_err(|e| format!("请求构造失败: {e}"))?;
-        // h1 一条连接一个请求：首跳用建连现成连接，跳转后每跳新拨，用完即弃。
-        let dialed = match up.take() {
-            Some(d) => d,
+        // 首跳复用待机连接；跳转换 host 必弃旧连接。
+        let resp = match conn.as_mut() {
+            Some(s) => {
+                let req = range_req(url, 0, super::probe::PROBE_LEN)
+                    .map_err(|e| format!("请求构造失败: {e}"))?;
+                match upstream::h1_send_on(s, req, HEAD_BUDGET).await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        // 待机连接已死（服务端回收）：弃之新拨一次
+                        *conn = None;
+                        let h = host_of(url);
+                        let (dialed, _) = dial_h1(&h, log)
+                            .await
+                            .map_err(|e| format!("重拨 {h} 失败: {e}"))?;
+                        let mut s = upstream::h1_connect(dialed).await?;
+                        let req = range_req(url, 0, super::probe::PROBE_LEN)
+                            .map_err(|e| format!("请求构造失败: {e}"))?;
+                        upstream::h1_send_on(&mut s, req, HEAD_BUDGET).await?
+                    }
+                }
+            }
             None => {
                 let h = host_of(url);
-                dial_h1(&h, log)
+                let (dialed, _) = dial_h1(&h, log)
                     .await
-                    .map_err(|e| format!("重拨 {h} 失败: {e}"))?
-                    .0
+                    .map_err(|e| format!("重拨 {h} 失败: {e}"))?;
+                let mut s = upstream::h1_connect(dialed).await?;
+                let req = range_req(url, 0, super::probe::PROBE_LEN)
+                    .map_err(|e| format!("请求构造失败: {e}"))?;
+                upstream::h1_send_on(&mut s, req, HEAD_BUDGET).await?
             }
         };
-        let (resp, _ms) = h1_stream(dialed, req, HEAD_BUDGET)
-            .await
-            .map_err(|e| format!("取响应头失败: {e}"))?;
         if resp.status().is_redirection() {
             let loc = resp
                 .headers()
@@ -218,6 +254,7 @@ async fn probe_size(
             let new_url = resolve_location(url, &loc);
             let new_host = host_of(&new_url);
             (log)(&format!("[探路] 跳转 → {new_host}, 重拨重跑试探"));
+            *conn = None; // 换 host：旧连接必弃
             *url = new_url;
             continue;
         }
@@ -254,38 +291,70 @@ enum SpanErr {
     Net(String),
 }
 
-/// 用本任务独占连接下一片：从分片文件已有长度续传，逐帧顺序写盘。
+/// 在来源的常驻通道上跑一片：待机连接复用优先（零 T1），复用失败降级新拨；
+/// 逐帧顺序写盘，meter 时间轴全程记录，片完回写 T2/速度档案。
 async fn download_span(
-    url: &str,
+    conn: &mut Option<upstream::H1Sender>,
+    url: &mut String,
     start: u64,
     end: u64,
     table: &Arc<Mutex<TaskTable>>,
     idx: usize,
     log: &LogFn,
-) -> Result<(), SpanErr> {
+) -> Result<f64, SpanErr> {
     let (mut file, have) =
         cache::open_part_append(start).map_err(|e| SpanErr::Net(format!("开分片失败: {e}")))?;
     let mut written = have;
     if start + written >= end {
-        return Ok(());
+        return Ok(0.0);
     }
-    // 万金油线程：拨 → 发 → 对方让找别人就记新址、弃旧连接、新拨再发（上限 MAX_HOPS 防环）；
-    // 镜像 200 直出不触发分支，零开销。跟跳与探测同款；每片独占一条【新拨】h1 连接，
-    // 持有闲置会被对端回收（直连 20.233.83.145 实证），连接永不过夜。
+    // 万金油线程：发 → 对方让找别人就记新址、弃旧连接、新拨再发（上限 MAX_HOPS 防环）；
+    // 镜像 200 直出不触发分支，零开销。跟跳与探测同款。
+    // 连接策略：常驻通道待机复用优先（零 T1）；复用失败（服务端已回收）降级新拨；跳转换 host 必弃。
     let mut url = url.to_string();
     let meter_label = table.lock().unwrap().sources[idx].label.clone();
     let (resp, meter) = 'ok: {
-        let mut m: Option<Arc<meter::Meter>> = None;
+        let m;
         for _ in 0..MAX_HOPS {
-            let req = range_req(&url, start + written, end)
-                .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
-            let (dialed, _) = dial_h1(&host_of(&url), log)
-                .await
-                .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?;
             let cur = meter::open(&meter_label); // 每条腿开表；跳转腿零采样即弃
-            let (r, _ms) = h1_stream(dialed, req, HEAD_BUDGET)
-                .await
-                .map_err(|e| SpanErr::Net(format!("取响应头失败: {e}")))?;
+            let r = match conn.as_mut() {
+                Some(s) => {
+                    let req = range_req(&url, start + written, end)
+                        .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
+                    match upstream::h1_send_on(s, req, HEAD_BUDGET).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            // 待机连接已死（服务端回收）：弃之新拨，只降级一次
+                            (log)(&format!("[片路] 待机连接失效, 新拨重发"));
+                            *conn = None;
+                            let (dialed, _) = dial_h1(&host_of(&url), log)
+                                .await
+                                .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?;
+                            let mut s = upstream::h1_connect(dialed)
+                                .await
+                                .map_err(|e| SpanErr::Net(format!("h1 握手失败: {e}")))?;
+                            let req = range_req(&url, start + written, end)
+                                .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
+                            upstream::h1_send_on(&mut s, req, HEAD_BUDGET)
+                                .await
+                                .map_err(|e| SpanErr::Net(format!("取响应头失败: {e}")))?
+                        }
+                    }
+                }
+                None => {
+                    let (dialed, _) = dial_h1(&host_of(&url), log)
+                        .await
+                        .map_err(|e| SpanErr::Net(format!("建连失败: {e}")))?;
+                    let mut s = upstream::h1_connect(dialed)
+                        .await
+                        .map_err(|e| SpanErr::Net(format!("h1 握手失败: {e}")))?;
+                    let req = range_req(&url, start + written, end)
+                        .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
+                    upstream::h1_send_on(&mut s, req, HEAD_BUDGET)
+                        .await
+                        .map_err(|e| SpanErr::Net(format!("取响应头失败: {e}")))?
+                }
+            };
             if r.status().is_redirection() {
                 let loc = r
                     .headers()
@@ -300,6 +369,7 @@ async fn download_span(
                     host_of(&new_url)
                 ));
                 url = new_url;
+                *conn = None; // 换 host：旧连接必弃
                 meter::discard(&cur);
                 continue;
             }
@@ -319,8 +389,12 @@ async fn download_span(
         if table.lock().unwrap().cancel {
             return Err(SpanErr::Net("取消".to_string()));
         }
-        // 自适应预算：静默 > max(中位间隙×k, 下限) 即触警（TTFB 期无样本按上限给足耐心）。
-        let budget = meter.read_budget(READ_GAP_K, READ_GAP_FLOOR, FRAME_BUDGET);
+        // 自适应预算：爬坡期（首帧未到）按 TTFB_BUDGET 快速下架滞留者；传输期按节奏自校准。
+        let budget = if meter.has_samples() {
+            meter.read_budget(READ_GAP_K, READ_GAP_FLOOR, FRAME_BUDGET)
+        } else {
+            TTFB_BUDGET
+        };
         let frame = tokio::time::timeout(budget, body.frame()).await;
         match frame {
             Ok(Some(Ok(f))) => {
@@ -339,6 +413,7 @@ async fn download_span(
                 {
                     let mut t = table.lock().unwrap();
                     t.sources[idx].done += n as u64;
+                    t.sources[idx].in_flight = end - start - written; // 在途字节：事件写
                 }
                 TOTAL_DONE.fetch_add(n as u64, Ordering::Relaxed);
             }
@@ -364,14 +439,28 @@ async fn download_span(
     }
     let _ = file.flush();
     meter.seal();
-    if let Some((first_ms, total_b, frames, total_ms)) = meter.summary() {
-        let (rate, _iqr) = meter.robust_rate();
-        (log)(&format!(
-            "[meter] 通道#{} {meter_label}: 首帧 {first_ms}ms, {frames} 帧 {total_b}B / {total_ms}ms, 中位速率 {rate:.0}B/ms",
-            meter.id
-        ));
+    // 事件写档案：T2 爬坡 + 鲁棒速度（近期片中位速率，离群剔除后取中位）；在途清零。
+    let mut speed_out = 0.0;
+    {
+        let mut t = table.lock().unwrap();
+        let src = &mut t.sources[idx];
+        if let Some(first_ms) = meter.first_frame_ms() {
+            src.t2_ms = first_ms;
+        }
+        let (med, _) = meter.robust_rate();
+        if med > 0.0 {
+            src.rates.push(med);
+            if src.rates.len() > 3 {
+                src.rates.remove(0);
+            }
+            let mut rs = src.rates.clone();
+            rs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            src.speed = rs[rs.len() / 2];
+            speed_out = src.speed;
+        }
+        src.in_flight = 0;
     }
-    Ok(())
+    Ok(speed_out)
 }
 
 enum PhaseA {
@@ -401,6 +490,7 @@ async fn source_worker(
 
     let mut url = kind.initial_url();
     let host = host_of(&url);
+    let t1 = Instant::now();
     let (conn, endpoint) = match dial_h1(&host, &log).await {
         Ok((d, ep)) => (d, ep),
         Err(e) => {
@@ -408,17 +498,27 @@ async fn source_worker(
             return;
         }
     };
+    let t1_ms = t1.elapsed().as_millis() as u64;
     (log)(&format!("[建连] {label0} ✅h1 {endpoint}"));
     let label = if label0 == "直连" {
         format!("直连 {endpoint}")
     } else {
         label0
     };
-    let mut up = Some(conn);
+    // 建连连接升级为可复用 h1 句柄（探测与首片共用；片完待机不销毁）。
+    let mut conn = match upstream::h1_connect(conn).await {
+        Ok(s) => Some(s),
+        Err(e) => {
+            (log)(&format!("[建连] {label} ❌ {e}"));
+            return;
+        }
+    };
     {
         let mut t = table.lock().unwrap();
         t.sources[idx].label = label.clone();
         t.sources[idx].alive = true;
+        t.sources[idx].state = SrcState::Idle;
+        t.sources[idx].t1_ms = t1_ms;
         t.built_count += 1; // 建连成功，登记为现成通道
     }
 
@@ -454,7 +554,7 @@ async fn source_worker(
                 if !claimed {
                     continue;
                 }
-                match probe_size(&mut up, &mut url, &log).await {
+                match probe_size(&mut conn, &mut url, &log).await {
                     Ok((total, name)) => {
                         // 只记结果与文件名；分片由主循环在"建连全结束"后按通道数切。
                         let mut t = table.lock().unwrap();
@@ -491,45 +591,64 @@ async fn source_worker(
         return;
     }
 
-    // 领片循环：领到就下到底；完成后回队领下一片；无片可领就挂起等钟声——
-    // 异常来源自毁、片回队时敲钟（Notify），挂起线程醒来抢片（先抢先得，精确“最快优先”后置）。
+    // 领片/受派循环：起步任务表时代自领均分片；表全领完（派发器时代）后等主流程 ECT 指派。
+    // 通道常驻：片完待机不销毁，只有 meter 警报才自毁线程。
     loop {
         if table.lock().unwrap().cancel {
             return;
         }
         let got = {
             let mut t = table.lock().unwrap();
-            let s = t.spans.iter_mut().find(|s| s.state == SpanState::Free);
-            s.map(|s| {
-                s.state = SpanState::Busy;
-                (s.start, s.end)
-            })
+            // 派发器指派优先
+            if let Some((s, e)) = t.sources[idx].assigned.take() {
+                t.sources[idx].state = SrcState::Busy;
+                Some((s, e))
+            } else if !t.dispatch_era {
+                // 起步任务表时代：自领均分片；领完若表空，表使命结束（结构上不可回头）
+                match t.spans.iter().position(|s| s.state == SpanState::Free) {
+                    Some(pi) => {
+                        t.spans[pi].state = SpanState::Busy;
+                        let se = (t.spans[pi].start, t.spans[pi].end);
+                        t.sources[idx].state = SrcState::Busy;
+                        if !t.spans.iter().any(|s| s.state == SpanState::Free) {
+                            t.dispatch_era = true;
+                        }
+                        Some(se)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            }
         };
         let Some((start, end)) = got else {
-            // 无片：挂钟声（5s 兜底重查，防错过 notify 的竞态）；完成/失败由主循环 abort。
-            let bell = table.lock().unwrap().bell.clone();
+            // 无片：等派发器指派（waker/5s 兜底重查防竞态）；完成/失败由主循环 abort。
+            let waker = table.lock().unwrap().sources[idx].waker.clone();
             tokio::select! {
-                _ = bell.notified() => continue,
+                _ = waker.notified() => continue,
                 _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
             }
         };
-        match download_span(&url, start, end, &table, idx, &log).await {
-            Ok(()) => {
+        match download_span(&mut conn, &mut url, start, end, &table, idx, &log).await {
+            Ok(_speed) => {
                 let mut t = table.lock().unwrap();
                 if let Some(s) = t.spans.iter_mut().find(|s| s.start == start) {
                     s.state = SpanState::Done;
                 }
+                t.sources[idx].state = SrcState::Idle;
                 (log)(&format!("[来源] {label} 片完成 [{start}, {end})"));
-                // 完成不退场：回队领下一片（快通道闲着就是浪费）。
+                drop(t);
+                // 通道待机；有回队片时主流程派发器会指派下一片
+                table.lock().unwrap().bell.notify_waiters();
             }
             Err(SpanErr::Net(e)) => {
-                // 片未完成即回队（异常来源下架，活片交给其他通道）。片在手里必是 Busy，
-                // 回队单点在此——警报路径只烙印不回队，杜绝"二次回队把别人刚领的片又抢走"。
+                // 异常来源下架：未完成片回队交其他通道，线程自毁。
                 {
                     let mut t = table.lock().unwrap();
                     if let Some(s) = t.spans.iter_mut().find(|s| s.start == start) {
                         s.state = SpanState::Free;
                     }
+                    t.sources[idx].state = SrcState::Dead;
                     t.bell.notify_waiters();
                 }
                 (log)(&format!(
@@ -548,6 +667,49 @@ impl Drop for WorkerGuard {
         for h in &self.0 {
             h.abort();
         }
+    }
+}
+
+/// 派发器（主流程）：每个待派片，对每个活来源按三式 ECT 取最小者指派。
+/// ect(空闲) = 片字节÷速度 + T2；ect(忙碌) = (片字节+在途)÷速度 + T2；
+/// ect(新建) = 片字节÷速度 + T1 + T2 —— 一源一常驻通道模型里通道死 = 源死，不可达，为多通道扩容预留。
+/// 表时代（起步均分）不插手；速度未知（首片未完）的来源不参选。
+fn dispatch_free(table: &Arc<Mutex<TaskTable>>, log: &LogFn) {
+    let mut t = table.lock().unwrap();
+    if !t.dispatch_era {
+        return;
+    }
+    loop {
+        let Some(si) = t.spans.iter().position(|s| s.state == SpanState::Free) else {
+            break;
+        };
+        let piece = t.spans[si].end - t.spans[si].start;
+        let mut best: Option<(usize, f64)> = None;
+        for (i, src) in t.sources.iter().enumerate() {
+            if !src.alive || src.assigned.is_some() || src.speed <= 0.0 {
+                continue; // 出局 / 已有在派片 / 速度未知（首片未完）
+            }
+            let ect = match src.state {
+                SrcState::Idle => piece as f64 / src.speed + src.t2_ms as f64,
+                SrcState::Busy => {
+                    (piece as f64 + src.in_flight as f64) / src.speed + src.t2_ms as f64
+                }
+                SrcState::Dead => continue,
+            };
+            if best.map_or(true, |(_, e)| ect < e) {
+                best = Some((i, ect));
+            }
+        }
+        let Some((bi, _ect)) = best else {
+            break; // 无活源可派：交给 no-progress 兜底
+        };
+        t.spans[si].state = SpanState::Busy;
+        let (s, e) = (t.spans[si].start, t.spans[si].end);
+        t.sources[bi].state = SrcState::Busy;
+        t.sources[bi].in_flight = piece;
+        t.sources[bi].assigned = Some((s, e));
+        t.sources[bi].waker.notify_one();
+        (log)(&format!("[派发] 片 [{s}, {e}) → {}", t.sources[bi].label));
     }
 }
 
@@ -577,6 +739,14 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                 label: label.clone(),
                 done: 0,
                 alive: false,
+                state: SrcState::Idle,
+                t1_ms: 0,
+                t2_ms: 0,
+                speed: 0.0,
+                rates: Vec::new(),
+                in_flight: 0,
+                assigned: None,
+                waker: Arc::new(tokio::sync::Notify::new()),
             })
             .collect();
         // spawn 前先按来源数登记，避免主循环首拍 worker 还没建连就误判全灭。
@@ -597,13 +767,17 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
     }
     let _guard = WorkerGuard(handles);
 
-    // 主循环：建连全结束后按通道数切片、刷 UI、认领取消、判完成/失败。
+    // 主流程（含派发器）：事件驱动——片回队/来源状态变化敲钟即醒派片；200ms 一拍只管面板与收尾判定。
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_done = 0u64;
     let mut no_progress = 0u32;
     loop {
-        ticker.tick().await;
+        let bell = table.lock().unwrap().bell.clone();
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = bell.notified() => {}
+        }
         if cancelled() {
             table.lock().unwrap().cancel = true;
             let _ = std::fs::remove_dir_all(cache::cache_dir());
@@ -631,6 +805,8 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                 ));
             }
         }
+        // 派发器（主流程）：表时代结束（起步片全领完）后，把回队/待派片按 ECT 派给最优来源。
+        dispatch_free(&table, &log);
         let (all_done, alive, total) = {
             let t = table.lock().unwrap();
             (t.all_done(), t.alive_workers, t.total.unwrap_or(0))
