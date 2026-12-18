@@ -94,35 +94,17 @@ fn source_url_mirror_and_direct() {
     assert_eq!(direct.initial_url(), orig, "直连用原始 release 链接");
 }
 
-fn test_source_with_rx(
-    label: &str,
-) -> (
-    SourceStat,
-    tokio::sync::mpsc::UnboundedReceiver<DispatchMsg>,
-) {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    (
-        SourceStat {
-            label: label.to_string(),
-            base_url: "https://example.com/file.zip".to_string(),
-            done: 0,
-            alive: true,
-            t1_ms: 0,
-            t2_ms: 0,
-            speed: 0.0,
-            rates: Vec::new(),
-            chans: Vec::new(),
-            dying: false,
-            tx,
-        },
-        rx,
-    )
-}
-
-fn test_source(label: &str) -> SourceStat {
-    let (src, rx) = test_source_with_rx(label);
-    drop(rx);
-    src
+fn test_robot(label: &str, chans: Vec<ChanStat>, t1_ms: u64, t2_ms: u64) -> RobotState {
+    RobotState {
+        label: label.to_string(),
+        base_url: "https://example.com/file.zip".to_string(),
+        done: 0,
+        alive: true,
+        dying: false,
+        t1_ms,
+        t2_ms,
+        chans,
+    }
 }
 
 fn test_chan(id: u64, state: ChanState) -> ChanStat {
@@ -131,134 +113,189 @@ fn test_chan(id: u64, state: ChanState) -> ChanStat {
         state,
         in_flight: 0,
         spans: Vec::new(),
+        last_meter: None,
     }
 }
 
 fn stream_test_table() -> Arc<Mutex<TaskTable>> {
-    let mut t = TaskTable::new();
-    t.sources.push(test_source("测试"));
-    t.alive_workers = 1;
+    let t = TaskTable::new();
     Arc::new(Mutex::new(t))
+}
+
+/// 起一个假机器人：按传入的 report 应答 Probe，把收到的 Dispatch 丢进 out。
+fn spawn_fake_robot(
+    report: RobotReport,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<RobotMsg>,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchMsg>,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RobotMsg>();
+    let (dtx, drx) = tokio::sync::mpsc::unbounded_channel::<DispatchMsg>();
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                RobotMsg::Probe(reply) => {
+                    let _ = reply.send(report.clone());
+                }
+                RobotMsg::Dispatch(d) => {
+                    let _ = dtx.send(d);
+                }
+                RobotMsg::CutTail { ack, .. } => {
+                    let _ = ack.send(());
+                }
+                RobotMsg::Retire(ack) => {
+                    let _ = ack.send(());
+                }
+            }
+        }
+    });
+    (tx, drx)
+}
+
+fn test_report(label: &str, chans: Vec<ChanReport>, t1_ms: u64, t2_ms: u64) -> RobotReport {
+    RobotReport {
+        label: label.to_string(),
+        alive: true,
+        dying: false,
+        done: 0,
+        t1_ms,
+        t2_ms,
+        chans,
+    }
+}
+
+fn test_chan_report(id: u64, state: ChanState, speed: f64, in_flight: u64, spans: Vec<Span>) -> ChanReport {
+    ChanReport { id, state, in_flight, spans, speed }
 }
 
 #[test]
 fn chan_mut_locates_by_id_not_first() {
-    let mut t = TaskTable::new();
-    let mut src = test_source("源");
-    src.chans.push(test_chan(5, ChanState::Idle));
-    src.chans.push(test_chan(6, ChanState::Idle));
-    t.sources.push(src);
-    chan_mut(&mut t, 0, 6).unwrap().state = ChanState::Busy;
-    assert!(t.sources[0].chans[0].state == ChanState::Idle);
-    assert!(t.sources[0].chans[1].state == ChanState::Busy);
+    let mut r = test_robot("源", vec![test_chan(5, ChanState::Idle), test_chan(6, ChanState::Idle)], 0, 0);
+    chan_mut(&mut r, 6).unwrap().state = ChanState::Busy;
+    assert!(r.chans[0].state == ChanState::Idle);
+    assert!(r.chans[1].state == ChanState::Busy);
 }
 
-#[test]
-fn dispatch_new_channel_sends_message_only() {
+#[tokio::test]
+async fn dispatch_new_channel_sends_message_only() {
     let log: crate::util::LogFn = Arc::new(|_| {});
     let mut t = TaskTable::new();
     t.dispatch_era = true;
-    let (mut src, mut rx) = test_source_with_rx("源");
-    src.speed = 1.0;
-    src.t1_ms = 100;
-    src.t2_ms = 50;
-    src.chans.push(ChanStat {
-        id: 1,
-        state: ChanState::Busy,
-        in_flight: 100_000,
-        spans: vec![(0, 1000)],
-    });
-    t.sources.push(src);
+    // 一条忙碌通道(速度1,in_flight大) → 新建候选 ECT 最小？这里只有一条来源，
+    // 忙碌通道 spans.len()==1 会参选，ECT=(1000+100000)/1；新建=1000/1+150。新建赢。
+    let report = test_report(
+        "源",
+        vec![test_chan_report(1, ChanState::Busy, 1.0, 100_000, vec![(0, 1000)])],
+        100,
+        50,
+    );
+    let (handle, mut rx) = spawn_fake_robot(report);
     t.pending.push_back((0, 1000));
     let table = Arc::new(Mutex::new(t));
-    dispatch_free(&table, &log);
-    let msg = rx.try_recv().expect("应给来源发一条指令");
+    dispatch_free(&table, &[handle], &log).await;
+    tokio::task::yield_now().await;
+    let msg = rx.try_recv().expect("应给机器人发一条指令");
     assert_eq!(msg.span, (0, 1000));
     assert!(matches!(msg.target, DispatchTarget::NewChannel));
-    let t = table.lock().unwrap();
-    assert!(t.pending.is_empty(), "弹出即从待派队列消失");
-    assert_eq!(t.sources[0].chans.len(), 1, "派发器不建通道");
-    assert!(t.sources[0].chans[0].state == ChanState::Busy);
-    assert_eq!(t.sources[0].chans[0].spans, vec![(0, 1000)], "派发器不改通道档案");
+    assert!(table.lock().unwrap().pending.is_empty(), "弹出即从待派队列消失");
 }
 
-#[test]
-fn dispatch_idle_channel_sends_channel_id_only() {
+#[tokio::test]
+async fn dispatch_idle_channel_sends_channel_id_only() {
     let log: crate::util::LogFn = Arc::new(|_| {});
     let mut t = TaskTable::new();
     t.dispatch_era = true;
-    let (mut src, mut rx) = test_source_with_rx("源");
-    src.speed = 1.0;
-    src.chans.push(test_chan(7, ChanState::Idle));
-    t.sources.push(src);
+    let report = test_report(
+        "源",
+        vec![test_chan_report(7, ChanState::Idle, 1.0, 0, vec![])],
+        0,
+        0,
+    );
+    let (handle, mut rx) = spawn_fake_robot(report);
     t.pending.push_back((0, 1000));
     let table = Arc::new(Mutex::new(t));
-    dispatch_free(&table, &log);
-    let msg = rx.try_recv().expect("应给来源发一条指令");
+    dispatch_free(&table, &[handle], &log).await;
+    tokio::task::yield_now().await;
+    let msg = rx.try_recv().expect("应给机器人发一条指令");
     assert_eq!(msg.span, (0, 1000));
     match msg.target {
         DispatchTarget::Channel(id) => assert_eq!(id, 7),
         _ => panic!("空闲通道应发 Channel 指令"),
     }
-    let t = table.lock().unwrap();
-    assert!(t.pending.is_empty());
-    assert!(t.sources[0].chans[0].state == ChanState::Idle, "派发器不改通道状态");
-    assert!(t.sources[0].chans[0].spans.is_empty());
+    assert!(table.lock().unwrap().pending.is_empty());
 }
 
-#[test]
-fn dispatch_respects_max_k_and_keeps_pending_when_no_candidate() {
+#[tokio::test]
+async fn dispatch_keeps_pending_when_no_candidate() {
     let log: crate::util::LogFn = Arc::new(|_| {});
     let mut t = TaskTable::new();
     t.dispatch_era = true;
-    let (mut src, mut rx) = test_source_with_rx("源");
-    src.speed = 1.0;
-    for id in 1..=MAX_K as u64 {
-        src.chans.push(ChanStat {
-            id,
-            state: ChanState::Busy,
-            in_flight: 0,
-            spans: vec![(0, 1), (1, 2)], // 当前片 + 排队片，不能再塞
-        });
-    }
-    t.sources.push(src);
+    // 全部忙碌且队列满(spans.len()==2)，无空闲、达到 MAX_K → 无候选。
+    let chans: Vec<ChanReport> = (1..=MAX_K as u64)
+        .map(|id| test_chan_report(id, ChanState::Busy, 1.0, 0, vec![(0, 1), (1, 2)]))
+        .collect();
+    let (handle, mut rx) = spawn_fake_robot(test_report("源", chans, 0, 0));
     t.pending.push_back((0, 1000));
     let table = Arc::new(Mutex::new(t));
-    dispatch_free(&table, &log);
+    dispatch_free(&table, &[handle], &log).await;
     assert!(rx.try_recv().is_err(), "达到 MAX_K 且无空闲通道时不得派发");
-    let t = table.lock().unwrap();
-    assert_eq!(t.sources[0].chans.len(), MAX_K);
-    assert_eq!(t.pending.front(), Some(&(0, 1000)), "无候选时区间留在队列");
+    assert_eq!(table.lock().unwrap().pending.front(), Some(&(0, 1000)), "无候选时区间留在队列");
 }
 
 #[test]
-fn requeue_source_restores_channel_and_extra_spans() {
-    let mut t = TaskTable::new();
-    let mut src = test_source("源");
-    src.chans.push(ChanStat {
-        id: 1,
-        state: ChanState::Busy,
-        in_flight: 5,
-        spans: vec![(0, 10), (10, 20)],
-    });
-    src.chans.push(ChanStat {
-        id: 2,
-        state: ChanState::Dial,
-        in_flight: 50,
-        spans: vec![(20, 30)],
-    });
-    t.sources.push(src);
-    let n = requeue_source(&mut t, 0, vec![(30, 40)]);
-    assert_eq!(n, 4, "通道手上与未处理通知里的区间都要回队");
-    assert!(t.sources[0].dying);
-    assert!(t.sources[0].chans.is_empty());
-    let all: Vec<Span> = t.pending.iter().copied().collect();
-    for r in [(0, 10), (10, 20), (20, 30), (30, 40)] {
-        assert!(all.contains(&r), "回队应带原起止: {r:?}");
+fn retire_source_restores_all_spans_and_marks_dying() {
+    let mut r = test_robot(
+        "源",
+        vec![
+            ChanStat { id: 1, state: ChanState::Busy, in_flight: 5, spans: vec![(0, 10), (10, 20)], last_meter: None },
+            ChanStat { id: 2, state: ChanState::Dial, in_flight: 50, spans: vec![(20, 30)], last_meter: None },
+        ],
+        0,
+        0,
+    );
+    let spans = retire_source(&mut r);
+    assert_eq!(spans.len(), 3, "所有通道手上的区间都要取出");
+    assert!(r.dying, "标死");
+    assert!(r.chans.is_empty(), "通道清空");
+    for x in [(0, 10), (10, 20), (20, 30)] {
+        assert!(spans.contains(&x), "回队应带原起止: {x:?}");
     }
-    // 再次收口不会凭空多出区间
-    assert_eq!(requeue_source(&mut t, 0, Vec::new()), 0);
-    assert_eq!(t.pending.len(), 4);
+    assert!(retire_source(&mut r).is_empty(), "再次收口不会凭空多出区间");
+}
+
+#[test]
+fn cut_formula_leaves_both_sides_and_uses_fast_pair() {
+    // C = (R − Ramp_fast×V_slow) × V_fast / (V_fast + V_slow)
+    // R=100MB, V_slow=1MB/s=1000B/ms, V_fast=4MB/s=4000B/ms, Ramp_fast=(T1+T2)/2=500ms
+    let r = 100_000_000f64;
+    let v_slow = 1000.0f64; // B/ms
+    let v_fast = 4000.0f64; // B/ms
+    let ramp_fast_ms = (800u64 + 200u64) as f64 / 2.0; // (T1+T2)/2 = 500ms
+    let c = (r - ramp_fast_ms * v_slow) * v_fast / (v_fast + v_slow);
+    assert!(c > 0.0, "值得切");
+    assert!(c < r, "切走的小于剩余");
+    // 留下与切走同时跑完：留/R_slow ≈ 切/V_fast + ramp
+    let left = r - c;
+    let left_ms = left / v_slow;
+    let cut_ms = c / v_fast + ramp_fast_ms;
+    assert!((left_ms - cut_ms).abs() < 1.0, "两边完成时刻应相等: 留 {left_ms}ms vs 切 {cut_ms}ms");
+}
+
+#[test]
+fn robot_report_reads_speed_from_last_meter() {
+    // last_meter 现算 robust_rate：封板的轴上有样本就能报速度；无轴记 0。
+    use crate::server::mitm::download::meter;
+    let mut r = test_robot("源", vec![test_chan(1, ChanState::Busy)], 0, 0);
+    // 无 meter → 0
+    assert_eq!(r.report().chans[0].speed, 0.0);
+    let m = meter::open();
+    m.record(1000);
+    m.record(1000);
+    m.seal();
+    if let Some(c) = r.chans.get_mut(0) {
+        c.last_meter = Some(m);
+    }
+    assert!(r.report().chans[0].speed > 0.0, "封板轴应能现算速度");
 }
 
 #[tokio::test]
@@ -281,7 +318,6 @@ async fn stream_writes_unknown_total_and_renames() {
         "https://example.com/fallback.zip",
         &dir.to_string_lossy(),
         &table,
-        0,
         &log,
     )
     .await
@@ -315,7 +351,6 @@ async fn stream_length_mismatch_fails_without_leaving_file() {
         "https://example.com/fallback.zip",
         &dir.to_string_lossy(),
         &table,
-        0,
         &log,
     )
     .await

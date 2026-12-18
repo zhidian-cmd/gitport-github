@@ -22,12 +22,15 @@ const READ_GAP_K: f64 = 8.0;
 const READ_GAP_FLOOR: Duration = Duration::from_secs(2);
 /// 等 total / 等片的轮询间隔。
 const POLL: Duration = Duration::from_millis(80);
+/// 派发器/加速器问机器人的回执超时（与主循环一拍对齐）。
+const ASK_TIMEOUT_MS: u64 = 200;
 /// 跟跳上限，防环。
 const MAX_HOPS: u8 = 6;
 /// 主循环无进展判失败的轮数（200ms × 300 = 60s）。
 const NO_PROGRESS_ROUNDS: u32 = 300;
-/// 爬坡预算：首帧未到的等待上限。实测健康首帧 ≤5.3s；12~26s 的滞留者 5s 割掉，片回队零损失。
-const TTFB_BUDGET: Duration = Duration::from_secs(5);
+/// 爬坡预算：首帧未到的等待上限。3s 没首帧就判失败下架——和加速器 3s 启动对齐，
+/// 让卡首帧的坏来源在加速器筛选前退干净。
+const TTFB_BUDGET: Duration = Duration::from_secs(3);
 
 /// 字节区间 (起点, 终点)；带着完整起止一路走，回队原样推回。
 type Span = (u64, u64);
@@ -42,7 +45,7 @@ enum ChanState {
     Busy,
 }
 
-/// 通道档案（派发器只读；来源协调线程建删；通道子任务写运行时字段）。
+/// 通道档案（机器人自攥；派发器/加速器只通过回执看快照）。
 struct ChanStat {
     /// 全局通道号。
     id: u64,
@@ -51,9 +54,12 @@ struct ChanStat {
     in_flight: u64,
     /// 本通道手上的完整区间（当前在下的 + 排队待下），来源下架时原样回队。
     spans: Vec<Span>,
+    /// 最近一片封板的时间轴；空闲也留着，被问速度时现算 robust_rate。
+    /// 下一片开新轴替换，全局自增 id 区分。
+    last_meter: Option<Arc<meter::Meter>>,
 }
 
-/// 派发器 → 来源协调线程的指令。
+/// 派发器 → 来源机器人的指令。
 struct DispatchMsg {
     span: Span,
     target: DispatchTarget,
@@ -64,6 +70,92 @@ enum DispatchTarget {
     Channel(u64),
 }
 
+/// 派发器/加速器 → 机器人的消息：派片指令 / 询问第一手状态。
+enum RobotMsg {
+    Dispatch(DispatchMsg),
+    /// 回执口：机器人现查自己的状态塞回去。
+    Probe(tokio::sync::oneshot::Sender<RobotReport>),
+    /// 加速器切尾：把本机器人某通道当前片的终点缩到 new_end（尾段由加速器回队）。
+    CutTail {
+        chan_id: u64,
+        start: u64,
+        new_end: u64,
+        ack: tokio::sync::oneshot::Sender<()>,
+    },
+    /// 加速器筛选：速度不在区间的来源自裁——片回队、通道 abort、线程退出。
+    Retire(tokio::sync::oneshot::Sender<()>),
+}
+
+/// 单条通道的回执快照（速度从 last_meter 现算）。
+#[derive(Clone)]
+struct ChanReport {
+    id: u64,
+    state: ChanState,
+    in_flight: u64,
+    spans: Vec<Span>,
+    /// 实测速度 B/ms；样本 <2 记 0（速度未知）。
+    speed: f64,
+}
+
+/// 机器人回执：被问时现查现回，不读任何共享表里的来源状态。
+#[derive(Clone)]
+struct RobotReport {
+    label: String,
+    alive: bool,
+    dying: bool,
+    done: u64,
+    t1_ms: u64,
+    t2_ms: u64,
+    chans: Vec<ChanReport>,
+}
+
+impl RobotReport {
+    fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+/// 机器人自己攥着的状态——表里一份不留，被问才给快照。
+struct RobotState {
+    label: String,
+    base_url: String,
+    done: u64,
+    alive: bool,
+    dying: bool,
+    t1_ms: u64,
+    t2_ms: u64,
+    chans: Vec<ChanStat>,
+}
+
+impl RobotState {
+    /// 现算快照：速度取每条通道 last_meter 的鲁棒速率（样本不足记 0）。
+    fn report(&self) -> RobotReport {
+        RobotReport {
+            label: self.label.clone(),
+            alive: self.alive,
+            dying: self.dying,
+            done: self.done,
+            t1_ms: self.t1_ms,
+            t2_ms: self.t2_ms,
+            chans: self
+                .chans
+                .iter()
+                .map(|c| ChanReport {
+                    id: c.id,
+                    state: c.state,
+                    in_flight: c.in_flight,
+                    spans: c.spans.clone(),
+                    speed: c
+                        .last_meter
+                        .as_ref()
+                        .map(|m| m.robust_rate().0)
+                        .unwrap_or(0.0),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// 通道子任务退出结果。
 enum ChanExit {
     DialFailed(String),
@@ -72,28 +164,6 @@ enum ChanExit {
 }
 
 static CHAN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-struct SourceStat {
-    label: String,
-    /// 来源初始下载地址（镜像拼好或直连原址），新建通道据此自行拨号。
-    base_url: String,
-    done: u64,
-    alive: bool,
-    /// T1 建连耗时 ms（最近一次拨号事件写）。
-    t1_ms: u64,
-    /// T2 爬坡耗时 ms（最近一片首帧事件写）。
-    t2_ms: u64,
-    /// 鲁棒速度 B/ms（近 3 片中位速率取中位，事件写）。
-    speed: f64,
-    /// 近期各片中位速率（≤3 条，算 speed 用）。
-    rates: Vec<f64>,
-    /// 通道群（一源多通道）。
-    chans: Vec<ChanStat>,
-    /// 来源死刑信号（任一通道警报触发，协调线程收拾后自毁）。
-    dying: bool,
-    /// 派发器 → 本来源协调线程的指令通道。
-    tx: tokio::sync::mpsc::UnboundedSender<DispatchMsg>,
-}
 
 struct TaskTable {
     /// 探大小任务是否已被领（互斥独占，一条记录一人领）。
@@ -110,10 +180,14 @@ struct TaskTable {
     spans_ready: bool,
     /// 建连成功的通道数。
     built_count: usize,
-    /// 每来源状态（UI 用）。
-    sources: Vec<SourceStat>,
     /// 还在跑的来源任务数。
     alive_workers: usize,
+    /// 加速器起跑基准时刻（起步分片切好那一刻），3s 后触发一次。
+    accel_at: Option<Instant>,
+    /// 加速器是否已触发（全程只一次）。
+    accel_done: bool,
+    /// 已切刀数（故障切尾不计；封顶 32−起步刀数）。
+    accel_cuts: usize,
     /// 取消/收尾信号。
     cancel: bool,
     /// 警报钟：来源下架、片回队时敲响，主流程派发器醒来派片。
@@ -141,8 +215,10 @@ impl TaskTable {
             pending: std::collections::VecDeque::new(),
             spans_ready: false,
             built_count: 0,
-            sources: Vec::new(),
             alive_workers: 0,
+            accel_at: None,
+            accel_done: false,
+            accel_cuts: 0,
             cancel: false,
             bell: Arc::new(tokio::sync::Notify::new()),
             dispatch_era: false,
@@ -154,39 +230,21 @@ impl TaskTable {
     }
 }
 
-/// 按通道号定位来源内通道档案。
-fn chan_mut<'a>(t: &'a mut TaskTable, idx: usize, chan_id: u64) -> Option<&'a mut ChanStat> {
-    t.sources
-        .get_mut(idx)?
-        .chans
-        .iter_mut()
-        .find(|c| c.id == chan_id)
+/// 按通道号定位机器人内通道档案。
+fn chan_mut<'a>(s: &'a mut RobotState, chan_id: u64) -> Option<&'a mut ChanStat> {
+    s.chans.iter_mut().find(|c| c.id == chan_id)
 }
 
-/// 该通道是否仍在来源通道档案里（来源下架清空通道后即为 false）。
-fn chan_alive(t: &TaskTable, idx: usize, chan_id: u64) -> bool {
-    t.sources
-        .get(idx)
-        .map(|s| s.chans.iter().any(|c| c.id == chan_id))
-        .unwrap_or(false)
+/// 该通道是否仍在机器人通道档案里（来源下架清空通道后即为 false）。
+fn chan_alive(s: &RobotState, chan_id: u64) -> bool {
+    s.chans.iter().any(|c| c.id == chan_id)
 }
 
-/// 来源下架收口（锁内）：该来源所有通道手上的区间 + 额外未处理通知区间原样推回待派队列，
-/// 清空通道并标死；返回本次回队片数。
-fn requeue_source(t: &mut TaskTable, idx: usize, extra: Vec<Span>) -> usize {
-    let taken: Vec<Span> = {
-        let Some(src) = t.sources.get_mut(idx) else {
-            return 0;
-        };
-        src.dying = true;
-        src.chans.drain(..).flat_map(|c| c.spans).collect()
-    };
-    let mut n = 0usize;
-    for r in taken.into_iter().chain(extra) {
-        t.pending.push_back(r);
-        n += 1;
-    }
-    n
+/// 来源下架收口：本机器人所有通道手上的区间原样取出、清空通道并标死；
+/// 调用方把 returned 区间连同未处理通知推回表的待派队列。
+fn retire_source(s: &mut RobotState) -> Vec<Span> {
+    s.dying = true;
+    s.chans.drain(..).flat_map(|c| c.spans).collect()
 }
 
 /// 按通道数平均分：n 个通道切 n 片，首尾相接、末片恰吃到 total；丢弃空区间。
@@ -429,7 +487,6 @@ async fn stream_to_file(
     orig_url: &str,
     dir: &str,
     table: &Arc<Mutex<TaskTable>>,
-    idx: usize,
     log: &LogFn,
 ) -> Result<u64, String> {
     let full = target_path_named_or_url(dir, orig_url, name)?;
@@ -445,15 +502,8 @@ async fn stream_to_file(
     };
     let mut file = std::fs::File::create(&tmp).map_err(|e| format!("建档失败: {e}"))?;
     let mut written = head.len() as u64;
-    {
-        let mut t = table.lock().unwrap();
-        if t.cancel {
-            return Err("取消".to_string());
-        }
-        t.sources[idx].done += written;
-        if let Some(c) = t.sources[idx].chans.first_mut() {
-            c.in_flight = total.saturating_sub(written);
-        }
+    if table.lock().unwrap().cancel {
+        return Err("取消".to_string());
     }
     file.write_all(&head)
         .map_err(|e| format!("写首片失败: {e}"))?;
@@ -477,11 +527,6 @@ async fn stream_to_file(
             file.write_all(&d).map_err(|e| format!("写盘失败: {e}"))?;
             written += d.len() as u64;
             TOTAL_DONE.store(written, Ordering::Relaxed);
-            let mut t = table.lock().unwrap();
-            t.sources[idx].done += d.len() as u64;
-            if let Some(c) = t.sources[idx].chans.first_mut() {
-                c.in_flight = total.saturating_sub(written);
-            }
         }
     }
     if total > 0 && written != total {
@@ -500,24 +545,41 @@ async fn stream_to_file(
 /// 在来源的常驻通道上跑一片：已有连接直接复用；发送失败按片失败上报（来源下架），不隐式重拨；
 /// 只有通道无连接或跟跳换 host 时才拨号，拨好的连接与跟跳新址写回通道供下一片复用。
 /// 逐帧顺序写盘，meter 时间轴全程记录，片完回写 T2/速度档案。
+/// 片的当前终点：加速器切尾后 robot 里该片终点被改小，下载循环每帧重读。
+/// 找不到（通道已下架/片已回队）返回 None。
+fn span_end(robot: &Arc<Mutex<RobotState>>, chan_id: u64, start: u64) -> Option<u64> {
+    let s = robot.lock().unwrap_or_else(|e| e.into_inner());
+    s.chans
+        .iter()
+        .find(|c| c.id == chan_id)?
+        .spans
+        .iter()
+        .find(|(a, _)| *a == start)
+        .map(|(_, e)| *e)
+}
+
 async fn download_span(
     conn: &mut Option<upstream::H1Sender>,
     url: &mut String,
     start: u64,
     end: u64,
     table: &Arc<Mutex<TaskTable>>,
-    idx: usize,
+    robot: &Arc<Mutex<RobotState>>,
     chan_id: u64,
     log: &LogFn,
-) -> Result<f64, String> {
+) -> Result<(), String> {
     let (mut file, have) =
         cache::open_part_append(start).map_err(|e| format!("开分片失败: {e}"))?;
     let mut written = have;
     if start + written >= end {
-        return Ok(0.0);
+        return Ok(());
     }
     let mut cur_url = url.to_string();
-    let meter_label = table.lock().unwrap().sources[idx].label.clone();
+    let meter_label = robot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .label
+        .clone();
     let (resp, meter) = 'ok: {
         let m;
         for _ in 0..MAX_HOPS {
@@ -565,21 +627,25 @@ async fn download_span(
     if resp.status() != http::StatusCode::PARTIAL_CONTENT {
         return Err(format!("期望 206 实得 {}", resp.status()));
     }
+    // 运行中就把轴存进机器人：3s 加速器要看第一批通道的速度，不能等片完封板才有值。
+    // robust_rate 只读 samples，未封板也能现算；片完再存一次封板值覆盖。
+    {
+        let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = chan_mut(&mut s, chan_id) {
+            c.last_meter = Some(meter.clone());
+        }
+    }
     let mut body = resp.into_body();
     loop {
-        // 每帧:取消 + 本通道是否仍在（区间固定，终点直接用传入的 end）。
-        let (cancelled, alive) = {
-            let t = table.lock().unwrap();
-            (t.cancel, chan_alive(&t, idx, chan_id))
+        // 每帧重读片终点：加速器切尾缩段后这里立刻看到新终点；找不到=通道下架/片已回队。
+        let Some(end_now) = span_end(robot, chan_id, start) else {
+            return Err("通道已下架".to_string());
         };
-        if cancelled {
+        if table.lock().unwrap().cancel {
             return Err("取消".to_string());
         }
-        if !alive {
-            return Err("通道已下架".to_string());
-        }
-        if written >= end - start {
-            break;
+        if written >= end_now - start {
+            break; // 写满当前（可能被切小过的）终点
         }
         // 自适应预算：爬坡期（首帧未到）按 TTFB_BUDGET 快速下架滞留者；传输期按节奏自校准。
         let budget = if meter.has_samples() {
@@ -597,33 +663,37 @@ async fn download_span(
                 if d.is_empty() {
                     continue;
                 }
-                let n = (d.len() as u64).min(end - start - written) as usize;
-                // 持表锁校验通道仍在再写盘：来源下架清空通道后，旧通道绝不继续写已被回队的片。
-                {
-                    let mut t = table.lock().unwrap();
-                    if !chan_alive(&t, idx, chan_id) {
+                // 持 robot 锁校验通道仍在再写盘；终点用本帧开头重读的 end_now 钳制，不越被切后的界。
+                let n = {
+                    let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
+                    if !chan_alive(&s, chan_id) {
                         return Err("通道已下架".to_string());
                     }
-                    file.write_all(&d[..n])
-                        .map_err(|e| format!("写盘失败: {e}"))?;
-                    t.sources[idx].done += n as u64;
-                    if let Some(c) = chan_mut(&mut t, idx, chan_id) {
-                        c.in_flight = end.saturating_sub(start + written + n as u64); // 在途字节：事件写
+                    let n = (d.len() as u64).min(end_now.saturating_sub(start + written)) as usize;
+                    if n == 0 {
+                        continue; // 切尾后已写满新终点：丢弃这帧多余字节
                     }
-                }
+                    file.write_all(&d[..n]).map_err(|e| format!("写盘失败: {e}"))?;
+                    s.done += n as u64;
+                    if let Some(c) = chan_mut(&mut s, chan_id) {
+                        c.in_flight = end_now.saturating_sub(start + written + n as u64);
+                    }
+                    n
+                };
                 meter.record(d.len() as u64); // 数据包到达：大小+时刻入轴
                 written += n as u64;
                 TOTAL_DONE.fetch_add(n as u64, Ordering::Relaxed);
             }
             Ok(Some(Err(e))) => return Err(format!("流错误: {e}")),
             Ok(None) => {
-                if written >= end - start {
+                let e_now = span_end(robot, chan_id, start).unwrap_or(end_now);
+                if written >= e_now - start {
                     break;
                 }
                 return Err("流提前结束".to_string());
             }
             Err(_) => {
-                // 火警：静默超预算 = 异常定案。meter 烙警报+封板；片回队统一在调用方（单点，防二次回队抢别人的片）。
+                // 火警：静默超预算 = 异常定案。片回队统一在调用方（单点，防二次回队抢别人的片）。
                 let reason = format!("静默超预算 {}ms", budget.as_millis());
                 meter.seal();
                 (log)(&format!(
@@ -633,37 +703,23 @@ async fn download_span(
                 return Err(reason);
             }
         }
-        if written >= end - start {
-            break;
-        }
     }
     // 区间读满即片完成：连接保持复用，错误路径已在上方直接返回。
     let _ = file.flush();
     meter.seal();
-    // 事件写档案：T2 爬坡 + 鲁棒速度（近期片中位速率，离群剔除后取中位）；在途清零。
-    let mut speed_out = 0.0;
+    // 把这条封板的时间轴留给机器人——空闲也留着，被问速度时现算 robust_rate。
+    // T2 首帧爬坡写回本来源（加速器的 Ramp_fast 要用）；在途清零。速度不进表。
     {
-        let mut t = table.lock().unwrap();
-        let src = &mut t.sources[idx];
+        let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(first_ms) = meter.first_frame_ms() {
-            src.t2_ms = first_ms;
+            s.t2_ms = first_ms;
         }
-        let (med, _) = meter.robust_rate();
-        if med > 0.0 {
-            src.rates.push(med);
-            if src.rates.len() > 3 {
-                src.rates.remove(0);
-            }
-            let mut rs = src.rates.clone();
-            rs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            src.speed = rs[rs.len() / 2];
-            speed_out = src.speed;
-        }
-        if let Some(c) = chan_mut(&mut t, idx, chan_id) {
+        if let Some(c) = chan_mut(&mut s, chan_id) {
             c.in_flight = 0;
+            c.last_meter = Some(meter);
         }
     }
-    Ok(speed_out)
+    Ok(())
 }
 
 enum PhaseA {
@@ -675,24 +731,40 @@ enum PhaseA {
 /// 来源协调线程：拨号 → 抢探大小 → 206 后把连接交给第 0 条通道子任务，自己只管本来源通道：
 /// 收派发器通知（新建通道 / 转发给已有通道）、收通道子任务退出结果、失败时统一收口回队。
 async fn source_worker(
-    idx: usize,
+    _idx: usize,
     label0: String,
     kind: SourceKind,
     save_dir: String,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<DispatchMsg>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<RobotMsg>,
     table: Arc<Mutex<TaskTable>>,
     log: LogFn,
 ) {
-    // 退出即销活：无论拨号成功与否、探大小/下载哪条路径 return，都减一，主循环不会误判。
-    struct AliveGuard(Arc<Mutex<TaskTable>>, usize);
+    // 退出即销活：减全局计数；alive 细节归机器人自己，表里不留。
+    struct AliveGuard(Arc<Mutex<TaskTable>>);
     impl Drop for AliveGuard {
         fn drop(&mut self) {
             let mut t = self.0.lock().unwrap();
-            t.sources[self.1].alive = false;
             t.alive_workers = t.alive_workers.saturating_sub(1);
         }
     }
-    let _alive = AliveGuard(table.clone(), idx);
+    let _alive = AliveGuard(table.clone());
+
+    // 机器人自己攥状态；通道子任务共享这份 Arc。
+    let robot = Arc::new(Mutex::new(RobotState {
+        label: label0.clone(),
+        base_url: String::new(),
+        done: 0,
+        alive: false,
+        dying: false,
+        t1_ms: 0,
+        t2_ms: 0,
+        chans: Vec::new(),
+    }));
+    // 被问就现查现回——不读任何共享表里的来源状态。
+    {
+        let mut r = robot.lock().unwrap_or_else(|e| e.into_inner());
+        r.base_url = kind.initial_url();
+    }
 
     let original_url = kind.initial_url();
     let mut url = original_url.clone();
@@ -727,15 +799,19 @@ async fn source_worker(
             return; // 别的来源已切流式：本线程自毁
         }
         let chan_id = CHAN_SEQ.fetch_add(1, Ordering::Relaxed);
-        t.sources[idx].label = label.clone();
-        t.sources[idx].alive = true;
-        t.sources[idx].t1_ms = t1_ms;
-        t.sources[idx].chans.push(ChanStat {
-            id: chan_id,
-            state: ChanState::Idle,
-            in_flight: 0,
-            spans: Vec::new(),
-        });
+        {
+            let mut r = robot.lock().unwrap_or_else(|e| e.into_inner());
+            r.label = label.clone();
+            r.alive = true;
+            r.t1_ms = t1_ms;
+            r.chans.push(ChanStat {
+                id: chan_id,
+                state: ChanState::Idle,
+                in_flight: 0,
+                spans: Vec::new(),
+                last_meter: None,
+            });
+        }
         t.built_count += 1; // 建连成功，登记为现成通道
         my_chan_id = chan_id;
     }
@@ -823,7 +899,6 @@ async fn source_worker(
                             &original_url,
                             &save_dir,
                             &table,
-                            idx,
                             &log,
                         )
                         .await;
@@ -873,7 +948,8 @@ async fn source_worker(
         let mut t = table.lock().unwrap();
         let r = t.pending.pop_front();
         if let Some(span) = r {
-            if let Some(c) = chan_mut(&mut t, idx, my_chan_id) {
+            let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = chan_mut(&mut s, my_chan_id) {
                 c.spans.push(span);
             }
         }
@@ -883,27 +959,30 @@ async fn source_worker(
         r
     };
 
-    // 本来源协调线程持有全部通道子任务与其任务发送口。
+    // 本来源机器人持有全部通道子任务与其任务发送口。
     let mut js: tokio::task::JoinSet<(u64, ChanExit)> = tokio::task::JoinSet::new();
     let (tx0, rx0) = tokio::sync::mpsc::unbounded_channel::<Span>();
     let mut channels: Vec<(u64, tokio::sync::mpsc::UnboundedSender<Span>)> =
         vec![(my_chan_id, tx0.clone())];
     js.spawn(channel_task(
-        idx,
         my_chan_id,
         conn,
         url,
         rx0,
         table.clone(),
+        robot.clone(),
         label.clone(),
         log.clone(),
     ));
     if let Some(span) = initial_span {
         if tx0.send(span).is_err() {
+            let spans = {
+                let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
+                chan_mut(&mut s, my_chan_id)
+                    .map(|c| std::mem::take(&mut c.spans))
+                    .unwrap_or_default()
+            };
             let mut t = table.lock().unwrap();
-            let spans = chan_mut(&mut t, idx, my_chan_id)
-                .map(|c| std::mem::take(&mut c.spans))
-                .unwrap_or_default();
             for r in spans {
                 t.pending.push_back(r);
             }
@@ -912,7 +991,7 @@ async fn source_worker(
     }
 
     enum SrcEv {
-        Msg(DispatchMsg),
+        Msg(RobotMsg),
         Exit(Result<(u64, ChanExit), tokio::task::JoinError>),
         Tick,
     }
@@ -930,52 +1009,96 @@ async fn source_worker(
             }
         };
         match ev {
-            SrcEv::Msg(m) => {
+            SrcEv::Msg(RobotMsg::Probe(reply)) => {
+                // 被问：现查自己的第一手状态回执，不读共享表。
+                let report = robot.lock().unwrap_or_else(|e| e.into_inner()).report();
+                let _ = reply.send(report);
+            }
+            SrcEv::Msg(RobotMsg::CutTail { chan_id, start, new_end, ack }) => {
+                // 加速器切尾：只缩本机器人该片终点，下载循环每帧重读即见。
+                {
+                    let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(c) = chan_mut(&mut s, chan_id) {
+                        if let Some(span) = c.spans.iter_mut().find(|(a, _)| *a == start) {
+                            if new_end > start && new_end < span.1 {
+                                span.1 = new_end;
+                            }
+                        }
+                    }
+                }
+                let _ = ack.send(());
+            }
+            SrcEv::Msg(RobotMsg::Retire(ack)) => {
+                // 加速器筛选淘汰：片原样回队、撤销本来源所有通道、线程退出（AliveGuard 减活）。
+                let _ = ack.send(());
+                let spans = retire_source(&mut robot.lock().unwrap_or_else(|e| e.into_inner()));
+                {
+                    let mut t = table.lock().unwrap();
+                    for r in spans {
+                        t.pending.push_back(r);
+                    }
+                    t.bell.notify_waiters();
+                }
+                (log)(&format!("[加速器] {label} 速度不达标, 来源退役, 片回队"));
+                js.abort_all();
+                return;
+            }
+            SrcEv::Msg(RobotMsg::Dispatch(m)) => {
                 match m.target {
                     DispatchTarget::NewChannel => {
-                        let base_url = table.lock().unwrap().sources[idx].base_url.clone();
+                        let base_url = robot
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .base_url
+                            .clone();
                         let new_id = CHAN_SEQ.fetch_add(1, Ordering::Relaxed);
                         let accepted = {
-                            let mut t = table.lock().unwrap();
-                            if t.cancel
-                                || t.streaming
-                                || t.sources[idx].dying
-                                || t.sources[idx]
-                                    .chans
-                                    .iter()
-                                    .any(|c| c.state == ChanState::Dial)
+                            let cancel_streaming = {
+                                let t = table.lock().unwrap();
+                                t.cancel || t.streaming
+                            };
+                            let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
+                            if cancel_streaming
+                                || s.dying
+                                || s.chans.iter().any(|c| c.state == ChanState::Dial)
                             {
-                                t.pending.push_back(m.span);
                                 false
                             } else {
-                                t.sources[idx].chans.push(ChanStat {
+                                s.chans.push(ChanStat {
                                     id: new_id,
                                     state: ChanState::Dial,
                                     in_flight: m.span.1.saturating_sub(m.span.0),
                                     spans: vec![m.span],
+                                    last_meter: None,
                                 });
                                 true
                             }
                         };
-                        if accepted {
+                        if !accepted {
+                            table.lock().unwrap().pending.push_back(m.span);
+                        } else {
                             let (tx, crx) = tokio::sync::mpsc::unbounded_channel::<Span>();
                             channels.push((new_id, tx.clone()));
                             js.spawn(channel_task(
-                                idx,
                                 new_id,
                                 None,
                                 base_url,
                                 crx,
                                 table.clone(),
+                                robot.clone(),
                                 label.clone(),
                                 log.clone(),
                             ));
                             if tx.send(m.span).is_err() {
+                                let spans = {
+                                    let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
+                                    let sp = chan_mut(&mut s, new_id)
+                                        .map(|c| std::mem::take(&mut c.spans))
+                                        .unwrap_or_default();
+                                    s.chans.retain(|c| c.id != new_id);
+                                    sp
+                                };
                                 let mut t = table.lock().unwrap();
-                                let spans = chan_mut(&mut t, idx, new_id)
-                                    .map(|c| std::mem::take(&mut c.spans))
-                                    .unwrap_or_default();
-                                t.sources[idx].chans.retain(|c| c.id != new_id);
                                 for r in spans {
                                     t.pending.push_back(r);
                                 }
@@ -994,10 +1117,14 @@ async fn source_worker(
                         let mut done = false;
                         if let Some(sender) = sender {
                             added = {
-                                let mut t = table.lock().unwrap();
-                                if t.cancel || t.streaming || t.sources[idx].dying {
+                                let cancel_streaming = {
+                                    let t = table.lock().unwrap();
+                                    t.cancel || t.streaming
+                                };
+                                let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
+                                if cancel_streaming || s.dying {
                                     false
-                                } else if let Some(c) = chan_mut(&mut t, idx, chan_id) {
+                                } else if let Some(c) = chan_mut(&mut s, chan_id) {
                                     if c.state == ChanState::Dial || c.spans.len() >= 2 {
                                         false
                                     } else {
@@ -1017,12 +1144,13 @@ async fn source_worker(
                             }
                         }
                         if !done {
-                            let mut t = table.lock().unwrap();
                             if added {
-                                if let Some(c) = chan_mut(&mut t, idx, chan_id) {
+                                let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(c) = chan_mut(&mut s, chan_id) {
                                     c.spans.retain(|r| *r != m.span);
                                 }
                             }
+                            let mut t = table.lock().unwrap();
                             t.pending.push_back(m.span);
                             t.bell.notify_waiters();
                         }
@@ -1033,34 +1161,41 @@ async fn source_worker(
             SrcEv::Exit(Ok((chan_id, exit))) => match exit {
                 ChanExit::DialFailed(reason) => {
                     channels.retain(|(id, _)| *id != chan_id);
-                    let n = {
-                        let mut t = table.lock().unwrap();
-                        let spans = chan_mut(&mut t, idx, chan_id)
+                    let spans = {
+                        let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
+                        let sp = chan_mut(&mut s, chan_id)
                             .map(|c| std::mem::take(&mut c.spans))
                             .unwrap_or_default();
-                        t.sources[idx].chans.retain(|c| c.id != chan_id);
-                        let n = spans.len();
-                        for r in spans {
-                            t.pending.push_back(r);
-                        }
-                        t.bell.notify_waiters();
-                        n
+                        s.chans.retain(|c| c.id != chan_id);
+                        sp
                     };
+                    let n = spans.len();
+                    let mut t = table.lock().unwrap();
+                    for r in spans {
+                        t.pending.push_back(r);
+                    }
+                    t.bell.notify_waiters();
                     (log)(&format!(
                         "[扩容] 通道#{chan_id} {label} ❌ {reason}, 摘除通道, {n} 片回队"
                     ));
                 }
                 ChanExit::DownloadFailed(reason) => {
                     let mut extra = Vec::new();
-                    while let Ok(m) = rx.try_recv() {
-                        extra.push(m.span);
+                    while let Ok(msg) = rx.try_recv() {
+                        if let RobotMsg::Dispatch(m) = msg {
+                            extra.push(m.span);
+                        }
                     }
-                    let n = {
-                        let mut t = table.lock().unwrap();
-                        let n = requeue_source(&mut t, idx, extra);
-                        t.bell.notify_waiters();
-                        n
-                    };
+                    let spans = retire_source(
+                        &mut robot.lock().unwrap_or_else(|e| e.into_inner()),
+                    );
+                    let all: Vec<Span> = spans.into_iter().chain(extra).collect();
+                    let n = all.len();
+                    let mut t = table.lock().unwrap();
+                    for r in all {
+                        t.pending.push_back(r);
+                    }
+                    t.bell.notify_waiters();
                     (log)(&format!(
                         "[来源] {label} 通道#{chan_id} 片中断: {reason}, 来源下架, {n} 片回队"
                     ));
@@ -1069,13 +1204,19 @@ async fn source_worker(
                 }
                 ChanExit::Stopped => {
                     channels.retain(|(id, _)| *id != chan_id);
-                    let mut t = table.lock().unwrap();
-                    if !(t.cancel || t.streaming || t.sources[idx].dying) {
-                        let spans = chan_mut(&mut t, idx, chan_id)
+                    let cancel_streaming = {
+                        let t = table.lock().unwrap();
+                        t.cancel || t.streaming
+                    };
+                    let mut s = robot.lock().unwrap_or_else(|e| e.into_inner());
+                    if !cancel_streaming && !s.dying {
+                        let spans = chan_mut(&mut s, chan_id)
                             .map(|c| std::mem::take(&mut c.spans))
                             .unwrap_or_default();
-                        t.sources[idx].chans.retain(|c| c.id != chan_id);
+                        s.chans.retain(|c| c.id != chan_id);
                         if !spans.is_empty() {
+                            drop(s);
+                            let mut t = table.lock().unwrap();
                             for r in spans {
                                 t.pending.push_back(r);
                             }
@@ -1086,15 +1227,21 @@ async fn source_worker(
             },
             SrcEv::Exit(Err(e)) => {
                 let mut extra = Vec::new();
-                while let Ok(m) = rx.try_recv() {
-                    extra.push(m.span);
+                while let Ok(msg) = rx.try_recv() {
+                    if let RobotMsg::Dispatch(m) = msg {
+                        extra.push(m.span);
+                    }
                 }
-                let n = {
-                    let mut t = table.lock().unwrap();
-                    let n = requeue_source(&mut t, idx, extra);
-                    t.bell.notify_waiters();
-                    n
-                };
+                let spans = retire_source(
+                    &mut robot.lock().unwrap_or_else(|e| e.into_inner()),
+                );
+                let all: Vec<Span> = spans.into_iter().chain(extra).collect();
+                let n = all.len();
+                let mut t = table.lock().unwrap();
+                for r in all {
+                    t.pending.push_back(r);
+                }
+                t.bell.notify_waiters();
                 (log)(&format!(
                     "[来源] {label} 通道任务异常: {e}, 来源下架, {n} 片回队"
                 ));
@@ -1102,11 +1249,12 @@ async fn source_worker(
                 return;
             }
             SrcEv::Tick => {
-                let stop = {
+                let cancel_streaming = {
                     let t = table.lock().unwrap();
-                    t.cancel || t.streaming || t.sources[idx].dying
+                    t.cancel || t.streaming
                 };
-                if stop {
+                let dying = robot.lock().unwrap_or_else(|e| e.into_inner()).dying;
+                if cancel_streaming || dying {
                     break;
                 }
             }
@@ -1118,12 +1266,12 @@ async fn source_worker(
 /// 通道子任务：一条常驻 h1 连接 + 一个任务接收口；从接收口收区间下载，
 /// 片完置待机等下一片，消息通道自然排队；失败把结果交回来源协调线程。
 async fn channel_task(
-    idx: usize,
     chan_id: u64,
     initial_conn: Option<upstream::H1Sender>,
     base_url: String,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Span>,
     table: Arc<Mutex<TaskTable>>,
+    robot: Arc<Mutex<RobotState>>,
     label: String,
     log: LogFn,
 ) -> (u64, ChanExit) {
@@ -1136,8 +1284,12 @@ async fn channel_task(
                 Err(e) => return (chan_id, ChanExit::DialFailed(format!("建连失败: {e}"))),
             };
             let alive = {
-                let t = table.lock().unwrap();
-                !t.cancel && !t.streaming && chan_alive(&t, idx, chan_id)
+                let cancel_streaming = {
+                    let t = table.lock().unwrap();
+                    t.cancel || t.streaming
+                };
+                let s = robot.lock().unwrap_or_else(|e| e.into_inner());
+                !cancel_streaming && chan_alive(&s, chan_id)
             };
             if !alive {
                 return (chan_id, ChanExit::Stopped);
@@ -1148,12 +1300,16 @@ async fn channel_task(
             };
             let t1_ms = t1.elapsed().as_millis() as u64;
             {
-                let mut t = table.lock().unwrap();
-                if t.cancel || t.streaming || !chan_alive(&t, idx, chan_id) {
+                let cancel_streaming = {
+                    let t = table.lock().unwrap();
+                    t.cancel || t.streaming
+                };
+                let mut r = robot.lock().unwrap_or_else(|e| e.into_inner());
+                if cancel_streaming || !chan_alive(&r, chan_id) {
                     return (chan_id, ChanExit::Stopped);
                 }
-                t.sources[idx].t1_ms = t1_ms;
-                if let Some(c) = chan_mut(&mut t, idx, chan_id) {
+                r.t1_ms = t1_ms;
+                if let Some(c) = chan_mut(&mut r, chan_id) {
                     c.state = ChanState::Idle;
                 }
             }
@@ -1169,30 +1325,40 @@ async fn channel_task(
         };
         let (start, end) = span;
         {
-            let mut t = table.lock().unwrap();
-            if t.cancel || t.streaming || !chan_alive(&t, idx, chan_id) {
+            let cancel_streaming = {
+                let t = table.lock().unwrap();
+                t.cancel || t.streaming
+            };
+            let mut r = robot.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel_streaming || !chan_alive(&r, chan_id) {
                 return (chan_id, ChanExit::Stopped);
             }
-            if let Some(c) = chan_mut(&mut t, idx, chan_id) {
+            if let Some(c) = chan_mut(&mut r, chan_id) {
                 c.state = ChanState::Busy;
                 c.in_flight = end.saturating_sub(start);
             }
         }
-        match download_span(&mut conn, &mut url, start, end, &table, idx, chan_id, &log).await {
-            Ok(_speed) => {
-                let mut t = table.lock().unwrap();
-                if chan_mut(&mut t, idx, chan_id).is_none() {
+        match download_span(&mut conn, &mut url, start, end, &table, &robot, chan_id, &log).await {
+            Ok(()) => {
+                let still = {
+                    let mut r = robot.lock().unwrap_or_else(|e| e.into_inner());
+                    match chan_mut(&mut r, chan_id) {
+                        None => false,
+                        Some(c) => {
+                            c.spans.retain(|s| *s != span);
+                            c.state = ChanState::Idle;
+                            c.in_flight = 0;
+                            true
+                        }
+                    }
+                };
+                if !still {
                     return (chan_id, ChanExit::Stopped);
-                }
-                if let Some(c) = chan_mut(&mut t, idx, chan_id) {
-                    c.spans.retain(|r| *r != span);
-                    c.state = ChanState::Idle;
-                    c.in_flight = 0;
                 }
                 (log)(&format!(
                     "[来源] {label} 通道#{chan_id} 片完成 [{start}, {end})"
                 ));
-                t.bell.notify_waiters();
+                table.lock().unwrap().bell.notify_waiters();
             }
             Err(e) => return (chan_id, ChanExit::DownloadFailed(e)),
         }
@@ -1209,89 +1375,290 @@ impl Drop for WorkerGuard {
     }
 }
 
-/// 派发器：只算三式 ECT、从待派队列弹一个区间、往中选来源的指令通道发一条通知。
+/// 问一圈机器人拿第一手状态；超时/退出的机器人这轮当不存在。
+async fn ask_robots(handles: &[tokio::sync::mpsc::UnboundedSender<RobotMsg>]) -> Vec<Option<RobotReport>> {
+    let mut asks = Vec::with_capacity(handles.len());
+    for h in handles {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if h.send(RobotMsg::Probe(tx)).is_ok() {
+            asks.push(rx);
+        } else {
+            asks.push(tokio::sync::oneshot::channel::<RobotReport>().1);
+        }
+    }
+    let mut out = Vec::with_capacity(asks.len());
+    for rx in asks {
+        out.push(
+            tokio::time::timeout(Duration::from_millis(ASK_TIMEOUT_MS), rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok()),
+        );
+    }
+    out
+}
+
+/// 派发器：问一圈机器人拿第一手速度/在途，按三式 ECT 取最小派片。
 /// ect(空闲)=片÷速度+T2；ect(忙碌)=(片+在途)÷速度+T2；ect(新建)=片÷速度+T1+T2。
-/// 不碰通道列表、不建通道、不起任务；每轮最多发一条通知，来源落账后敲钟再派下一条。
-fn dispatch_free(table: &Arc<Mutex<TaskTable>>, log: &LogFn) {
-    let mut t = table.lock().unwrap();
-    if !t.dispatch_era {
+async fn dispatch_free(
+    table: &Arc<Mutex<TaskTable>>,
+    handles: &[tokio::sync::mpsc::UnboundedSender<RobotMsg>],
+    log: &LogFn,
+) {
+    let (span, ready) = {
+        let t = table.lock().unwrap();
+        (t.pending.front().copied(), t.dispatch_era && !t.cancel && !t.streaming)
+    };
+    if !ready {
         return;
     }
-    let Some(span) = t.pending.front().copied() else {
+    let Some(span) = span else {
         return;
     };
     let piece = span.1.saturating_sub(span.0);
+    let reports = ask_robots(handles).await;
     enum Pick {
         Chan(usize, u64),
         New(usize),
     }
-    let total_chans: usize = t.sources.iter().map(|s| s.chans.len()).sum();
+    let total_chans: usize = reports
+        .iter()
+        .flatten()
+        .map(|r| r.chans.len())
+        .sum();
     let mut best: Option<(f64, Pick)> = None;
-    for (i, src) in t.sources.iter().enumerate() {
-        if !src.alive || src.dying || src.speed <= 0.0 {
-            continue; // 出局 / 死刑待收拾 / 速度未知（首片未完）
+    for (i, rep) in reports.iter().enumerate() {
+        let Some(rep) = rep else { continue };
+        if !rep.alive || rep.dying {
+            continue;
         }
-        let dialing = src.chans.iter().any(|c| c.state == ChanState::Dial);
-        for c in &src.chans {
+        let dialing = rep.chans.iter().any(|c| c.state == ChanState::Dial);
+        for c in &rep.chans {
+            // 速度取这条通道 last_meter 现算值；无样本(0)的通道不参选。
+            if c.speed <= 0.0 {
+                continue;
+            }
             let ect = match c.state {
                 ChanState::Dial => continue,
                 ChanState::Idle => {
                     if !c.spans.is_empty() {
                         continue;
                     }
-                    piece as f64 / src.speed + src.t2_ms as f64
+                    piece as f64 / c.speed + rep.t2_ms as f64
                 }
                 ChanState::Busy => {
-                    // 忙碌通道最多排一个队：spans.len()==1 是当前片，队列满则不再派
                     if c.spans.len() != 1 {
                         continue;
                     }
-                    (piece as f64 + c.in_flight as f64) / src.speed + src.t2_ms as f64
+                    (piece as f64 + c.in_flight as f64) / c.speed + rep.t2_ms as f64
                 }
             };
             if best.as_ref().map_or(true, |(e, _)| ect < *e) {
                 best = Some((ect, Pick::Chan(i, c.id)));
             }
         }
-        // 新建候选：该来源没有在建通道时才参选（防同源无限堆通道）；全局硬帽 MAX_K。
         if !dialing && total_chans < MAX_K {
-            let ect = piece as f64 / src.speed + (src.t1_ms + src.t2_ms) as f64;
-            if best.as_ref().map_or(true, |(e, _)| ect < *e) {
-                best = Some((ect, Pick::New(i)));
+            // 新建候选用本来源速度：取它最快通道的现算速度（没有则用 0 不参选）。
+            let src_speed = rep
+                .chans
+                .iter()
+                .filter(|c| c.speed > 0.0)
+                .map(|c| c.speed)
+                .fold(0.0f64, f64::max);
+            if src_speed > 0.0 {
+                let ect = piece as f64 / src_speed + (rep.t1_ms + rep.t2_ms) as f64;
+                if best.as_ref().map_or(true, |(e, _)| ect < *e) {
+                    best = Some((ect, Pick::New(i)));
+                }
             }
         }
     }
     let Some((_, pick)) = best else {
         return;
     };
-    let (tx, target, logmsg) = match pick {
+    let (target, logmsg) = match pick {
         Pick::Chan(i, chan_id) => {
-            let s = &t.sources[i];
+            let label = reports[i].as_ref().map(|r| r.label()).unwrap_or_default();
             (
-                s.tx.clone(),
                 DispatchTarget::Channel(chan_id),
-                format!(
-                    "[派发] 片 [{}, {}) → {} 通道#{}",
-                    span.0, span.1, s.label, chan_id
-                ),
+                format!("[派发] 片 [{}, {}) → {} 通道#{}", span.0, span.1, label, chan_id),
             )
         }
         Pick::New(i) => {
-            let s = &t.sources[i];
+            let label = reports[i].as_ref().map(|r| r.label()).unwrap_or_default();
             (
-                s.tx.clone(),
                 DispatchTarget::NewChannel,
-                format!(
-                    "[扩容] 片 [{}, {}) 新建通道 → {}",
-                    span.0, span.1, s.label
-                ),
+                format!("[扩容] 片 [{}, {}) 新建通道 → {}", span.0, span.1, label),
             )
         }
     };
-    if tx.send(DispatchMsg { span, target }).is_ok() {
-        t.pending.pop_front();
+    let i = match pick {
+        Pick::Chan(i, _) => i,
+        Pick::New(i) => i,
+    };
+    if handles[i].send(RobotMsg::Dispatch(DispatchMsg { span, target })).is_ok() {
+        let mut t = table.lock().unwrap();
+        // 只对仍等同于队首的这片 pop，避免竞态下弹走别人的片。
+        if t.pending.front() == Some(&span) {
+            t.pending.pop_front();
+        }
         (log)(&logmsg);
     }
+}
+
+/// 加速器：起跑就位 3s 后触发一次。
+/// 第一步按速度筛来源：全场有速度来源取最快通道速度，V_fast 为全场最大，
+/// 速度不在 [0.6·V_fast, V_fast] 的来源自裁（片回队、线程退出）。速度=0 的归 TTFB 下架，不进筛选。
+/// 第二步切尾：留下的来源里按 ECT 最大选被切通道，切量 = 剩余×被切速度÷V_fast，
+/// 一次批量切到 32−n 刀封顶，尾片一次回队。
+async fn accelerate(
+    table: &Arc<Mutex<TaskTable>>,
+    handles: &[tokio::sync::mpsc::UnboundedSender<RobotMsg>],
+    log: &LogFn,
+) {
+    let reports = ask_robots(handles).await;
+
+    // 每个来源取它最快通道的速度（只认 Busy 且有速度的通道）；速度=0 的不进筛选。
+    let mut src_speed: Vec<f64> = vec![0.0; reports.len()];
+    for (i, rep) in reports.iter().enumerate() {
+        let Some(rep) = rep else { continue };
+        if !rep.alive || rep.dying {
+            continue;
+        }
+        src_speed[i] = rep
+            .chans
+            .iter()
+            .filter(|c| c.state == ChanState::Busy && c.speed > 0.0)
+            .map(|c| c.speed)
+            .fold(0.0f64, f64::max);
+    }
+    let v_fast = src_speed.iter().copied().fold(0.0f64, f64::max);
+    if v_fast <= 0.0 {
+        return;
+    }
+
+    // 第一步：速度不达标（< 0.6·V_fast，且 >0 已在上面筛掉 0）的来源自裁。
+    let floor = 0.6 * v_fast;
+    let mut retired = 0usize;
+    for (i, &s) in src_speed.iter().enumerate() {
+        if s == 0.0 || s >= floor {
+            continue; // 没速度的交给 TTFB；达标或不低于下界的留下
+        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if handles[i]
+            .send(RobotMsg::Retire(reply_tx))
+            .is_err()
+            || tokio::time::timeout(Duration::from_millis(ASK_TIMEOUT_MS), reply_rx)
+                .await
+                .is_err()
+        {
+            continue;
+        }
+        retired += 1;
+    }
+
+    // 第二步：留下的来源（速度达标或全场最快）里，汇集忙碌且有速度的通道。
+    let mut holders: Vec<(usize, ChanReport)> = Vec::new();
+    for (i, rep) in reports.iter().enumerate() {
+        if src_speed[i] == 0.0 || src_speed[i] < floor {
+            continue; // 被淘汰/没速度的来源，其通道不参与切
+        }
+        let Some(rep) = rep else { continue };
+        if !rep.alive || rep.dying {
+            continue;
+        }
+        for c in &rep.chans {
+            if c.state == ChanState::Busy && c.speed > 0.0 {
+                holders.push((i, c.clone()));
+            }
+        }
+    }
+    if holders.is_empty() {
+        if retired > 0 {
+            (log)(&format!("[加速器] 3s 到点, 淘汰 {retired} 个慢来源, 无通道可切"));
+        }
+        return;
+    }
+
+    let cap = table.lock().unwrap().accel_cuts;
+    let max_cuts = 32usize.saturating_sub(table.lock().unwrap().built_count);
+    let budget = max_cuts.saturating_sub(cap);
+    if budget == 0 {
+        return;
+    }
+
+    let mut cuts = 0usize;
+    let mut tail_spans: Vec<Span> = Vec::new();
+    while cuts < budget {
+        // 选 ECT 最大 = 在途÷速度 最大者（忙碌通道，爬坡已过不加 T2）。
+        let mut pick: Option<usize> = None;
+        for (k, (_, c)) in holders.iter().enumerate() {
+            let ect = c.in_flight as f64 / c.speed;
+            if pick.map_or(true, |p| ect > holders[p].1.in_flight as f64 / holders[p].1.speed) {
+                pick = Some(k);
+            }
+        }
+        let Some(k) = pick else { break };
+        let (src_i, c) = &holders[k];
+        let v_slow = c.speed;
+        let Some(&(start, end)) = c.spans.first() else {
+            holders.remove(k);
+            continue;
+        };
+        let remaining = c.in_flight.min(end.saturating_sub(start));
+        // 切量公式：C = 剩余 × 被切通道速度 ÷ 全场最快速度。
+        let c_bytes = remaining as f64 * v_slow / v_fast;
+        // 不能切进已写区：cut < remaining 保证 new_end > 已写位置。
+        let cut = (c_bytes as u64).min(remaining.saturating_sub(1));
+        if cut == 0 {
+            holders.remove(k);
+            continue;
+        }
+        let new_end = end - cut;
+        // 改机器人里该片终点（切尾缩段）；等 ack 确认生效再回队尾片。
+        {
+            let tx = &handles[*src_i];
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            if tx
+                .send(RobotMsg::CutTail {
+                    chan_id: c.id,
+                    start,
+                    new_end,
+                    ack: reply_tx,
+                })
+                .is_err()
+                || tokio::time::timeout(Duration::from_millis(ASK_TIMEOUT_MS), reply_rx)
+                    .await
+                    .is_err()
+            {
+                holders.remove(k);
+                continue;
+            }
+        }
+        tail_spans.push((new_end, end));
+        // 用切后剩余更新这条候选，下一轮按新 ECT 重选（速度不重测）。
+        if let Some((_, cc)) = holders.get_mut(k) {
+            cc.in_flight = remaining - cut;
+            if let Some(sp) = cc.spans.first_mut() {
+                sp.1 = new_end;
+            }
+        }
+        cuts += 1;
+    }
+    // 尾片一次回队、一次敲钟；刀数累加。
+    {
+        let mut t = table.lock().unwrap();
+        for s in tail_spans {
+            t.pending.push_back(s);
+        }
+        t.accel_cuts += cuts;
+        t.bell.notify_waiters();
+    }
+    (log)(&format!(
+        "[加速器] 3s 到点, 淘汰 {retired} 慢来源, 切 {cuts} 刀 (累计 {}/{})",
+        cap + cuts,
+        max_cuts
+    ));
 }
 
 /// 新的分段编排入口。
@@ -1315,26 +1682,16 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
     if probe::has_token(url) {
         (log)("[下载器] 链接带 token, 只走直连");
     }
-    let mut source_rxs = Vec::new();
+    // 每个机器人一条电话线：run 本地持有发送口集合，交派发器/加速器/UI，不进表。
+    let mut robot_txs: Vec<tokio::sync::mpsc::UnboundedSender<RobotMsg>> = Vec::new();
+    let mut robot_rxs: Vec<tokio::sync::mpsc::UnboundedReceiver<RobotMsg>> = Vec::new();
+    for _ in sources.iter() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        robot_txs.push(tx);
+        robot_rxs.push(rx);
+    }
     {
         let mut t = table.lock().unwrap();
-        for (label, kind) in sources.iter() {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            source_rxs.push(rx);
-            t.sources.push(SourceStat {
-                label: label.clone(),
-                base_url: kind.initial_url(),
-                done: 0,
-                alive: false,
-                t1_ms: 0,
-                t2_ms: 0,
-                speed: 0.0,
-                rates: Vec::new(),
-                chans: Vec::new(),
-                dying: false,
-                tx,
-            });
-        }
         // spawn 前先按来源数登记，避免主循环首拍 worker 还没建连就误判全灭。
         t.alive_workers = sources.len();
     }
@@ -1346,7 +1703,7 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
     let mut handles = Vec::new();
     for (idx, ((label, kind), rx)) in sources
         .into_iter()
-        .zip(source_rxs.into_iter())
+        .zip(robot_rxs.into_iter())
         .enumerate()
     {
         let t = table.clone();
@@ -1400,21 +1757,17 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                     ));
                 }
             }
-            // 派发器（主流程）：表时代结束（起步片领完）后，把待派区间按 ECT 发给最优来源。
-            dispatch_free(&table, &log);
+            // 派发器（主流程）：表时代结束（起步片领完）后，问一圈机器人按 ECT 派片。
+            dispatch_free(&table, &robot_txs, &log).await;
         }
-        let (stream_done, stream_error, stream_written, spans_ready, spans_settled, alive, total) = {
+        let reports = ask_robots(&robot_txs).await;
+        let (stream_done, stream_error, stream_written, spans_ready, alive, total) = {
             let t = table.lock().unwrap();
-            let settled = t.pending.is_empty()
-                && t.sources
-                    .iter()
-                    .all(|s| s.chans.iter().all(|c| c.spans.is_empty()));
             (
                 t.stream_done,
                 t.stream_error.clone(),
                 t.stream_written,
                 t.spans_ready,
-                settled,
                 t.alive_workers,
                 t.total.unwrap_or(0),
             )
@@ -1427,19 +1780,32 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                 s.percent = done as f64 / total as f64 * 100.0;
             }
             s.stage = if streaming || total > 0 { "下载中" } else { "探测大小" }.to_string();
-            s.channels = table
-                .lock()
-                .unwrap()
-                .sources
+            s.channels = reports
                 .iter()
-                .filter(|c| c.alive) // 面板只显示正在工作的来源：建连 ✅ 才上榜，出局/干完即消失
-                .map(|c| ChannelInfo {
-                    label: c.label.clone(),
-                    done: c.done,
-                    alive: c.alive,
+                .flatten()
+                .filter(|r| r.alive) // 面板只显示正在工作的来源
+                .map(|r| ChannelInfo {
+                    label: r.label.clone(),
+                    done: r.done,
+                    alive: r.alive,
                 })
                 .collect();
         });
+        // 加速器：起步分片切好那一刻起 3s，触发一次（不周期、不逐拍切）。
+        if !streaming {
+            let fire = {
+                let mut t = table.lock().unwrap();
+                if t.spans_ready && t.accel_at.is_none() {
+                    t.accel_at = Some(Instant::now());
+                }
+                let due = t.accel_at.map(|at| at.elapsed() >= Duration::from_secs(3)).unwrap_or(false);
+                due && !t.accel_done
+            };
+            if fire {
+                table.lock().unwrap().accel_done = true;
+                accelerate(&table, &robot_txs, &log).await;
+            }
+        }
         if streaming {
             if stream_done {
                 let _ = std::fs::remove_dir_all(cache::cache_dir());
@@ -1458,7 +1824,9 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                 });
                 return Ok(());
             }
-        } else if spans_ready && spans_settled && total > 0 && done >= total {
+        } else if spans_ready && total > 0 && done >= total {
+            // TOTAL_DONE 是实际落盘字节，达到 total 即文件完整，直接收尾合并。
+            // 不再附加 spans_settled：加速器切尾/回队的记账残留不该挡住已完成的文件。
             break;
         }
         if done > last_done {
