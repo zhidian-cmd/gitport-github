@@ -61,21 +61,30 @@ pub(crate) fn init(root: &Path, log: crate::util::LogFn) {
     let loaded = std::fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Doc>(&b).ok());
-    let mut g = lock(&INDEX);
-    match loaded {
-        Some(doc) => {
-            let n = doc.rows.len();
-            g.doc = doc;
-            log(&format!("[缓存] 索引载入 {n} 条"));
+    let mut rebuilt = false;
+    {
+        let mut g = lock(&INDEX);
+        match loaded {
+            Some(doc) => {
+                let n = doc.rows.len();
+                g.doc = doc;
+                log(&format!("[缓存] 索引载入 {n} 条"));
+            }
+            None => {
+                g.doc = rebuild(root);
+                let n = g.doc.rows.len();
+                rebuilt = true;
+                log(&format!("[缓存] 索引重建 {n} 条"));
+            }
         }
-        None => {
-            g.doc = rebuild(root);
-            let n = g.doc.rows.len();
-            log(&format!("[缓存] 索引重建 {n} 条"));
-        }
+        g.dirty_since = 0;
+        g.epoch = 0;
     }
-    g.dirty_since = 0;
-    g.epoch = 0;
+    // 重建出来的索引也要落一次盘（走 5 秒 debounce，不阻塞启动/退出），
+    // 否则每次启动都得重新扫盘。载入的索引本来就来自盘，无需再写。
+    if rebuilt {
+        schedule_flush();
+    }
 }
 
 /// 扫各夹层目录，读文件头 key(url) 重建；时间戳用文件 mtime 兜底。
