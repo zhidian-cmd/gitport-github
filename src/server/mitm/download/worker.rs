@@ -41,34 +41,49 @@ struct Span {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SrcState {
-    /// 通道待机：连接健在，等派发。
+enum ChanState {
+    /// 协调者待拨（派发器新建中标）。
+    Dial,
+    /// 待机：连接健在，等指派。
     Idle,
-    /// 忙碌：正在跑片。
+    /// 在途：正在跑片。
     Busy,
-    /// 出局：自毁/建连失败。
-    Dead,
 }
+
+/// 通道档案（派发器/调度拍读；子任务事件写）。
+struct ChanStat {
+    /// 全局通道号。
+    id: u64,
+    state: ChanState,
+    /// 在途字节（当前片剩余，帧循环事件写）。
+    in_flight: u64,
+    /// 派发器指派的片（含排队；子任务取走即清）。
+    assigned: Option<(u64, u64)>,
+    /// 当前片起点（片中断回队定位用）。
+    cur_span: Option<u64>,
+    /// 最近一片的 meter 轴号（2.5s 调度拍查速用，第一手）。
+    last_meter: Option<u64>,
+}
+
+static CHAN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct SourceStat {
     label: String,
     done: u64,
     alive: bool,
-    /// 通道状态（派发器 ECT 判据）。
-    state: SrcState,
-    /// T1 建连耗时 ms（拨号完成事件写入）。
+    /// T1 建连耗时 ms（最近一次拨号事件写）。
     t1_ms: u64,
-    /// T2 爬坡耗时 ms（首帧到达事件写入）。
+    /// T2 爬坡耗时 ms（最近一片首帧事件写）。
     t2_ms: u64,
-    /// 鲁棒速度 B/ms（近期片中位速率，离群剔除后取中位）。
+    /// 鲁棒速度 B/ms（近 3 片中位速率取中位，事件写）。
     speed: f64,
     /// 近期各片中位速率（≤3 条，算 speed 用）。
     rates: Vec<f64>,
-    /// 忙碌通道在途字节（当前片剩余，帧循环事件写入）。
-    in_flight: u64,
-    /// 派发器指派的片。
-    assigned: Option<(u64, u64)>,
-    /// 派发唤醒钟（指派时敲，线程醒来跑片）。
+    /// 通道群（一源多通道）。
+    chans: Vec<ChanStat>,
+    /// 来源死刑信号（任一通道警报触发，协调者收拾后自毁）。
+    dying: bool,
+    /// 派发唤醒钟（指派/新建/死刑时敲）。
     waker: Arc<tokio::sync::Notify>,
 }
 
@@ -205,6 +220,18 @@ async fn dial_h1(host: &str, log: &LogFn) -> Result<(Dialed, String), String> {
 
 /// h1 单发已退役：常驻通道复用走 upstream::h1_send_on，新拨走 h1_connect + h1_send_on。
 
+/// 片当前终点（切尾会缩段，跑片体每帧重读；须在未持有表锁时调用）。
+fn span_end(table: &Arc<Mutex<TaskTable>>, start: u64) -> u64 {
+    table
+        .lock()
+        .unwrap()
+        .spans
+        .iter()
+        .find(|s| s.start == start)
+        .map(|s| s.end)
+        .unwrap_or(start)
+}
+
 /// 探大小：复用待机连接发 256KB Range（复用失败降级新拨），遇真 3xx 才重拨重跑，拿到 total + 文件名即掐流（首包落盘）。
 async fn probe_size(
     conn: &mut Option<upstream::H1Sender>,
@@ -305,7 +332,7 @@ async fn download_span(
     let (mut file, have) =
         cache::open_part_append(start).map_err(|e| SpanErr::Net(format!("开分片失败: {e}")))?;
     let mut written = have;
-    if start + written >= end {
+    if start + written >= span_end(table, start) {
         return Ok(0.0);
     }
     // 万金油线程：发 → 对方让找别人就记新址、弃旧连接、新拨再发（上限 MAX_HOPS 防环）；
@@ -317,9 +344,16 @@ async fn download_span(
         let m;
         for _ in 0..MAX_HOPS {
             let cur = meter::open(&meter_label); // 每条腿开表；跳转腿零采样即弃
+            {
+                let mut t = table.lock().unwrap();
+                if let Some(c) = t.sources[idx].chans.first_mut() {
+                    c.last_meter = Some(cur.id);
+                }
+            }
+            let end_now = span_end(table, start); // 每跳重读:切尾缩段可见
             let r = match conn.as_mut() {
                 Some(s) => {
-                    let req = range_req(&url, start + written, end)
+                    let req = range_req(&url, start + written, end_now)
                         .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
                     match upstream::h1_send_on(s, req, HEAD_BUDGET).await {
                         Ok(r) => r,
@@ -333,7 +367,7 @@ async fn download_span(
                             let mut s = upstream::h1_connect(dialed)
                                 .await
                                 .map_err(|e| SpanErr::Net(format!("h1 握手失败: {e}")))?;
-                            let req = range_req(&url, start + written, end)
+                            let req = range_req(&url, start + written, end_now)
                                 .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
                             upstream::h1_send_on(&mut s, req, HEAD_BUDGET)
                                 .await
@@ -348,7 +382,7 @@ async fn download_span(
                     let mut s = upstream::h1_connect(dialed)
                         .await
                         .map_err(|e| SpanErr::Net(format!("h1 握手失败: {e}")))?;
-                    let req = range_req(&url, start + written, end)
+                    let req = range_req(&url, start + written, end_now)
                         .map_err(|e| SpanErr::Net(format!("请求构造失败: {e}")))?;
                     upstream::h1_send_on(&mut s, req, HEAD_BUDGET)
                         .await
@@ -385,9 +419,25 @@ async fn download_span(
         )));
     }
     let mut body = resp.into_body();
+    let mut natural_eof = false;
     loop {
-        if table.lock().unwrap().cancel {
+        // 每帧:重读片尾（切尾缩段实时可见）+ 取消。
+        // 注意:此处外层若持表锁,片尾必须内联读取——span_end 会再次 lock,std 锁不可重入。
+        let (end_now, cancelled) = {
+            let t = table.lock().unwrap();
+            let e = t
+                .spans
+                .iter()
+                .find(|s| s.start == start)
+                .map(|s| s.end)
+                .unwrap_or(start + written);
+            (e, t.cancel)
+        };
+        if cancelled {
             return Err(SpanErr::Net("取消".to_string()));
+        }
+        if written >= end_now - start {
+            break; // 被切尾：保留字节读满 → 断连（通道死），尾巴已回队
         }
         // 自适应预算：爬坡期（首帧未到）按 TTFB_BUDGET 快速下架滞留者；传输期按节奏自校准。
         let budget = if meter.has_samples() {
@@ -405,7 +455,7 @@ async fn download_span(
                 if d.is_empty() {
                     continue;
                 }
-                let n = (d.len() as u64).min(end - start - written) as usize;
+                let n = (d.len() as u64).min(end_now - start - written) as usize;
                 file.write_all(&d[..n])
                     .map_err(|e| SpanErr::Net(format!("写盘失败: {e}")))?;
                 meter.record(d.len() as u64); // 数据包到达：大小+时刻入轴
@@ -413,13 +463,16 @@ async fn download_span(
                 {
                     let mut t = table.lock().unwrap();
                     t.sources[idx].done += n as u64;
-                    t.sources[idx].in_flight = end - start - written; // 在途字节：事件写
+                    if let Some(c) = t.sources[idx].chans.first_mut() {
+                        c.in_flight = end_now - start - written; // 在途字节：事件写
+                    }
                 }
                 TOTAL_DONE.fetch_add(n as u64, Ordering::Relaxed);
             }
             Ok(Some(Err(e))) => return Err(SpanErr::Net(format!("流错误: {e}"))),
             Ok(None) => {
-                if written >= end - start {
+                natural_eof = true;
+                if written >= end_now - start {
                     break;
                 }
                 return Err(SpanErr::Net("流提前结束".to_string()));
@@ -433,9 +486,13 @@ async fn download_span(
                 return Err(SpanErr::Net(reason));
             }
         }
-        if written >= end - start {
+        if written >= end_now - start {
             break;
         }
+    }
+    // 被切尾的片:响应体中途弃读,连接已死——通道不再复用,下次新拨。
+    if !natural_eof {
+        *conn = None;
     }
     let _ = file.flush();
     meter.seal();
@@ -458,7 +515,9 @@ async fn download_span(
             src.speed = rs[rs.len() / 2];
             speed_out = src.speed;
         }
-        src.in_flight = 0;
+        if let Some(c) = src.chans.first_mut() {
+            c.in_flight = 0;
+        }
     }
     Ok(speed_out)
 }
@@ -517,8 +576,15 @@ async fn source_worker(
         let mut t = table.lock().unwrap();
         t.sources[idx].label = label.clone();
         t.sources[idx].alive = true;
-        t.sources[idx].state = SrcState::Idle;
         t.sources[idx].t1_ms = t1_ms;
+        t.sources[idx].chans.push(ChanStat {
+            id: CHAN_SEQ.fetch_add(1, Ordering::Relaxed),
+            state: ChanState::Idle,
+            in_flight: 0,
+            assigned: None,
+            cur_span: None,
+            last_meter: None,
+        });
         t.built_count += 1; // 建连成功，登记为现成通道
     }
 
@@ -599,9 +665,16 @@ async fn source_worker(
         }
         let got = {
             let mut t = table.lock().unwrap();
-            // 派发器指派优先
-            if let Some((s, e)) = t.sources[idx].assigned.take() {
-                t.sources[idx].state = SrcState::Busy;
+            // 派发器指派优先（通道档案槽）
+            if let Some((s, e)) = t
+                .sources[idx]
+                .chans
+                .first_mut()
+                .and_then(|c| c.assigned.take())
+            {
+                if let Some(c) = t.sources[idx].chans.first_mut() {
+                    c.state = ChanState::Busy;
+                }
                 Some((s, e))
             } else if !t.dispatch_era {
                 // 起步任务表时代：自领均分片；领完若表空，表使命结束（结构上不可回头）
@@ -609,7 +682,9 @@ async fn source_worker(
                     Some(pi) => {
                         t.spans[pi].state = SpanState::Busy;
                         let se = (t.spans[pi].start, t.spans[pi].end);
-                        t.sources[idx].state = SrcState::Busy;
+                        if let Some(c) = t.sources[idx].chans.first_mut() {
+                            c.state = ChanState::Busy;
+                        }
                         if !t.spans.iter().any(|s| s.state == SpanState::Free) {
                             t.dispatch_era = true;
                         }
@@ -635,7 +710,10 @@ async fn source_worker(
                 if let Some(s) = t.spans.iter_mut().find(|s| s.start == start) {
                     s.state = SpanState::Done;
                 }
-                t.sources[idx].state = SrcState::Idle;
+                if let Some(c) = t.sources[idx].chans.first_mut() {
+                    c.state = ChanState::Idle;
+                    c.in_flight = 0;
+                }
                 (log)(&format!("[来源] {label} 片完成 [{start}, {end})"));
                 drop(t);
                 // 通道待机；有回队片时主流程派发器会指派下一片
@@ -648,7 +726,7 @@ async fn source_worker(
                     if let Some(s) = t.spans.iter_mut().find(|s| s.start == start) {
                         s.state = SpanState::Free;
                     }
-                    t.sources[idx].state = SrcState::Dead;
+                    t.sources[idx].chans.clear();
                     t.bell.notify_waiters();
                 }
                 (log)(&format!(
@@ -670,46 +748,88 @@ impl Drop for WorkerGuard {
     }
 }
 
-/// 派发器（主流程）：每个待派片，对每个活来源按三式 ECT 取最小者指派。
+/// 派发器（主流程）：每个待派片，对每个活通道按三式 ECT 取全局最小者指派。
 /// ect(空闲) = 片字节÷速度 + T2；ect(忙碌) = (片字节+在途)÷速度 + T2；
-/// ect(新建) = 片字节÷速度 + T1 + T2 —— 一源一常驻通道模型里通道死 = 源死，不可达，为多通道扩容预留。
-/// 表时代（起步均分）不插手；速度未知（首片未完）的来源不参选。
+/// ect(新建) = 片字节÷速度 + T1 + T2 —— 中标即扩容：来源拨新通道跑该片，片完待机。
+/// 硬帽：全任务通道数 ≤ MAX_K。表时代（起步均分）不插手；速度未知（首片未完）的来源不参选。
 fn dispatch_free(table: &Arc<Mutex<TaskTable>>, log: &LogFn) {
     let mut t = table.lock().unwrap();
     if !t.dispatch_era {
         return;
     }
+    let total_chans: usize = t.sources.iter().map(|s| s.chans.len()).sum();
     loop {
         let Some(si) = t.spans.iter().position(|s| s.state == SpanState::Free) else {
             break;
         };
         let piece = t.spans[si].end - t.spans[si].start;
-        let mut best: Option<(usize, f64)> = None;
+        enum Cand {
+            Chan(usize, usize),
+            New(usize),
+        }
+        let mut best: Option<(f64, Cand)> = None;
         for (i, src) in t.sources.iter().enumerate() {
-            if !src.alive || src.assigned.is_some() || src.speed <= 0.0 {
-                continue; // 出局 / 已有在派片 / 速度未知（首片未完）
+            if !src.alive || src.dying || src.speed <= 0.0 {
+                continue; // 出局 / 死刑待收拾 / 速度未知（首片未完）
             }
-            let ect = match src.state {
-                SrcState::Idle => piece as f64 / src.speed + src.t2_ms as f64,
-                SrcState::Busy => {
-                    (piece as f64 + src.in_flight as f64) / src.speed + src.t2_ms as f64
+            let dialing = src.chans.iter().any(|c| c.state == ChanState::Dial);
+            for (ci, c) in src.chans.iter().enumerate() {
+                if c.assigned.is_some() {
+                    continue; // 已有排队片：一条通道最多排一个
                 }
-                SrcState::Dead => continue,
-            };
-            if best.map_or(true, |(_, e)| ect < e) {
-                best = Some((i, ect));
+                let ect = match c.state {
+                    ChanState::Idle => piece as f64 / src.speed + src.t2_ms as f64,
+                    ChanState::Busy => {
+                        (piece as f64 + c.in_flight as f64) / src.speed + src.t2_ms as f64
+                    }
+                    ChanState::Dial => continue,
+                };
+                if best.as_ref().map_or(true, |(e, _)| ect < *e) {
+                    best = Some((ect, Cand::Chan(i, ci)));
+                }
+            }
+            // 新建候选：该来源没有在建通道时才参选（防同源无限堆通道）；全局硬帽 MAX_K。
+            if !dialing && total_chans < MAX_K {
+                let ect = piece as f64 / src.speed + (src.t1_ms + src.t2_ms) as f64;
+                if best.as_ref().map_or(true, |(e, _)| ect < *e) {
+                    best = Some((ect, Cand::New(i)));
+                }
             }
         }
-        let Some((bi, _ect)) = best else {
-            break; // 无活源可派：交给 no-progress 兜底
-        };
-        t.spans[si].state = SpanState::Busy;
-        let (s, e) = (t.spans[si].start, t.spans[si].end);
-        t.sources[bi].state = SrcState::Busy;
-        t.sources[bi].in_flight = piece;
-        t.sources[bi].assigned = Some((s, e));
-        t.sources[bi].waker.notify_one();
-        (log)(&format!("[派发] 片 [{s}, {e}) → {}", t.sources[bi].label));
+        match best {
+            Some((_, Cand::Chan(i, ci))) => {
+                t.spans[si].state = SpanState::Busy;
+                let (s, e) = (t.spans[si].start, t.spans[si].end);
+                {
+                    let c = &mut t.sources[i].chans[ci];
+                    c.state = ChanState::Busy;
+                    c.assigned = Some((s, e));
+                }
+                t.sources[i].waker.notify_one();
+                (log)(&format!(
+                    "[派发] 片 [{s}, {e}) → {} 通道#{}",
+                    t.sources[i].label, t.sources[i].chans[ci].id
+                ));
+            }
+            Some((_, Cand::New(i))) => {
+                t.spans[si].state = SpanState::Busy;
+                let (s, e) = (t.spans[si].start, t.spans[si].end);
+                t.sources[i].chans.push(ChanStat {
+                    id: CHAN_SEQ.fetch_add(1, Ordering::Relaxed),
+                    state: ChanState::Dial,
+                    in_flight: piece,
+                    assigned: Some((s, e)),
+                    cur_span: None,
+                    last_meter: None,
+                });
+                t.sources[i].waker.notify_one();
+                (log)(&format!(
+                    "[扩容] 片 [{s}, {e}) 新建通道 → {}",
+                    t.sources[i].label
+                ));
+            }
+            None => break,
+        }
     }
 }
 
@@ -739,13 +859,12 @@ pub(crate) async fn run(url: &str, path: &str, log: &LogFn) -> Result<(), String
                 label: label.clone(),
                 done: 0,
                 alive: false,
-                state: SrcState::Idle,
                 t1_ms: 0,
                 t2_ms: 0,
                 speed: 0.0,
                 rates: Vec::new(),
-                in_flight: 0,
-                assigned: None,
+                chans: Vec::new(),
+                dying: false,
                 waker: Arc::new(tokio::sync::Notify::new()),
             })
             .collect();
