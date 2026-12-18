@@ -178,6 +178,15 @@ pub(crate) fn discard(m: &Arc<Meter>) {
         .remove(&m.id);
 }
 
+/// 按通道号取轴（第一手查询：速度/间隙现算用）。
+pub(crate) fn get(id: u64) -> Option<Arc<Meter>> {
+    meters()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned()
+}
+
 /// 外部线程查询：按通道号取 (来源标签, 开表时刻, 是否封板, 全部采样)。
 pub(crate) fn timeline(id: u64) -> Option<(String, Instant, bool, Vec<(Instant, u64)>)> {
     let m = meters()
