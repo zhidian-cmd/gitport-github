@@ -1,4 +1,4 @@
-//! 独立来源编排纯逻辑单测：按通道数均分、任务表完成判定、抢片互斥、URL 来源装配。
+//! 独立来源编排纯逻辑单测：区间均分、待派队列弹出/回队、抢探路、派发通知、来源收口、URL 装配。
 
 use super::*;
 
@@ -9,16 +9,16 @@ fn spans_are_split_by_channel_count_not_fixed_size() {
     let channels = 12usize;
     let spans = plan_spans(total, channels);
     assert_eq!(spans.len(), channels, "片数必须等于通道数");
-    assert_eq!(spans.first().unwrap().start, 0);
-    assert_eq!(spans.last().unwrap().end, total, "末片恰吃到 total");
+    assert_eq!(spans.first().unwrap().0, 0);
+    assert_eq!(spans.last().unwrap().1, total, "末片恰吃到 total");
     for w in spans.windows(2) {
-        assert_eq!(w[1].start, w[0].end, "片之间不能缺口/重叠");
+        assert_eq!(w[1].0, w[0].1, "片之间不能缺口/重叠");
     }
-    let covered: u64 = spans.iter().map(|s| s.end - s.start).sum();
+    let covered: u64 = spans.iter().map(|(s, e)| e - s).sum();
     assert_eq!(covered, total);
     // 每片大小 = ceil(total/channels)，不出现 8MB 这种固定片。
     let chunk = total.div_ceil(channels as u64);
-    assert_eq!(spans[0].end - spans[0].start, chunk);
+    assert_eq!(spans[0].1 - spans[0].0, chunk);
 }
 
 #[test]
@@ -27,58 +27,46 @@ fn spans_one_channel_one_span() {
     let total = 500_000u64;
     let spans = plan_spans(total, 1);
     assert_eq!(spans.len(), 1);
-    assert_eq!(spans[0].start, 0);
-    assert_eq!(spans[0].end, total);
+    assert_eq!(spans[0], (0, total));
 }
 
 #[test]
-fn spans_more_channels_than_bytes() {
-    // 通道比字节还多：每片至少 1 字节，多余的通道领不到片（空转退出）。
+fn spans_more_channels_than_bytes_skips_empty_ranges() {
+    // 通道比字节还多：只产出有字节的区间，空片直接丢弃。
     let spans = plan_spans(3, 8);
-    assert_eq!(spans.len(), 8);
-    let covered: u64 = spans.iter().map(|s| s.end - s.start).sum();
+    assert_eq!(spans.len(), 3);
+    assert_eq!(spans, vec![(0, 1), (1, 2), (2, 3)]);
+    let covered: u64 = spans.iter().map(|(s, e)| e - s).sum();
     assert_eq!(covered, 3);
-    // 后面几片是空片（start==end==total），拿不到数据；不能有 start>end。
-    for s in &spans {
-        assert!(s.start <= s.end, "空片也不能 start>end");
+}
+
+#[test]
+fn plan_with_head_covers_prefix_without_overlap() {
+    // 探路首包已写 part(0)：首片必须从 0 起盖住这段，其余区间首尾相接吃到总长。
+    let total = 100u64;
+    let spans = plan_spans_with_head(total, 4, 30);
+    assert_eq!(spans[0].0, 0);
+    assert!(spans[0].1 >= 30, "首片必须盖住探路首包");
+    assert_eq!(spans.last().unwrap().1, total);
+    for w in spans.windows(2) {
+        assert_eq!(w[1].0, w[0].1, "区间不能缺口/重叠");
     }
-    assert_eq!(spans[7].start, spans[7].end);
-    assert_eq!(spans[7].start, 3);
+    let covered: u64 = spans.iter().map(|(s, e)| e - s).sum();
+    assert_eq!(covered, total);
+    // 首包已经吃完整文件：只剩一个零下载区间（通道打开发现已有长度直接完成）。
+    assert_eq!(plan_spans_with_head(total, 4, total), vec![(0, total)]);
 }
 
 #[test]
-fn task_table_complete_only_when_all_done() {
+fn pending_pop_removes_span_and_requeue_restores_it() {
     let mut t = TaskTable::new();
-    assert!(!t.all_done(), "空表不算完成");
-    t.spans_ready = true;
-    t.spans = vec![
-        Span { start: 0, end: 10, state: SpanState::Free },
-        Span { start: 10, end: 20, state: SpanState::Free },
-    ];
-    assert!(!t.all_done());
-    t.spans[0].state = SpanState::Done;
-    assert!(!t.all_done());
-    t.spans[1].state = SpanState::Busy;
-    assert!(!t.all_done(), "在传的片不算完成");
-    t.spans[1].state = SpanState::Done;
-    assert!(t.all_done());
-    // 未就绪时不算完成，即使片全 Done。
-    t.spans_ready = false;
-    assert!(!t.all_done());
-}
-
-#[test]
-fn claim_slice_is_mutually_exclusive() {
-    let mut t = TaskTable::new();
-    t.spans = vec![Span { start: 0, end: 10, state: SpanState::Free }];
-    let grab = |t: &mut TaskTable| {
-        let s = t.spans.iter_mut().find(|s| s.state == SpanState::Free);
-        s.map(|s| { s.state = SpanState::Busy; (s.start, s.end) })
-    };
-    assert_eq!(grab(&mut t), Some((0, 10)));
-    assert_eq!(grab(&mut t), None, "同一片不能被重复领");
-    t.spans[0].state = SpanState::Free;
-    assert_eq!(grab(&mut t), Some((0, 10)), "退还后回到表里");
+    t.pending.push_back((0, 10));
+    t.pending.push_back((10, 20));
+    let got = t.pending.pop_front();
+    assert_eq!(got, Some((0, 10)), "弹出即从队列消失");
+    assert_eq!(t.pending.len(), 1);
+    t.pending.push_back(got.unwrap());
+    assert_eq!(t.pending.len(), 2, "回队原样推回");
 }
 
 #[test]
@@ -106,20 +94,35 @@ fn source_url_mirror_and_direct() {
     assert_eq!(direct.initial_url(), orig, "直连用原始 release 链接");
 }
 
+fn test_source_with_rx(
+    label: &str,
+) -> (
+    SourceStat,
+    tokio::sync::mpsc::UnboundedReceiver<DispatchMsg>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    (
+        SourceStat {
+            label: label.to_string(),
+            base_url: "https://example.com/file.zip".to_string(),
+            done: 0,
+            alive: true,
+            t1_ms: 0,
+            t2_ms: 0,
+            speed: 0.0,
+            rates: Vec::new(),
+            chans: Vec::new(),
+            dying: false,
+            tx,
+        },
+        rx,
+    )
+}
+
 fn test_source(label: &str) -> SourceStat {
-    SourceStat {
-        label: label.to_string(),
-        base_url: "https://example.com/file.zip".to_string(),
-        done: 0,
-        alive: true,
-        t1_ms: 0,
-        t2_ms: 0,
-        speed: 0.0,
-        rates: Vec::new(),
-        chans: Vec::new(),
-        dying: false,
-        waker: Arc::new(tokio::sync::Notify::new()),
-    }
+    let (src, rx) = test_source_with_rx(label);
+    drop(rx);
+    src
 }
 
 fn test_chan(id: u64, state: ChanState) -> ChanStat {
@@ -127,9 +130,7 @@ fn test_chan(id: u64, state: ChanState) -> ChanStat {
         id,
         state,
         in_flight: 0,
-        assigned: None,
-        cur_span: None,
-        last_meter: None,
+        spans: Vec::new(),
     }
 }
 
@@ -153,11 +154,11 @@ fn chan_mut_locates_by_id_not_first() {
 }
 
 #[test]
-fn dispatch_new_channel_returns_spawn_and_respects_cap() {
+fn dispatch_new_channel_sends_message_only() {
     let log: crate::util::LogFn = Arc::new(|_| {});
     let mut t = TaskTable::new();
     t.dispatch_era = true;
-    let mut src = test_source("源");
+    let (mut src, mut rx) = test_source_with_rx("源");
     src.speed = 1.0;
     src.t1_ms = 100;
     src.t2_ms = 50;
@@ -165,95 +166,99 @@ fn dispatch_new_channel_returns_spawn_and_respects_cap() {
         id: 1,
         state: ChanState::Busy,
         in_flight: 100_000,
-        assigned: None,
-        cur_span: None,
-        last_meter: None,
+        spans: vec![(0, 1000)],
     });
     t.sources.push(src);
-    t.spans = vec![
-        Span { start: 0, end: 1000, state: SpanState::Free },
-        Span { start: 1000, end: 2000, state: SpanState::Free },
-    ];
+    t.pending.push_back((0, 1000));
     let table = Arc::new(Mutex::new(t));
-    let spawns = dispatch_free(&table, &log);
-    assert_eq!(spawns.len(), 1, "一处新建通道只产出一个待启动任务");
+    dispatch_free(&table, &log);
+    let msg = rx.try_recv().expect("应给来源发一条指令");
+    assert_eq!(msg.span, (0, 1000));
+    assert!(matches!(msg.target, DispatchTarget::NewChannel));
     let t = table.lock().unwrap();
-    assert_eq!(t.sources[0].chans.len(), 2);
-    let new = &t.sources[0].chans[1];
-    assert_eq!(new.id, spawns[0].1);
-    assert!(new.state == ChanState::Dial);
-    assert_eq!(new.assigned, Some((0, 1000)));
-    assert!(t.spans[0].state == SpanState::Busy);
-    assert_eq!(
-        t.sources[0].chans[0].assigned,
-        Some((1000, 2000)),
-        "新通道拨号中不再重复新建，第二片排给既有忙碌通道"
-    );
-    drop(t);
+    assert!(t.pending.is_empty(), "弹出即从待派队列消失");
+    assert_eq!(t.sources[0].chans.len(), 1, "派发器不建通道");
+    assert!(t.sources[0].chans[0].state == ChanState::Busy);
+    assert_eq!(t.sources[0].chans[0].spans, vec![(0, 1000)], "派发器不改通道档案");
+}
 
+#[test]
+fn dispatch_idle_channel_sends_channel_id_only() {
+    let log: crate::util::LogFn = Arc::new(|_| {});
     let mut t = TaskTable::new();
     t.dispatch_era = true;
-    let mut src = test_source("源");
+    let (mut src, mut rx) = test_source_with_rx("源");
+    src.speed = 1.0;
+    src.chans.push(test_chan(7, ChanState::Idle));
+    t.sources.push(src);
+    t.pending.push_back((0, 1000));
+    let table = Arc::new(Mutex::new(t));
+    dispatch_free(&table, &log);
+    let msg = rx.try_recv().expect("应给来源发一条指令");
+    assert_eq!(msg.span, (0, 1000));
+    match msg.target {
+        DispatchTarget::Channel(id) => assert_eq!(id, 7),
+        _ => panic!("空闲通道应发 Channel 指令"),
+    }
+    let t = table.lock().unwrap();
+    assert!(t.pending.is_empty());
+    assert!(t.sources[0].chans[0].state == ChanState::Idle, "派发器不改通道状态");
+    assert!(t.sources[0].chans[0].spans.is_empty());
+}
+
+#[test]
+fn dispatch_respects_max_k_and_keeps_pending_when_no_candidate() {
+    let log: crate::util::LogFn = Arc::new(|_| {});
+    let mut t = TaskTable::new();
+    t.dispatch_era = true;
+    let (mut src, mut rx) = test_source_with_rx("源");
     src.speed = 1.0;
     for id in 1..=MAX_K as u64 {
         src.chans.push(ChanStat {
             id,
             state: ChanState::Busy,
             in_flight: 0,
-            assigned: Some((0, 1)),
-            cur_span: None,
-            last_meter: None,
+            spans: vec![(0, 1), (1, 2)], // 当前片 + 排队片，不能再塞
         });
     }
     t.sources.push(src);
-    t.spans = vec![Span { start: 0, end: 1000, state: SpanState::Free }];
+    t.pending.push_back((0, 1000));
     let table = Arc::new(Mutex::new(t));
-    let spawns = dispatch_free(&table, &log);
-    assert!(spawns.is_empty(), "总通道数达到 MAX_K 不许再新建");
+    dispatch_free(&table, &log);
+    assert!(rx.try_recv().is_err(), "达到 MAX_K 且无空闲通道时不得派发");
     let t = table.lock().unwrap();
     assert_eq!(t.sources[0].chans.len(), MAX_K);
-    assert!(t.spans[0].state == SpanState::Free);
+    assert_eq!(t.pending.front(), Some(&(0, 1000)), "无候选时区间留在队列");
 }
 
 #[test]
-fn kill_source_requeues_all_channel_spans_once() {
+fn requeue_source_restores_channel_and_extra_spans() {
     let mut t = TaskTable::new();
     let mut src = test_source("源");
     src.chans.push(ChanStat {
         id: 1,
         state: ChanState::Busy,
         in_flight: 5,
-        assigned: Some((10, 20)),
-        cur_span: Some(0),
-        last_meter: None,
+        spans: vec![(0, 10), (10, 20)],
     });
     src.chans.push(ChanStat {
         id: 2,
         state: ChanState::Dial,
         in_flight: 50,
-        assigned: Some((20, 30)),
-        cur_span: None,
-        last_meter: None,
+        spans: vec![(20, 30)],
     });
     t.sources.push(src);
-    t.spans = vec![
-        Span { start: 0, end: 10, state: SpanState::Busy },
-        Span { start: 10, end: 20, state: SpanState::Busy },
-        Span { start: 20, end: 30, state: SpanState::Busy },
-        Span { start: 30, end: 40, state: SpanState::Done },
-    ];
-    let n = kill_source(&mut t, 0).expect("首次判死");
-    assert_eq!(n, 3, "在途片、排队片、拨号通道预派片都要回队");
+    let n = requeue_source(&mut t, 0, vec![(30, 40)]);
+    assert_eq!(n, 4, "通道手上与未处理通知里的区间都要回队");
     assert!(t.sources[0].dying);
     assert!(t.sources[0].chans.is_empty());
-    assert!(t.spans[0].state == SpanState::Free);
-    assert!(t.spans[1].state == SpanState::Free);
-    assert!(t.spans[2].state == SpanState::Free);
-    assert!(t.spans[3].state == SpanState::Done, "已完成片不被碰");
-    // 已判死后再次触发不得重复回队：模拟片被别人领走后仍是 Busy
-    t.spans[0].state = SpanState::Busy;
-    assert!(kill_source(&mut t, 0).is_none());
-    assert!(t.spans[0].state == SpanState::Busy, "重复判死不能抢走别人已领的片");
+    let all: Vec<Span> = t.pending.iter().copied().collect();
+    for r in [(0, 10), (10, 20), (20, 30), (30, 40)] {
+        assert!(all.contains(&r), "回队应带原起止: {r:?}");
+    }
+    // 再次收口不会凭空多出区间
+    assert_eq!(requeue_source(&mut t, 0, Vec::new()), 0);
+    assert_eq!(t.pending.len(), 4);
 }
 
 #[tokio::test]
